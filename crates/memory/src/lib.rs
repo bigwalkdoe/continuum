@@ -184,6 +184,7 @@ pub struct MemoryEvidence {
     pub evidence_hash: Option<String>,
     pub relationship: EvidenceRelationship,
     pub observed_at: Option<DateTime<Utc>>,
+    pub confidence: Option<f64>,
     pub metadata: String,
 }
 
