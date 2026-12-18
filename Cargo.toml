@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/memory",
     "crates/continuity",
+    "crates/retrieval",
     "crates/control",
     "crates/ingest",
     "crates/mcp",

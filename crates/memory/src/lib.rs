@@ -59,6 +59,7 @@ impl MemoryEvent {
     }
 }
 
+#[derive(Clone)]
 pub struct Memory {
     pub id: MemoryId,
     pub workspace_id: WorkspaceId,
@@ -77,6 +78,7 @@ pub struct Memory {
     pub source_event_id: Option<EventId>,
     pub supersedes_id: Option<MemoryId>,
     pub metadata: String,
+    pub created_at: DateTime<Utc>,
 }
 
 impl Memory {
@@ -106,6 +108,7 @@ impl Memory {
             source_event_id: None,
             supersedes_id: None,
             metadata: "{}".to_string(),
+            created_at: Utc::now(),
         }
     }
 
