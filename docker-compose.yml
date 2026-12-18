@@ -1,0 +1,43 @@
+# Continuum - Docker Compose
+#
+# Starts PostgreSQL (for the schema in db/schema.sql) and the Continuum
+# admin API on port 8080.
+#
+#   docker compose up -d
+#   docker compose down
+
+services:
+  postgres:
+    image: postgres:18
+    container_name: continuum-postgres
+    environment:
+      POSTGRES_DB: continuum
+      POSTGRES_USER: continuum
+      POSTGRES_PASSWORD: continuum
+    ports:
+      - "5432:5432"
+    volumes:
+      - continuum_pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U continuum -d continuum"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  continuum:
+    build: .
+    container_name: continuum
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://continuum:continuum@postgres:5432/continuum
+      RUST_LOG: info
+      HOST: 0.0.0.0
+      PORT: 8080
+    ports:
+      - "8080:8080"
+
+volumes:
+  continuum_pgdata:
