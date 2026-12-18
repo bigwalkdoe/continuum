@@ -1,9 +1,11 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+pub use continuum_core::{MemoryLifecycleState, MemoryVerificationStatus};
+
 use continuum_core::{
-    AgentId, EventId, EvidenceRelationship, MemoryId, MemoryLifecycleState,
-    MemoryVerificationStatus, ProjectId, RelationType, TraceChain, WorkspaceId,
+    AgentId, EventId, EvidenceRelationship, MemoryId, ProjectId, RelationType, TraceChain,
+    WorkspaceId,
 };
 
 pub struct MemoryEvent {
@@ -59,7 +61,7 @@ impl MemoryEvent {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Memory {
     pub id: MemoryId,
     pub workspace_id: WorkspaceId,

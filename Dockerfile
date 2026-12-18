@@ -1,0 +1,38 @@
+# Continuum - Dockerfile
+#
+# Build:
+#   docker build -t continuum .
+# Run:
+#   docker run -p 8080:8080 continuum
+
+FROM rust:1.100-slim AS builder
+WORKDIR /build
+
+# Install build dependencies.
+RUN apt-get update && apt-get install -y \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy manifests first for dependency caching.
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY continuum ./continuum
+
+# Build the binary in release mode.
+RUN cargo build --release --bin continuum
+
+# Runtime image.
+FROM debian:bookworm-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/target/release/continuum /usr/local/bin/continuum
+COPY db/schema.sql /app/db/schema.sql
+
+EXPOSE 8080
+ENV RUST_LOG=info
+ENV HOST=0.0.0.0
+ENV PORT=8080
+
+ENTRYPOINT ["continuum"]
+CMD ["--host", "0.0.0.0", "--port", "8080"]

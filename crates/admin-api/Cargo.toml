@@ -1,0 +1,19 @@
+[package]
+name = "continuum-admin-api"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+continuum-core = { path = "../core" }
+continuum-memory = { path = "../memory" }
+
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
+tokio = { version = "1", features = ["full"] }

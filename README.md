@@ -1,13 +1,13 @@
 # Continuum
 
-Agent Continuity Infrastructure (ACI) — an independent infrastructure layer that gives AI agents durable memory, verifiable knowledge, persistent operational state, and cross-session continuity.
+Agent Continuity Infrastructure (ACI) - an independent infrastructure layer that gives AI agents durable memory, verifiable knowledge, persistent operational state, and cross-session continuity.
 
 ## Architecture
 
 Three planes deployed as a modular monolith:
-- **Memory Plane** — captures, stores, indexes, relates, and maintains information
-- **Continuity Plane** — reconstructs operational state and supplies correct context to agents
-- **Control Plane** — controls access, policies, synchronization, governance, and execution requirements
+- **Memory Plane** - captures, stores, indexes, relates, and maintains information
+- **Continuity Plane** - reconstructs operational state and supplies correct context to agents
+- **Control Plane** - controls access, policies, synchronization, governance, and execution requirements
 
 ## Project Layout
 

@@ -56,12 +56,34 @@ impl MemoryLifecycleState {
                 )
         )
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryLifecycleState::Candidate => "candidate",
+            MemoryLifecycleState::Accepted => "accepted",
+            MemoryLifecycleState::Verified => "verified",
+            MemoryLifecycleState::Unverified => "unverified",
+            MemoryLifecycleState::Active => "active",
+            MemoryLifecycleState::Contested => "contested",
+            MemoryLifecycleState::Superseded => "superseded",
+            MemoryLifecycleState::Archived => "archived",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryVerificationStatus {
     Unverified,
     Verified,
+}
+
+impl MemoryVerificationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryVerificationStatus::Unverified => "unverified",
+            MemoryVerificationStatus::Verified => "verified",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

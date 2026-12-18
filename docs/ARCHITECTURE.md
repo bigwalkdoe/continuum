@@ -1,4 +1,4 @@
-CONTINUUM — Technical Architecture & Product Specification
+CONTINUUM - Technical Architecture & Product Specification
 
 (Architecture proposal v1.0) (Universal agent support) (Hybrid deployment)
 
