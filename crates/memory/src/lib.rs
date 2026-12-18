@@ -198,6 +198,7 @@ pub struct VerificationRun {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone)]
 pub struct MemoryRelation {
     pub id: Uuid,
     pub workspace_id: WorkspaceId,
