@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/memory",
+    "crates/continuity",
+    "crates/control",
+    "crates/ingest",
+    "crates/mcp",
+    "crates/admin",
+]
+
+[workspace.dependencies]
+uuid = { version = "1", features = ["v7", "v4"] }
+chrono = "0.4"

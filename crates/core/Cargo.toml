@@ -1,0 +1,7 @@
+[package]
+name = "continuum-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+uuid = { workspace = true, features = ["v7"] }
