@@ -1,2 +1,11 @@
-target/
+# Build output
+/target/
+**/*.rs.bk
+
+# Environment
 .env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
