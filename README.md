@@ -1,6 +1,23 @@
-# Continuum
+<div align="center">
 
-Agent Continuity Infrastructure: durable memory, verifiable knowledge, and persistent operational state for AI agents.
+# `continuum`
+
+**Agent Continuity Infrastructure: durable memory, verifiable knowledge, and persistent operational state for AI agents.**
+
+[![CI](https://img.shields.io/github/actions/workflow/status/bigwalkdoe/continuum/ci.yml?branch=main&label=CI)](https://github.com/bigwalkdoe/continuum/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
+[![Built With Rust](https://img.shields.io/badge/built_with-Rust-CE422B.svg)](https://rust-lang.org)
+[![MCP Compatible](https://img.shields.io/badge/MCP-compatible-8A2BE2.svg)](https://modelcontextprotocol.io)
+
+[Why](#why) • [Status](#status) • [Features](#features) • [Getting Started](#getting-started) • [Usage](#usage) • [Development](#development) • [Project Structure](#project-structure) • [Contributing](#contributing) • [Security](#security) • [License](#license)
+
+</div>
+
+---
+
+## Why Continuum?
+
+AI agents lose context when a session ends: memory, decisions, and verification state scatter across chats and tools. Continuum is an open-core durability plane that gives agents a persistent, queryable memory with lifecycle tracking (candidate → accepted → verified → active → contested → superseded → archived), evidence evaluation, graph relationships, contradiction and cycle detection, ranked retrieval, and an MCP server so agents can read and write their own operational state across sessions.
 
 ## Status
 
@@ -144,4 +161,4 @@ See [SECURITY.md](SECURITY.md).
 
 ## License
 
-Apache-2.0 - see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
