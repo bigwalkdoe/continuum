@@ -1,0 +1,7 @@
+# Postgres image with the Continuum schema preloaded.
+#
+# The schema is copied into /docker-entrypoint-initdb.d so the
+# official postgres entrypoint applies it on first init.
+FROM postgres:18
+
+COPY db/schema.sql /docker-entrypoint-initdb.d/01-schema.sql
