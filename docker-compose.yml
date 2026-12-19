@@ -17,7 +17,7 @@ services:
     ports:
       - "15532:5432"
     volumes:
-      - continuum_pgdata:/var/lib/postgresql/data
+      - continuum_pgdata:/var/lib/postgresql
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U continuum -d continuum"]
