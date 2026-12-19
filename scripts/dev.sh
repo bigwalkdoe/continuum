@@ -31,8 +31,8 @@ case "$cmd" in
   up)
     echo "==> Starting postgres + continuum via docker compose"
     docker compose up -d
-    echo "==> Admin API: http://localhost:8080"
-    echo "==> Postgres: localhost:5432 (db=continuum, user=continuum)"
+    echo "==> Admin API: http://localhost:18081"
+    echo "==> Postgres: localhost:15532 (db=continuum, user=continuum)"
     ;;
   down)
     echo "==> Stopping docker compose services"
