@@ -12,6 +12,7 @@ members = [
     "crates/mcp",
     "crates/admin",
     "crates/admin-api",
+    "crates/premium",
     "continuum",
 ]
 
