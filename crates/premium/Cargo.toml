@@ -1,0 +1,9 @@
+[package]
+name = "continuum-premium"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+continuum-core = { path = "../core" }
+continuum-memory = { path = "../memory" }
+uuid = { version = "1", features = ["v7", "v4"] }
