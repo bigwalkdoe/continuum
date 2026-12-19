@@ -203,7 +203,7 @@ mod tests {
             ),
         ];
 
-        let engine = SimpleRetrievalEngine::default();
+        let engine = SimpleRetrievalEngine;
         let result = engine.search("rust", ws1, 10000, &memories);
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].rank, 1);
@@ -223,10 +223,10 @@ mod tests {
             ),
             make_memory(ws, MemoryLifecycleState::Active, "active", "content"),
         ];
-        let engine = SimpleRetrievalEngine::default();
+        let engine = SimpleRetrievalEngine;
         let result = engine.search("active", ws, 10000, &memories);
         assert_eq!(result.items.len(), 1);
-        assert_eq!(result.items[0].inclusion_reason.contains("active"), true);
+        assert!(result.items[0].inclusion_reason.contains("active"));
     }
 
     #[test]
@@ -238,7 +238,7 @@ mod tests {
             make_memory(ws, MemoryLifecycleState::Active, "b", &long),
             make_memory(ws, MemoryLifecycleState::Active, "c", &long),
         ];
-        let engine = SimpleRetrievalEngine::default();
+        let engine = SimpleRetrievalEngine;
         let result = engine.search("task", ws, 1500, &memories);
         assert!(result.total_token_count <= 1500);
         assert!(!result.items.is_empty());
@@ -253,7 +253,7 @@ mod tests {
             "c",
             "content",
         )];
-        let engine = SimpleRetrievalEngine::default();
+        let engine = SimpleRetrievalEngine;
         let result = engine.search("task", ws, 10000, &memories);
         assert_eq!(result.items.len(), 0);
         assert_eq!(result.total_token_count, 0);
@@ -276,7 +276,7 @@ mod tests {
                 "http handler",
             ),
         ];
-        let engine = SimpleRetrievalEngine::default();
+        let engine = SimpleRetrievalEngine;
         let r1 = engine.search("rust pgvector", ws, 10000, &memories);
         let r2 = engine.search("rust pgvector", ws, 10000, &memories);
         assert_eq!(r1.items.len(), r2.items.len());
@@ -293,7 +293,7 @@ mod tests {
             make_memory(ws, MemoryLifecycleState::Active, "alpha", "content alpha"),
             make_memory(ws, MemoryLifecycleState::Verified, "beta", "content beta"),
         ];
-        let engine = SimpleRetrievalEngine::default();
+        let engine = SimpleRetrievalEngine;
         let result = engine.search("alpha beta", ws, 10000, &memories);
         assert!(!result.items.is_empty());
         assert_eq!(result.items.first().unwrap().rank, 1);
