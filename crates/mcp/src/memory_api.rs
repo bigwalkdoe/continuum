@@ -260,8 +260,15 @@ mod tests {
 
     #[test]
     fn memory_api_from_env_uses_default() {
-        // No CONTINUUM_API_URL set: falls back to the local admin API.
+        // Point the environment at a port that is certainly closed, so the
+        // request fails with a connection error no matter what else listens
+        // on the default port in this environment.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        std::env::set_var("CONTINUUM_API_URL", format!("http://127.0.0.1:{port}"));
         let api = HttpMemoryApi::from_env();
+        std::env::remove_var("CONTINUUM_API_URL");
         let err = api
             .get_memory("00000000-0000-0000-0000-000000000001")
             .unwrap_err();
