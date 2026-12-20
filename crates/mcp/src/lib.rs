@@ -1,3 +1,9 @@
+use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+
+use memory_api::{HttpMemoryApi, MemoryApi};
+use memory_tools::memory_tools;
+
 pub trait McpTool {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
@@ -229,6 +235,46 @@ impl Default for McpServer {
     fn default() -> Self {
         Self::new(ToolRegistry::new())
     }
+}
+
+/// Drives one MCP session over `input`/`output`, dispatching JSON-RPC lines
+/// to the memory tools backed by `api`. Reads until EOF.
+pub fn run_with<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    api: Arc<dyn MemoryApi>,
+) -> io::Result<()> {
+    let mut registry = ToolRegistry::new();
+    for tool in memory_tools(api) {
+        registry.register(tool);
+    }
+    let server = McpServer::new(registry);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(response) = server.process_line(&line) {
+                    writeln!(output, "{response}")?;
+                    output.flush()?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Entry point for the `continuum-mcp` stdio binary.
+///
+/// Reads `CONTINUUM_API_URL` (default `http://127.0.0.1:8080`) and proxies
+/// the stdio MCP session to the admin API.
+pub fn run_stdio() -> io::Result<()> {
+    let api = HttpMemoryApi::from_env();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_with(&mut stdin.lock(), &mut stdout.lock(), Arc::new(api))
 }
 
 #[cfg(test)]

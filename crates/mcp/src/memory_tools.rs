@@ -463,4 +463,45 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("memory not found"), "err: {err}");
     }
+
+    #[test]
+    fn stdio_initialize_list_and_call() {
+        let api = Arc::new(FakeApi::new());
+        let input_bytes = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\
+                         \n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\
+                         \n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\
+                         {\"name\":\"continuum_create_workspace\",\"arguments\":{\"name\":\"ws1\"}}}\n";
+        let mut input: &[u8] = input_bytes;
+        let mut output = Vec::new();
+        crate::run_with(&mut input, &mut output, api).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "lines: {lines:?}");
+
+        let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "continuum");
+
+        let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+
+        let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        let text = call["result"]["content"][0]["text"].as_str().unwrap();
+        let ws: Workspace = serde_json::from_str(text).unwrap();
+        assert_eq!(ws.name, "ws1");
+    }
+
+    #[test]
+    fn stdio_tool_error_is_error_frame() {
+        let api = Arc::new(FakeApi::new());
+        let input_bytes = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\
+                         {\"name\":\"continuum_get_memory\",\"arguments\":\
+                         {\"memory_id\":\"00000000-0000-0000-0000-000000000000\"}}}\n";
+        let mut input: &[u8] = input_bytes;
+        let mut output = Vec::new();
+        crate::run_with(&mut input, &mut output, api).unwrap();
+        let line = String::from_utf8(output).unwrap();
+        let response: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["error"].is_null());
+    }
 }
