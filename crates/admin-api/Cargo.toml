@@ -7,6 +7,7 @@ edition = "2021"
 continuum-core = { path = "../core" }
 continuum-memory = { path = "../memory" }
 continuum-continuity = { path = "../continuity" }
+continuum-retrieval = { path = "../retrieval" }
 
 async-trait = "0.1"
 axum = { workspace = true }
