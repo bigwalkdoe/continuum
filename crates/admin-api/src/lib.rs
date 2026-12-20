@@ -864,6 +864,23 @@ async fn get_context(
     }))
 }
 
+/// Ensures `workspace_id` names an existing workspace.
+async fn validate_workspace(
+    state: &AppState,
+    workspace_id: Uuid,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if state
+        .store
+        .workspace_exists(workspace_id)
+        .await
+        .map_err(store_error)?
+    {
+        Ok(())
+    } else {
+        Err(bad_request("workspace not found"))
+    }
+}
+
 async fn create_relation(
     State(state): State<AppState>,
     Json(payload): Json<CreateRelationRequest>,
@@ -881,14 +898,7 @@ async fn create_relation(
             return Err(bad_request("confidence must be between 0 and 1"));
         }
     }
-    if !state
-        .store
-        .workspace_exists(workspace_id)
-        .await
-        .map_err(store_error)?
-    {
-        return Err(bad_request("workspace not found"));
-    }
+    validate_workspace(&state, workspace_id).await?;
     for memory_id in [source_memory_id, target_memory_id] {
         let memory = state
             .store
@@ -922,7 +932,11 @@ async fn list_relations(
 ) -> Result<Json<Vec<RelationResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = match query.workspace_id.as_deref() {
         None => None,
-        Some(text) => Some(Uuid::parse_str(text).map_err(|_| bad_request("invalid workspace_id"))?),
+        Some(text) => {
+            let id = Uuid::parse_str(text).map_err(|_| bad_request("invalid workspace_id"))?;
+            validate_workspace(&state, id).await?;
+            Some(id)
+        }
     };
     let relations = state
         .store
@@ -965,6 +979,7 @@ async fn graph_contradictions(
     Query(query): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<ContradictionResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = required_workspace_id(&query)?;
+    validate_workspace(&state, workspace_id).await?;
     let graph = load_graph(&state, workspace_id).await?;
     let memories = state
         .store
@@ -989,6 +1004,7 @@ async fn graph_cycles(
     Query(query): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<CycleResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = required_workspace_id(&query)?;
+    validate_workspace(&state, workspace_id).await?;
     let graph = load_graph(&state, workspace_id).await?;
     let cycles = graph.detect_cycles();
     Ok(Json(
@@ -1836,5 +1852,20 @@ mod tests {
         let (status, body) = get_json(&router, "/graph/cycles").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "workspace_id is required");
+    }
+
+    #[tokio::test]
+    async fn test_workspace_scoped_gets_reject_unknown_workspace() {
+        let router = build_router().await;
+        let unknown = Uuid::now_v7();
+        for uri in [
+            format!("/relations?workspace_id={unknown}"),
+            format!("/graph/contradictions?workspace_id={unknown}"),
+            format!("/graph/cycles?workspace_id={unknown}"),
+        ] {
+            let (status, body) = get_json(&router, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "uri: {uri}");
+            assert_eq!(body["error"], "workspace not found", "uri: {uri}");
+        }
     }
 }
