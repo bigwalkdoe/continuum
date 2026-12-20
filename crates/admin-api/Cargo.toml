@@ -8,6 +8,7 @@ continuum-core = { path = "../core" }
 continuum-memory = { path = "../memory" }
 continuum-continuity = { path = "../continuity" }
 continuum-retrieval = { path = "../retrieval" }
+continuum-graph = { path = "../graph" }
 
 async-trait = "0.1"
 axum = { workspace = true }

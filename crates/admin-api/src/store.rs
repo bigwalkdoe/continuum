@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{AgentId, ContextPackageId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
-use continuum_memory::Memory;
+use continuum_memory::{Memory, MemoryRelation};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -24,6 +24,8 @@ pub enum StoreError {
     NotFound(&'static str),
     /// A lifecycle transition was refused; carries the user-facing message.
     InvalidTransition(&'static str),
+    /// The request conflicts with existing data (e.g. a duplicate relation).
+    Conflict(&'static str),
     /// Any database failure, rendered as a 500.
     Database(String),
 }
@@ -79,6 +81,12 @@ pub trait AdminStore: Send + Sync {
         &self,
         id: ContextPackageId,
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>>;
+
+    async fn insert_relation(&self, relation: MemoryRelation) -> StoreResult<MemoryRelation>;
+    async fn list_relations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> StoreResult<Vec<MemoryRelation>>;
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +140,7 @@ pub struct InMemoryState {
     pub devices: HashMap<Uuid, DeviceRow>,
     pub memories: HashMap<MemoryId, Memory>,
     pub context_packages: HashMap<ContextPackageId, (ContextPackage, Vec<ContextItem>)>,
+    pub relations: HashMap<Uuid, MemoryRelation>,
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
@@ -311,6 +320,35 @@ impl AdminStore for InMemoryStore {
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>> {
         Ok(self.inner.read().await.context_packages.get(&id).cloned())
     }
+
+    async fn insert_relation(&self, relation: MemoryRelation) -> StoreResult<MemoryRelation> {
+        let mut state = self.inner.write().await;
+        let duplicate = state.relations.values().any(|existing| {
+            existing.source_memory_id == relation.source_memory_id
+                && existing.target_memory_id == relation.target_memory_id
+                && existing.relation_type == relation.relation_type
+        });
+        if duplicate {
+            return Err(StoreError::Conflict("duplicate relation"));
+        }
+        state.relations.insert(relation.id, relation.clone());
+        Ok(relation)
+    }
+
+    async fn list_relations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> StoreResult<Vec<MemoryRelation>> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .relations
+            .values()
+            .filter(|relation| workspace_id.is_none_or(|id| relation.workspace_id == id))
+            .cloned()
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -483,5 +521,48 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    fn a_relation(workspace_id: WorkspaceId, source: MemoryId, target: MemoryId) -> MemoryRelation {
+        MemoryRelation {
+            id: Uuid::now_v7(),
+            workspace_id,
+            source_memory_id: source,
+            target_memory_id: target,
+            relation_type: continuum_core::RelationType::Contradicts,
+            confidence: Some(0.8),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_relation_round_trip_and_filter() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let source = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let target = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let relation = a_relation(workspace_id, source.id, target.id);
+        let stored = store.insert_relation(relation.clone()).await.unwrap();
+        assert_eq!(stored.id, relation.id);
+        let all = store.list_relations(None).await.unwrap();
+        assert!(all.iter().any(|r| r.id == relation.id));
+        let scoped = store.list_relations(Some(workspace_id)).await.unwrap();
+        assert_eq!(scoped.len(), 1);
+        let other = store.list_relations(Some(Uuid::now_v7())).await.unwrap();
+        assert!(other.is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_memory_duplicate_relation_is_conflict() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let source = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let target = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        store
+            .insert_relation(a_relation(workspace_id, source.id, target.id))
+            .await
+            .unwrap();
+        let error = store
+            .insert_relation(a_relation(workspace_id, source.id, target.id))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Conflict("duplicate relation")));
     }
 }
