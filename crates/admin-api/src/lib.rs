@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use continuum_memory::Memory;
 use uuid::Uuid;
 
+pub mod postgres;
 pub mod store;
+
+pub use postgres::PostgresStore;
 
 use store::{
     AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
