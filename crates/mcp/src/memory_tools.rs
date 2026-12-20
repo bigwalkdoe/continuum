@@ -145,7 +145,10 @@ impl McpTool for VerifyMemory {
     fn call(&self, input: &str) -> Result<String, String> {
         let params = parse_input(input)?;
         let memory_id = field(&params, "memory_id")?;
-        let verified = params.get("verified").and_then(|v| v.as_bool()).unwrap_or(true);
+        let verified = params
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let memory = self.api.verify_memory(memory_id, verified)?;
         serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
     }
@@ -179,8 +182,8 @@ impl McpTool for GetMemory {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::memory_api::{Memory, MemoryApi, Workspace};
+    use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use uuid::Uuid;
@@ -207,10 +210,19 @@ mod tests {
 
     impl MemoryApi for FakeApi {
         fn create_workspace(&self, name: &str) -> Result<Workspace, String> {
-            self.calls.lock().unwrap().push(format!("create_workspace {name}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("create_workspace {name}"));
             let id = Uuid::now_v7().to_string();
-            let ws = Workspace { id: id.clone(), name: name.to_string() };
-            self.workspaces.lock().unwrap().insert(id.clone(), ws.clone());
+            let ws = Workspace {
+                id: id.clone(),
+                name: name.to_string(),
+            };
+            self.workspaces
+                .lock()
+                .unwrap()
+                .insert(id.clone(), ws.clone());
             Ok(ws)
         }
 
@@ -221,10 +233,9 @@ mod tests {
             title: &str,
             content: &str,
         ) -> Result<Memory, String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("create_memory_candidate {workspace_id} {memory_type} {title}"));
+            self.calls.lock().unwrap().push(format!(
+                "create_memory_candidate {workspace_id} {memory_type} {title}"
+            ));
             let id = Uuid::now_v7().to_string();
             let mem = Memory {
                 id: id.clone(),
@@ -237,12 +248,18 @@ mod tests {
                 authority: "agent_observed".to_string(),
                 created_at: "2026-12-20T00:00:00Z".to_string(),
             };
-            self.memories.lock().unwrap().insert(id.clone(), mem.clone());
+            self.memories
+                .lock()
+                .unwrap()
+                .insert(id.clone(), mem.clone());
             Ok(mem)
         }
 
         fn accept_memory(&self, memory_id: &str) -> Result<Memory, String> {
-            self.calls.lock().unwrap().push(format!("accept_memory {memory_id}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("accept_memory {memory_id}"));
             let mut memories = self.memories.lock().unwrap();
             let mem = memories
                 .get_mut(memory_id)
@@ -271,7 +288,10 @@ mod tests {
         }
 
         fn get_memory(&self, memory_id: &str) -> Result<Memory, String> {
-            self.calls.lock().unwrap().push(format!("get_memory {memory_id}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("get_memory {memory_id}"));
             self.memories
                 .lock()
                 .unwrap()
@@ -342,9 +362,7 @@ mod tests {
         let tools = memory_tools(api.clone());
         let tool = tool_by_name(&tools, "continuum_create_memory_candidate");
         let out = tool
-            .call(
-                r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#,
-            )
+            .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
             .unwrap();
         let mem: Memory = serde_json::from_str(&out).unwrap();
         assert_eq!(mem.lifecycle_status, "candidate");
@@ -359,14 +377,14 @@ mod tests {
         let mem_id = {
             let create = tool_by_name(&tools, "continuum_create_memory_candidate");
             let out = create
-                .call(
-                    r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#,
-                )
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
                 .unwrap();
             serde_json::from_str::<Memory>(&out).unwrap().id
         };
         let accept = tool_by_name(&tools, "continuum_accept_memory");
-        let out = accept.call(&format!(r#"{{"memory_id":"{mem_id}"}}"#)).unwrap();
+        let out = accept
+            .call(&format!(r#"{{"memory_id":"{mem_id}"}}"#))
+            .unwrap();
         let mem: Memory = serde_json::from_str(&out).unwrap();
         assert_eq!(mem.lifecycle_status, "accepted");
     }
@@ -378,15 +396,15 @@ mod tests {
         let mem_id = {
             let create = tool_by_name(&tools, "continuum_create_memory_candidate");
             let out = create
-                .call(
-                    r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#,
-                )
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
                 .unwrap();
             serde_json::from_str::<Memory>(&out).unwrap().id
         };
         // accept first (required lifecycle predecessor)
         let accept = tool_by_name(&tools, "continuum_accept_memory");
-        accept.call(&format!(r#"{{"memory_id":"{mem_id}"}}"#)).unwrap();
+        accept
+            .call(&format!(r#"{{"memory_id":"{mem_id}"}}"#))
+            .unwrap();
 
         let verify = tool_by_name(&tools, "continuum_verify_memory");
         let out = verify
@@ -400,13 +418,13 @@ mod tests {
         let mem_id2 = {
             let create = tool_by_name(&tools, "continuum_create_memory_candidate");
             let out = create
-                .call(
-                    r#"{"workspace_id":"ws1","memory_type":"fact","title":"t2","content":"c2"}"#,
-                )
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t2","content":"c2"}"#)
                 .unwrap();
             serde_json::from_str::<Memory>(&out).unwrap().id
         };
-        accept.call(&format!(r#"{{"memory_id":"{mem_id2}"}}"#)).unwrap();
+        accept
+            .call(&format!(r#"{{"memory_id":"{mem_id2}"}}"#))
+            .unwrap();
         let out = verify
             .call(&format!(r#"{{"memory_id":"{mem_id2}","verified":false}}"#))
             .unwrap();
@@ -422,9 +440,7 @@ mod tests {
         let mem_id = {
             let create = tool_by_name(&tools, "continuum_create_memory_candidate");
             let out = create
-                .call(
-                    r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#,
-                )
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
                 .unwrap();
             serde_json::from_str::<Memory>(&out).unwrap().id
         };

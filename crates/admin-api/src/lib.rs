@@ -637,7 +637,7 @@ async fn accept_memory(
 async fn verify_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    body: bytes::Bytes,
+    body: Bytes,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = match Uuid::parse_str(&id) {
         Ok(id) => id,
@@ -653,15 +653,16 @@ async fn verify_memory(
     let verified = if body.is_empty() {
         true
     } else {
-        serde_json::from_slice::<VerifyMemoryRequest>(&body).map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "invalid verify body".to_string(),
-                }),
-            )
-        })?
-        .verified
+        serde_json::from_slice::<VerifyMemoryRequest>(&body)
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "invalid verify body".to_string(),
+                    }),
+                )
+            })?
+            .verified
     };
     let mut inner = state.inner.write().await;
     let memory = match inner.memories.get_mut(&memory_id) {
