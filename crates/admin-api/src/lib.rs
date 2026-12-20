@@ -744,6 +744,23 @@ mod tests {
         AdminApiServer::router(AppState::default())
     }
 
+    /// Creates a workspace through the API and returns its id.
+    async fn create_workspace_id(router: &Router) -> String {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/workspaces")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"ws1"}"#))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        ws["id"].as_str().unwrap().to_string()
+    }
+
     #[tokio::test]
     async fn test_health() {
         let router = build_router().await;
@@ -846,6 +863,7 @@ mod tests {
     async fn test_memory_lifecycle_via_api() {
         let state = AppState::default();
         let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
 
         // create memory
         let req = Request::builder()
@@ -854,7 +872,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(
                 Body::from(
-                    r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#
+                    format!(r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#)
                 )
             )
             .unwrap();
@@ -968,14 +986,15 @@ mod tests {
     async fn test_memory_verify_false() {
         let state = AppState::default();
         let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
 
         let req = Request::builder()
             .method("POST")
             .uri("/memories")
             .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#,
-            ))
+            .body(Body::from(format!(
+                r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
+            )))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1014,14 +1033,15 @@ mod tests {
     async fn test_memory_verify_defaults_true_when_body_empty() {
         let state = AppState::default();
         let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
 
         let req = Request::builder()
             .method("POST")
             .uri("/memories")
             .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#,
-            ))
+            .body(Body::from(format!(
+                r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
+            )))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
