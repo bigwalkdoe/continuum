@@ -94,7 +94,7 @@ docker compose up -d --wait
 
 The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs.
 
-The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. After a schema change, recreate it with `docker compose down -v` (this deletes local data).
+The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migration in `db/migrations/` (for example `psql "$DATABASE_URL" -f db/migrations/001_project_workspace_composite_fk.sql`), or recreate the volume with `docker compose down -v` (this deletes local data).
 
 ## Usage
 
@@ -246,7 +246,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture specificat
 │   ├── admin/              # Admin domain types
 │   ├── admin-api/          # Axum admin HTTP API
 │   └── premium/            # Open-core premium extension
-├── db/schema.sql           # PostgreSQL schema
+├── db/schema.sql           # PostgreSQL schema (fresh installs)
+├── db/migrations/          # Incremental schema migrations for existing volumes
 ├── docs/                   # Architecture documentation
 ├── scripts/dev.sh          # Development helper
 ├── Dockerfile              # Application image
