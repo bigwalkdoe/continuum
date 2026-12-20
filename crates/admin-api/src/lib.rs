@@ -1102,6 +1102,10 @@ fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
                 error: message.to_string(),
             }),
         ),
+        StoreError::CrossWorkspaceProject(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse { error: message }),
+        ),
         StoreError::Database(message) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: message }),
@@ -1166,6 +1170,53 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/context")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// Creates a project through the API and returns its id.
+    async fn create_project(router: &Router, workspace_id: &str, name: &str) -> String {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/projects")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"name":"{name}","workspace_id":"{workspace_id}"}}"#
+            )))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let project: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        project["id"].as_str().unwrap().to_string()
+    }
+
+    /// Creates a memory through the API, optionally scoped to a project.
+    async fn post_memory(
+        router: &Router,
+        workspace_id: &str,
+        project_id: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = match project_id {
+            Some(project_id) => format!(
+                r#"{{"workspace_id":"{workspace_id}","project_id":"{project_id}","memory_type":"fact","title":"t","content":"c"}}"#
+            ),
+            None => format!(
+                r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
+            ),
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("/memories")
             .header("content-type", "application/json")
             .body(Body::from(body))
             .unwrap();
@@ -1508,6 +1559,27 @@ mod tests {
             .unwrap();
         let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(mem["lifecycle_status"], "active");
+    }
+
+    #[tokio::test]
+    async fn test_memory_rejects_project_from_another_workspace() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_a = create_workspace_id(&router).await;
+        let workspace_b = create_workspace_id(&router).await;
+        let project_b = create_project(&router, &workspace_b, "other").await;
+
+        // A project from another workspace must be rejected, not stored.
+        let (status, body) = post_memory(&router, &workspace_a, Some(&project_b)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("does not belong"));
+
+        // A project in the same workspace is accepted, and so is no project.
+        let project_a = create_project(&router, &workspace_a, "own").await;
+        let (status, _) = post_memory(&router, &workspace_a, Some(&project_a)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_memory(&router, &workspace_a, None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
