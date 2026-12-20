@@ -69,19 +69,30 @@ cargo build --workspace
 
 ### Run
 
-Start the admin API locally:
+The admin API persists to PostgreSQL, so start the database first:
 
 ```bash
+docker compose up -d --wait postgres
+```
+
+Then run the admin API against it:
+
+```bash
+export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
 
-Start PostgreSQL and the admin API with Docker Compose:
+`DATABASE_URL` is required - the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
+
+Or start PostgreSQL and the admin API together with Docker Compose:
 
 ```bash
 docker compose up -d --wait
 ```
 
 The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`.
+
+The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. After a schema change, recreate it with `docker compose down -v` (this deletes local data).
 
 ## Usage
 

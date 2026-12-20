@@ -23,6 +23,8 @@ Don't use it as a scratchpad for throwaway notes - it is persistent state with a
 ```bash
 git clone https://github.com/bigwalkdoe/continuum.git && cd continuum
 cargo build --workspace
+docker compose up -d --wait postgres
+export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080   # admin API
 # in the MCP client config:
 # {"mcpServers": {"continuum": {"command": "cargo", "args": ["run", "-p", "continuum-mcp"],
