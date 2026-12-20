@@ -30,7 +30,10 @@ fn resolve_bind(host: &str, port: u16, allow_remote: bool) -> Result<SocketAddr,
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     let ip: IpAddr = host.parse().map_err(|_| {
-        format!("bind host {host:?} is not an IP address; continuum binds numeric addresses only")
+        format!(
+            "bind host {host:?} is not an IP address; hostnames are not supported, \
+             pass a numeric IP address (--allow-remote does not change this)"
+        )
     })?;
     let addr = SocketAddr::new(ip, port);
     if allow_remote || is_loopback(host) {
@@ -137,5 +140,13 @@ mod tests {
         assert!(is_loopback("::1"));
         assert!(!is_loopback("0.0.0.0"));
         assert!(!is_loopback("::"));
+    }
+
+    #[test]
+    fn non_ip_host_rejected_even_with_opt_in() {
+        // Ledger ruling (progress.md): non-IP hosts are refused even with
+        // --allow-remote; the API binds numeric addresses only.
+        let err = resolve_bind("localhost", 8080, true).unwrap_err();
+        assert!(err.contains("hostnames"), "unexpected message: {err}");
     }
 }
