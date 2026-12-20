@@ -12,7 +12,7 @@ use crate::store::{
     AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
     StoreResult, WorkspaceRow,
 };
-use continuum_core::{MemoryId, OrganizationId, WorkspaceId};
+use continuum_core::{AgentId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
 use continuum_memory::Memory;
 
 impl From<sqlx::Error> for StoreError {
@@ -82,40 +82,172 @@ impl AdminStore for PostgresStore {
         Ok(exists)
     }
 
-    async fn insert_workspace(&self, _row: WorkspaceRow) -> StoreResult<WorkspaceRow> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn insert_workspace(&self, row: WorkspaceRow) -> StoreResult<WorkspaceRow> {
+        let (id, organization_id, name, scope, created_at) =
+            sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
+                "INSERT INTO workspaces (id, organization_id, name, scope, created_at) \
+             VALUES ($1, $2, $3, $4, $5) RETURNING id, organization_id, name, scope, created_at",
+            )
+            .bind(row.id)
+            .bind(row.organization_id)
+            .bind(&row.name)
+            .bind(&row.scope)
+            .bind(row.created_at)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(WorkspaceRow {
+            id,
+            organization_id,
+            name,
+            scope,
+            created_at,
+        })
     }
 
     async fn list_workspaces(&self) -> StoreResult<Vec<WorkspaceRow>> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+        let rows = sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
+            "SELECT id, organization_id, name, scope, created_at FROM workspaces ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, organization_id, name, scope, created_at)| WorkspaceRow {
+                    id,
+                    organization_id,
+                    name,
+                    scope,
+                    created_at,
+                },
+            )
+            .collect())
     }
 
-    async fn workspace_exists(&self, _id: WorkspaceId) -> StoreResult<bool> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn workspace_exists(&self, id: WorkspaceId) -> StoreResult<bool> {
+        let (exists,) =
+            sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(exists)
     }
 
-    async fn insert_project(&self, _row: ProjectRow) -> StoreResult<ProjectRow> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow> {
+        let (id, workspace_id, name, external_ref, created_at) = sqlx::query_as::<
+            _,
+            (Uuid, Uuid, String, Option<String>, DateTime<Utc>),
+        >(
+            "INSERT INTO projects (id, workspace_id, name, external_ref, created_at) \
+             VALUES ($1, $2, $3, $4, $5) RETURNING id, workspace_id, name, external_ref, created_at",
+        )
+        .bind(row.id)
+        .bind(row.workspace_id)
+        .bind(&row.name)
+        .bind(&row.external_ref)
+        .bind(row.created_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ProjectRow {
+            id,
+            workspace_id,
+            name,
+            external_ref,
+            created_at,
+        })
     }
 
     async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>, DateTime<Utc>)>(
+            "SELECT id, workspace_id, name, external_ref, created_at FROM projects ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, workspace_id, name, external_ref, created_at)| ProjectRow {
+                    id,
+                    workspace_id,
+                    name,
+                    external_ref,
+                    created_at,
+                },
+            )
+            .collect())
     }
 
-    async fn insert_agent(&self, _row: AgentRow) -> StoreResult<AgentRow> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow> {
+        let (id, workspace_id, name, adapter, created_at) =
+            sqlx::query_as::<_, (Uuid, Uuid, String, String, DateTime<Utc>)>(
+                "INSERT INTO agents (id, workspace_id, name, adapter, created_at) \
+             VALUES ($1, $2, $3, $4, $5) RETURNING id, workspace_id, name, adapter, created_at",
+            )
+            .bind(row.id)
+            .bind(row.workspace_id)
+            .bind(&row.name)
+            .bind(&row.adapter)
+            .bind(row.created_at)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(AgentRow {
+            id,
+            workspace_id,
+            name,
+            adapter,
+            created_at,
+        })
     }
 
     async fn list_agents(&self) -> StoreResult<Vec<AgentRow>> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, String, String, DateTime<Utc>)>(
+            "SELECT id, workspace_id, name, adapter, created_at FROM agents ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, workspace_id, name, adapter, created_at)| AgentRow {
+                id,
+                workspace_id,
+                name,
+                adapter,
+                created_at,
+            })
+            .collect())
     }
 
-    async fn insert_device(&self, _row: DeviceRow) -> StoreResult<DeviceRow> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn insert_device(&self, row: DeviceRow) -> StoreResult<DeviceRow> {
+        let (id, node_id, created_at) = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
+            "INSERT INTO devices (id, node_id, created_at) VALUES ($1, $2, $3) \
+             RETURNING id, node_id, created_at",
+        )
+        .bind(row.id)
+        .bind(&row.node_id)
+        .bind(row.created_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(DeviceRow {
+            id,
+            node_id,
+            created_at,
+        })
     }
 
     async fn list_devices(&self) -> StoreResult<Vec<DeviceRow>> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+        let rows = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
+            "SELECT id, node_id, created_at FROM devices ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, node_id, created_at)| DeviceRow {
+                id,
+                node_id,
+                created_at,
+            })
+            .collect())
     }
 
     async fn insert_memory(&self, _memory: Memory) -> StoreResult<Memory> {
@@ -167,5 +299,85 @@ mod tests {
         assert!(store.organization_exists(row.id).await.unwrap());
         let listed = store.list_organizations().await.unwrap();
         assert!(listed.iter().any(|o| o.id == row.id));
+    }
+
+    async fn a_workspace(store: &PostgresStore) -> WorkspaceRow {
+        let row = WorkspaceRow {
+            id: WorkspaceId::now_v7(),
+            name: "ws1".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        store.insert_workspace(row.clone()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn postgres_workspaces_round_trip() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let row = a_workspace(&store).await;
+        assert!(store.workspace_exists(row.id).await.unwrap());
+        let listed = store.list_workspaces().await.unwrap();
+        assert!(listed.iter().any(|w| w.id == row.id));
+    }
+
+    #[tokio::test]
+    async fn postgres_projects_round_trip() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace = a_workspace(&store).await;
+        let row = ProjectRow {
+            id: ProjectId::now_v7(),
+            workspace_id: workspace.id,
+            name: "proj1".into(),
+            external_ref: None,
+            created_at: Utc::now(),
+        };
+        let created = store.insert_project(row.clone()).await.unwrap();
+        assert_eq!(created.id, row.id);
+        let listed = store.list_projects().await.unwrap();
+        assert!(listed.iter().any(|p| p.id == row.id));
+    }
+
+    #[tokio::test]
+    async fn postgres_agents_round_trip() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace = a_workspace(&store).await;
+        let row = AgentRow {
+            id: AgentId::now_v7(),
+            workspace_id: workspace.id,
+            name: "agent1".into(),
+            adapter: "mcp".into(),
+            created_at: Utc::now(),
+        };
+        let created = store.insert_agent(row.clone()).await.unwrap();
+        assert_eq!(created.id, row.id);
+        let listed = store.list_agents().await.unwrap();
+        assert!(listed.iter().any(|a| a.id == row.id));
+    }
+
+    #[tokio::test]
+    async fn postgres_devices_round_trip() {
+        let Some(store) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let row = DeviceRow {
+            id: Uuid::now_v7(),
+            node_id: "node1".into(),
+            created_at: Utc::now(),
+        };
+        let created = store.insert_device(row.clone()).await.unwrap();
+        assert_eq!(created.id, row.id);
+        let listed = store.list_devices().await.unwrap();
+        assert!(listed.iter().any(|d| d.id == row.id));
     }
 }
