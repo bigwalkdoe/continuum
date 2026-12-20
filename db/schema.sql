@@ -36,7 +36,10 @@ CREATE TABLE projects (
     name TEXT NOT NULL,
     external_ref TEXT,
     metadata JSONB NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Composite key lets memories reference (project_id, workspace_id) so a
+    -- project can never belong to a different workspace than its memories.
+    CONSTRAINT projects_id_workspace_uk UNIQUE (id, workspace_id)
 );
 
 CREATE TABLE agents (
@@ -92,7 +95,7 @@ ON memory_events(project_id, recorded_at DESC);
 CREATE TABLE memories (
     id UUID PRIMARY KEY,
     workspace_id UUID NOT NULL REFERENCES workspaces(id),
-    project_id UUID REFERENCES projects(id),
+    project_id UUID,
 
     memory_type TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -118,7 +121,9 @@ CREATE TABLE memories (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
-    UNIQUE(id, workspace_id)
+    UNIQUE(id, workspace_id),
+    CONSTRAINT memories_project_workspace_fkey
+        FOREIGN KEY (project_id, workspace_id) REFERENCES projects (id, workspace_id)
 );
 
 CREATE INDEX memories_scope_idx

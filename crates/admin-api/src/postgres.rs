@@ -268,8 +268,20 @@ impl AdminStore for PostgresStore {
             return Err(StoreError::NotFound("workspace"));
         }
         if let Some(project_id) = memory.project_id {
-            if !self.project_exists(project_id).await? {
-                return Err(StoreError::NotFound("project"));
+            let project_workspace: Option<WorkspaceId> =
+                sqlx::query_scalar("SELECT workspace_id FROM projects WHERE id = $1")
+                    .bind(project_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            match project_workspace {
+                None => return Err(StoreError::NotFound("project")),
+                Some(workspace) if workspace != memory.workspace_id => {
+                    return Err(StoreError::CrossWorkspaceProject(format!(
+                        "project {project_id} does not belong to workspace {}",
+                        memory.workspace_id
+                    )));
+                }
+                Some(_) => {}
             }
         }
         let result = sqlx::query(
@@ -308,7 +320,7 @@ impl AdminStore for PostgresStore {
             // Foreign-key violation: a referenced row vanished between the
             // checks and the insert.
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
-                Err(fk_violation(db.constraint()))
+                Err(memory_fk_violation(db.constraint(), &memory))
             }
             Err(error) => Err(error.into()),
         }
@@ -604,6 +616,28 @@ fn fk_violation(constraint: Option<&str>) -> StoreError {
     match constraint {
         Some("memories_project_id_fkey") => StoreError::NotFound("project"),
         _ => StoreError::NotFound("workspace"),
+    }
+}
+
+/// Maps a violation of the composite project/workspace foreign key.
+fn composite_project_fk_violation(memory: &Memory) -> StoreError {
+    match memory.project_id {
+        Some(project_id) => StoreError::CrossWorkspaceProject(format!(
+            "project {project_id} does not belong to workspace {}",
+            memory.workspace_id
+        )),
+        None => StoreError::CrossWorkspaceProject(
+            "project does not belong to the memory's workspace".to_string(),
+        ),
+    }
+}
+
+/// Maps a foreign-key violation on `memories`, including the composite
+/// project/workspace constraint, to a clear store error.
+fn memory_fk_violation(constraint: Option<&str>, memory: &Memory) -> StoreError {
+    match constraint {
+        Some("memories_project_workspace_fkey") => composite_project_fk_violation(memory),
+        other => fk_violation(other),
     }
 }
 
@@ -930,6 +964,103 @@ mod tests {
         assert!(matches!(error, StoreError::NotFound("project")));
     }
 
+    #[tokio::test]
+    async fn postgres_memory_cross_workspace_project_rejected() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace_a = a_workspace(&store).await;
+        let workspace_b = a_workspace(&store).await;
+        let project_b = store
+            .insert_project(ProjectRow {
+                id: ProjectId::now_v7(),
+                workspace_id: workspace_b.id,
+                name: "other".into(),
+                external_ref: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let mut memory = a_memory(workspace_a.id);
+        memory.project_id = Some(project_b.id);
+        let error = store.insert_memory(memory.clone()).await.unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::CrossWorkspaceProject(message) if message.contains("does not belong")
+        ));
+        assert!(store.get_memory(memory.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn postgres_memories_project_workspace_fk_enforced() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace_a = a_workspace(&store).await;
+        let workspace_b = a_workspace(&store).await;
+        let project_b = store
+            .insert_project(ProjectRow {
+                id: ProjectId::now_v7(),
+                workspace_id: workspace_b.id,
+                name: "other".into(),
+                external_ref: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let memory = a_memory(workspace_a.id);
+        let error = match sqlx::query(
+            "INSERT INTO memories (
+                id, workspace_id, project_id, memory_type, title, content,
+                lifecycle_status, verification_status, authority, metadata, created_at
+            ) VALUES ($1, $2, $3, 'fact', 't', 'c', 'candidate', 'unverified', 'admin_api', '{}'::jsonb, now())",
+        )
+        .bind(memory.id)
+        .bind(workspace_a.id)
+        .bind(project_b.id)
+        .execute(&store.pool)
+        .await
+        {
+            Ok(_) => panic!("cross-workspace project insert must be rejected"),
+            Err(error) => error,
+        };
+        let sqlx::Error::Database(db) = &error else {
+            panic!("expected a database error, got {error}");
+        };
+        assert_eq!(db.code().as_deref(), Some("23503"));
+        assert_eq!(db.constraint(), Some("memories_project_workspace_fkey"));
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_same_workspace_project_linked() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace = a_workspace(&store).await;
+        let project = store
+            .insert_project(ProjectRow {
+                id: ProjectId::now_v7(),
+                workspace_id: workspace.id,
+                name: "own".into(),
+                external_ref: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let mut memory = a_memory(workspace.id);
+        memory.project_id = Some(project.id);
+        let stored = store.insert_memory(memory.clone()).await.unwrap();
+        assert_eq!(stored.project_id, Some(project.id));
+        let fetched = store.get_memory(memory.id).await.unwrap().unwrap();
+        assert_eq!(fetched.project_id, Some(project.id));
+    }
+
     #[test]
     fn fk_constraint_names_map_to_entities() {
         assert!(matches!(
@@ -942,6 +1073,28 @@ mod tests {
         ));
         assert!(matches!(
             fk_violation(None),
+            StoreError::NotFound("workspace")
+        ));
+    }
+
+    #[test]
+    fn memory_fk_violation_names_map_to_entities() {
+        let mut memory = a_memory(WorkspaceId::now_v7());
+        memory.project_id = Some(ProjectId::now_v7());
+        assert!(matches!(
+            memory_fk_violation(Some("memories_project_workspace_fkey"), &memory),
+            StoreError::CrossWorkspaceProject(message) if message.contains("does not belong")
+        ));
+        assert!(matches!(
+            memory_fk_violation(Some("memories_project_id_fkey"), &memory),
+            StoreError::NotFound("project")
+        ));
+        assert!(matches!(
+            memory_fk_violation(Some("memories_workspace_id_fkey"), &memory),
+            StoreError::NotFound("workspace")
+        ));
+        assert!(matches!(
+            memory_fk_violation(None, &memory),
             StoreError::NotFound("workspace")
         ));
     }
