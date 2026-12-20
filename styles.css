@@ -341,7 +341,7 @@ h3 {
   grid-template-columns: 1.02fr 0.98fr;
   gap: clamp(40px, 6vw, 80px);
   align-items: center;
-  padding-top: clamp(46px, 6.3vw, 86px);
+  padding-top: clamp(84px, 9vw, 124px);
   padding-bottom: clamp(72px, 10vw, 144px);
 }
 
