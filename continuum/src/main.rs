@@ -4,8 +4,43 @@
 //!   cargo run --bin continuum -- --host 0.0.0.0 --port 8080
 
 use clap::Parser;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
+
+/// Whether `host` names a loopback IP address.
+///
+/// Bracketed IPv6 (`[::1]`) is accepted; a bare hostname that is not an IP
+/// address returns false (treated as non-loopback, conservatively).
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Decide the address to bind, refusing non-loopback binds without opt-in.
+fn resolve_bind(host: &str, port: u16, allow_remote: bool) -> Result<SocketAddr, String> {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip: IpAddr = host.parse().map_err(|_| {
+        format!("bind host {host:?} is not an IP address; continuum binds numeric addresses only")
+    })?;
+    let addr = SocketAddr::new(ip, port);
+    if allow_remote || is_loopback(host) {
+        Ok(addr)
+    } else {
+        Err(format!(
+            "refusing to bind the admin API to non-loopback address {addr} without an explicit opt-in; \
+             pass --allow-remote or set CONTINUUM_ALLOW_REMOTE=1. The API has no authentication yet \
+             (see issue #6), so remote exposure is not safe by default."
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Continuum - Agent Continuity Infrastructure")]
@@ -51,4 +86,35 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_loopback, resolve_bind};
+
+    #[test]
+    fn loopback_allowed_without_opt_in() {
+        assert!(resolve_bind("127.0.0.1", 8080, false).is_ok());
+        assert!(resolve_bind("::1", 8080, false).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_refused_without_opt_in() {
+        assert!(resolve_bind("0.0.0.0", 8080, false).is_err());
+        assert!(resolve_bind("::", 8080, false).is_err());
+    }
+
+    #[test]
+    fn non_loopback_allowed_with_opt_in() {
+        assert!(resolve_bind("0.0.0.0", 8080, true).is_ok());
+        assert!(resolve_bind("192.168.1.10", 8080, true).is_ok());
+    }
+
+    #[test]
+    fn loopback_ip_helper() {
+        assert!(is_loopback("127.0.0.1"));
+        assert!(is_loopback("::1"));
+        assert!(!is_loopback("0.0.0.0"));
+        assert!(!is_loopback("::"));
+    }
 }
