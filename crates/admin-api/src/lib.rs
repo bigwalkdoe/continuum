@@ -882,6 +882,12 @@ fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
                 error: message.to_string(),
             }),
         ),
+        StoreError::Conflict(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: message.to_string(),
+            }),
+        ),
         StoreError::Database(message) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: message }),
