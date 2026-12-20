@@ -211,11 +211,11 @@ impl AdminStore for InMemoryStore {
     }
 
     async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory> {
-        self.inner
-            .write()
-            .await
-            .memories
-            .insert(memory.id, memory.clone());
+        let mut state = self.inner.write().await;
+        if !state.workspaces.contains_key(&memory.workspace_id) {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        state.memories.insert(memory.id, memory.clone());
         Ok(memory)
     }
 
@@ -257,10 +257,10 @@ mod tests {
     use super::*;
     use continuum_core::{MemoryLifecycleState, MemoryVerificationStatus};
 
-    fn candidate() -> Memory {
+    fn candidate(workspace_id: WorkspaceId) -> Memory {
         Memory::new_candidate(
             Uuid::now_v7(),
-            Uuid::now_v7(),
+            workspace_id,
             None,
             "fact".to_string(),
             "title".to_string(),
@@ -268,10 +268,33 @@ mod tests {
         )
     }
 
+    async fn store_with_workspace() -> (InMemoryStore, WorkspaceId) {
+        let store = InMemoryStore::new();
+        let workspace = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "ws".to_string(),
+            organization_id: None,
+            scope: "personal".to_string(),
+            created_at: Utc::now(),
+        };
+        let workspace = store.insert_workspace(workspace).await.unwrap();
+        (store, workspace.id)
+    }
+
+    #[tokio::test]
+    async fn in_memory_memory_requires_existing_workspace() {
+        let store = InMemoryStore::new();
+        let error = store
+            .insert_memory(candidate(Uuid::now_v7()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("workspace")));
+    }
+
     #[tokio::test]
     async fn in_memory_lifecycle_transitions() {
-        let store = InMemoryStore::new();
-        let memory = store.insert_memory(candidate()).await.unwrap();
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
         let accepted = store
             .transition_memory(memory.id, MemoryTransition::Accept)
             .await
@@ -295,8 +318,8 @@ mod tests {
 
     #[tokio::test]
     async fn in_memory_double_accept_fails() {
-        let store = InMemoryStore::new();
-        let memory = store.insert_memory(candidate()).await.unwrap();
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
         store
             .transition_memory(memory.id, MemoryTransition::Accept)
             .await

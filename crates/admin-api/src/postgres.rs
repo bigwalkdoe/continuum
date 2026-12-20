@@ -5,14 +5,16 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
 use crate::store::{
     AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
     StoreResult, WorkspaceRow,
 };
-use continuum_core::{MemoryId, OrganizationId, WorkspaceId};
+use continuum_core::{
+    MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId, WorkspaceId,
+};
 use continuum_memory::Memory;
 
 impl From<sqlx::Error> for StoreError {
@@ -250,25 +252,150 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
-    async fn insert_memory(&self, _memory: Memory) -> StoreResult<Memory> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory> {
+        if !self.workspace_exists(memory.workspace_id).await? {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        let result = sqlx::query(
+            "INSERT INTO memories (
+                id, workspace_id, project_id, memory_type, title, content,
+                subject_key, predicate, lifecycle_status, verification_status,
+                authority, confidence, valid_from, valid_until, source_event_id,
+                supersedes_id, metadata, created_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                $12::float8::numeric, $13, $14, $15, $16, $17::jsonb, $18
+            )",
+        )
+        .bind(memory.id)
+        .bind(memory.workspace_id)
+        .bind(memory.project_id)
+        .bind(&memory.memory_type)
+        .bind(&memory.title)
+        .bind(&memory.content)
+        .bind(&memory.subject_key)
+        .bind(&memory.predicate)
+        .bind(memory.lifecycle_status.as_str())
+        .bind(memory.verification_status.as_str())
+        .bind(&memory.authority)
+        .bind(memory.confidence)
+        .bind(memory.valid_from)
+        .bind(memory.valid_until)
+        .bind(memory.source_event_id)
+        .bind(memory.supersedes_id)
+        .bind(&memory.metadata)
+        .bind(memory.created_at)
+        .execute(&self.pool)
+        .await;
+        match result {
+            Ok(_) => Ok(memory),
+            // Foreign-key violation: the workspace vanished between the check
+            // and the insert.
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+                Err(StoreError::NotFound("workspace"))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
-    async fn get_memory(&self, _id: MemoryId) -> StoreResult<Option<Memory>> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+    async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>> {
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(memory_from_row).transpose()
     }
 
     async fn list_memories(&self) -> StoreResult<Vec<Memory>> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories ORDER BY id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(memory_from_row).collect()
     }
 
     async fn transition_memory(
         &self,
-        _id: MemoryId,
-        _transition: MemoryTransition,
+        id: MemoryId,
+        transition: MemoryTransition,
     ) -> StoreResult<Memory> {
-        unimplemented!("implemented in a later task of the postgres-admin-api plan")
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("memory"))?;
+        let mut memory = memory_from_row(&row)?;
+        let outcome = match transition {
+            MemoryTransition::Accept => memory.accept(),
+            MemoryTransition::Verify(verified) => memory.verify(verified),
+            MemoryTransition::Activate => memory.activate(),
+        };
+        outcome.map_err(|_| {
+            StoreError::InvalidTransition(match transition {
+                MemoryTransition::Accept => "cannot accept memory in current lifecycle state",
+                MemoryTransition::Verify(_) => "cannot verify memory in current lifecycle state",
+                MemoryTransition::Activate => "cannot activate memory in current lifecycle state",
+            })
+        })?;
+        sqlx::query(
+            "UPDATE memories SET lifecycle_status = $2, verification_status = $3, updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(memory.id)
+        .bind(memory.lifecycle_status.as_str())
+        .bind(memory.verification_status.as_str())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(memory)
     }
+}
+
+/// Columns selected when reading a memory; `confidence` and `metadata` are
+/// cast to types the domain model holds.
+const MEMORY_COLUMNS: &str = "id, workspace_id, project_id, memory_type, title, content, \
+     subject_key, predicate, lifecycle_status, verification_status, authority, \
+     confidence::float8 AS confidence, valid_from, valid_until, source_event_id, \
+     supersedes_id, metadata::text AS metadata, created_at";
+
+/// Rebuilds a domain [`Memory`] from a `memories` row.
+fn memory_from_row(row: &PgRow) -> StoreResult<Memory> {
+    let lifecycle_status: String = row.try_get("lifecycle_status")?;
+    let verification_status: String = row.try_get("verification_status")?;
+    Ok(Memory {
+        id: row.try_get("id")?,
+        workspace_id: row.try_get("workspace_id")?,
+        project_id: row.try_get("project_id")?,
+        memory_type: row.try_get("memory_type")?,
+        title: row.try_get("title")?,
+        content: row.try_get("content")?,
+        subject_key: row.try_get("subject_key")?,
+        predicate: row.try_get("predicate")?,
+        lifecycle_status: MemoryLifecycleState::parse(&lifecycle_status).ok_or_else(|| {
+            StoreError::Database(format!("unknown lifecycle status: {lifecycle_status}"))
+        })?,
+        verification_status: MemoryVerificationStatus::parse(&verification_status).ok_or_else(
+            || {
+                StoreError::Database(format!(
+                    "unknown verification status: {verification_status}"
+                ))
+            },
+        )?,
+        authority: row.try_get("authority")?,
+        confidence: row.try_get("confidence")?,
+        valid_from: row.try_get("valid_from")?,
+        valid_until: row.try_get("valid_until")?,
+        source_event_id: row.try_get("source_event_id")?,
+        supersedes_id: row.try_get("supersedes_id")?,
+        metadata: row.try_get("metadata")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 #[cfg(test)]
@@ -276,16 +403,24 @@ mod tests {
     use super::*;
     use crate::store::AdminStore;
     use chrono::Utc;
-    use continuum_core::{AgentId, OrganizationId, ProjectId};
+    use continuum_core::{
+        AgentId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId, ProjectId,
+    };
 
-    async fn test_store() -> Option<PostgresStore> {
+    /// Serializes the DB tests: one corrupt-row test would otherwise poison
+    /// `list_memories` in every test running in parallel.
+    static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn test_store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
+        let guard = DB_LOCK.lock().await;
         let url = std::env::var("DATABASE_URL").ok()?;
-        Some(PostgresStore::connect(&url).await.expect("connect"))
+        let store = PostgresStore::connect(&url).await.expect("connect");
+        Some((store, guard))
     }
 
     #[tokio::test]
     async fn postgres_organizations_round_trip() {
-        let Some(store) = test_store().await else {
+        let Some((store, _guard)) = test_store().await else {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
@@ -314,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_workspaces_round_trip() {
-        let Some(store) = test_store().await else {
+        let Some((store, _guard)) = test_store().await else {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
@@ -326,7 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_projects_round_trip() {
-        let Some(store) = test_store().await else {
+        let Some((store, _guard)) = test_store().await else {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
@@ -346,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_agents_round_trip() {
-        let Some(store) = test_store().await else {
+        let Some((store, _guard)) = test_store().await else {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
@@ -366,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_devices_round_trip() {
-        let Some(store) = test_store().await else {
+        let Some((store, _guard)) = test_store().await else {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
@@ -379,5 +514,165 @@ mod tests {
         assert_eq!(created.id, row.id);
         let listed = store.list_devices().await.unwrap();
         assert!(listed.iter().any(|d| d.id == row.id));
+    }
+
+    fn a_memory(workspace_id: WorkspaceId) -> Memory {
+        let mut memory = Memory::new_candidate(
+            MemoryId::now_v7(),
+            workspace_id,
+            None,
+            "fact".into(),
+            "title".into(),
+            "content".into(),
+        );
+        memory.authority = "admin_api".into();
+        memory
+    }
+
+    async fn a_stored_memory(store: &PostgresStore) -> Memory {
+        let workspace = a_workspace(store).await;
+        store.insert_memory(a_memory(workspace.id)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_crud_round_trip() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let memory = a_stored_memory(&store).await;
+        let fetched = store.get_memory(memory.id).await.unwrap().unwrap();
+        assert_eq!(fetched.id, memory.id);
+        assert_eq!(fetched.lifecycle_status, MemoryLifecycleState::Candidate);
+        assert_eq!(
+            fetched.verification_status,
+            MemoryVerificationStatus::Unverified
+        );
+        let listed = store.list_memories().await.unwrap();
+        assert!(listed.iter().any(|m| m.id == memory.id));
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_lifecycle_transitions() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let memory = a_stored_memory(&store).await;
+        let accepted = store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        assert_eq!(accepted.lifecycle_status, MemoryLifecycleState::Accepted);
+        let verified = store
+            .transition_memory(memory.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        assert_eq!(verified.lifecycle_status, MemoryLifecycleState::Verified);
+        assert_eq!(
+            verified.verification_status,
+            MemoryVerificationStatus::Verified
+        );
+        let active = store
+            .transition_memory(memory.id, MemoryTransition::Activate)
+            .await
+            .unwrap();
+        assert_eq!(active.lifecycle_status, MemoryLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_verify_false() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let memory = a_stored_memory(&store).await;
+        store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        let rejected = store
+            .transition_memory(memory.id, MemoryTransition::Verify(false))
+            .await
+            .unwrap();
+        assert_eq!(rejected.lifecycle_status, MemoryLifecycleState::Unverified);
+        assert_eq!(
+            rejected.verification_status,
+            MemoryVerificationStatus::Unverified
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_double_accept_fails() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let memory = a_stored_memory(&store).await;
+        store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        let error = store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::InvalidTransition(message) if message.contains("cannot accept memory")
+        ));
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_concurrent_accepts_exactly_one_wins() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let memory = a_stored_memory(&store).await;
+        let (first, second) = tokio::join!(
+            store.transition_memory(memory.id, MemoryTransition::Accept),
+            store.transition_memory(memory.id, MemoryTransition::Accept),
+        );
+        assert!(
+            first.is_ok() ^ second.is_ok(),
+            "first={first:?}, second={second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_corrupt_lifecycle_is_an_error() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let memory = a_stored_memory(&store).await;
+        sqlx::query("UPDATE memories SET lifecycle_status = 'bogus' WHERE id = $1")
+            .bind(memory.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let error = store.get_memory(memory.id).await.unwrap_err();
+        assert!(matches!(error, StoreError::Database(_)));
+        // Leave the database as we found it: a corrupt row would poison
+        // every later list_memories call.
+        sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(memory.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_unknown_workspace_is_not_found() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let error = store
+            .insert_memory(a_memory(WorkspaceId::now_v7()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("workspace")));
     }
 }
