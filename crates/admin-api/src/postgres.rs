@@ -333,6 +333,19 @@ impl AdminStore for PostgresStore {
         rows.iter().map(memory_from_row).collect()
     }
 
+    async fn list_memories_in_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<Vec<Memory>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE workspace_id = $1 ORDER BY id"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(memory_from_row).collect()
+    }
+
     async fn transition_memory(
         &self,
         id: MemoryId,
@@ -895,5 +908,20 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn postgres_list_memories_in_workspace_filters() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let ws1 = a_workspace(&store).await;
+        let ws2 = a_workspace(&store).await;
+        let in_ws1 = store.insert_memory(a_memory(ws1.id)).await.unwrap();
+        store.insert_memory(a_memory(ws2.id)).await.unwrap();
+        let listed = store.list_memories_in_workspace(ws1.id).await.unwrap();
+        assert!(listed.iter().any(|m| m.id == in_ws1.id));
+        assert!(listed.iter().all(|m| m.workspace_id == ws1.id));
     }
 }

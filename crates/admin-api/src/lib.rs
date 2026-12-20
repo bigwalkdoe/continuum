@@ -751,7 +751,11 @@ async fn compile_context(
     let compiler_version = payload
         .compiler_version
         .unwrap_or_else(|| "simple-v1".to_string());
-    let memories = state.store.list_memories().await.map_err(store_error)?;
+    let memories = state
+        .store
+        .list_memories_in_workspace(workspace_id)
+        .await
+        .map_err(store_error)?;
     let result = SimpleRetrievalEngine.search(
         &payload.task_description,
         workspace_id,
