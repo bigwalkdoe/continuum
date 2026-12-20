@@ -146,7 +146,7 @@ Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run
 
 # Setup: tools/list
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_get_memory]}}
+=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces]}}
 
 # 1. create workspace   (capture <WORKSPACE_ID> from the returned text)
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"continuum_create_workspace","arguments":{"name":"ws1"}}}

@@ -29,7 +29,10 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(CreateMemoryCandidate { api: api.clone() }),
         Box::new(AcceptMemory { api: api.clone() }),
         Box::new(VerifyMemory { api: api.clone() }),
+        Box::new(ActivateMemory { api: api.clone() }),
         Box::new(GetMemory { api: api.clone() }),
+        Box::new(ListMemories { api: api.clone() }),
+        Box::new(ListWorkspaces { api: api.clone() }),
     ]
 }
 
@@ -180,6 +183,80 @@ impl McpTool for GetMemory {
     }
 }
 
+struct ActivateMemory {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for ActivateMemory {
+    fn name(&self) -> &str {
+        "continuum_activate_memory"
+    }
+    fn description(&self) -> &str {
+        "Activate a verified memory."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "memory_id": { "type": "string" } },
+            "required": ["memory_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let memory_id = field(&params, "memory_id")?;
+        let memory = self.api.activate_memory(memory_id)?;
+        serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+struct ListMemories {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for ListMemories {
+    fn name(&self) -> &str {
+        "continuum_list_memories"
+    }
+    fn description(&self) -> &str {
+        "List all memories."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let _params = parse_input(input)?;
+        let memories = self.api.list_memories()?;
+        serde_json::to_string(&memories).map_err(|e| format!("serialize memories: {e}"))
+    }
+}
+
+struct ListWorkspaces {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for ListWorkspaces {
+    fn name(&self) -> &str {
+        "continuum_list_workspaces"
+    }
+    fn description(&self) -> &str {
+        "List all workspaces."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let _params = parse_input(input)?;
+        let workspaces = self.api.list_workspaces()?;
+        serde_json::to_string(&workspaces).map_err(|e| format!("serialize workspaces: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::memory_api::{Memory, MemoryApi, Workspace};
@@ -299,6 +376,32 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("memory not found: {memory_id}"))
         }
+
+        fn activate_memory(&self, memory_id: &str) -> Result<Memory, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("activate_memory {memory_id}"));
+            let mut memories = self.memories.lock().unwrap();
+            let mem = memories
+                .get_mut(memory_id)
+                .ok_or_else(|| format!("memory not found: {memory_id}"))?;
+            mem.lifecycle_status = "active".to_string();
+            Ok(mem.clone())
+        }
+
+        fn list_memories(&self) -> Result<Vec<Memory>, String> {
+            self.calls.lock().unwrap().push("list_memories".to_string());
+            Ok(self.memories.lock().unwrap().values().cloned().collect())
+        }
+
+        fn list_workspaces(&self) -> Result<Vec<Workspace>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push("list_workspaces".to_string());
+            Ok(self.workspaces.lock().unwrap().values().cloned().collect())
+        }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -310,16 +413,19 @@ mod tests {
     }
 
     #[test]
-    fn tools_register_all_five() {
+    fn tools_register_all() {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 8);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
         assert!(names.contains(&"continuum_verify_memory"));
+        assert!(names.contains(&"continuum_activate_memory"));
         assert!(names.contains(&"continuum_get_memory"));
+        assert!(names.contains(&"continuum_list_memories"));
+        assert!(names.contains(&"continuum_list_workspaces"));
     }
 
     #[test]
@@ -330,10 +436,13 @@ mod tests {
             let schema = tool_by_name(&tools, name).input_schema();
             schema["required"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect::<Vec<_>>()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
         };
         assert_eq!(required("continuum_create_workspace"), vec!["name"]);
         assert_eq!(
@@ -342,7 +451,10 @@ mod tests {
         );
         assert_eq!(required("continuum_accept_memory"), vec!["memory_id"]);
         assert_eq!(required("continuum_verify_memory"), vec!["memory_id"]);
+        assert_eq!(required("continuum_activate_memory"), vec!["memory_id"]);
         assert_eq!(required("continuum_get_memory"), vec!["memory_id"]);
+        assert!(required("continuum_list_memories").is_empty());
+        assert!(required("continuum_list_workspaces").is_empty());
     }
 
     #[test]
@@ -453,6 +565,50 @@ mod tests {
     }
 
     #[test]
+    fn activate_memory_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+        let out = create
+            .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+            .unwrap();
+        let mem_id = serde_json::from_str::<Memory>(&out).unwrap().id;
+        let activate = tool_by_name(&tools, "continuum_activate_memory");
+        let out = activate
+            .call(&format!(r#"{{"memory_id":"{mem_id}"}}"#))
+            .unwrap();
+        let mem: Memory = serde_json::from_str(&out).unwrap();
+        assert_eq!(mem.lifecycle_status, "active");
+    }
+
+    #[test]
+    fn list_memories_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+        create
+            .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+            .unwrap();
+        let list = tool_by_name(&tools, "continuum_list_memories");
+        let out = list.call("{}").unwrap();
+        let memories: Vec<Memory> = serde_json::from_str(&out).unwrap();
+        assert_eq!(memories.len(), 1);
+    }
+
+    #[test]
+    fn list_workspaces_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let create = tool_by_name(&tools, "continuum_create_workspace");
+        create.call(r#"{"name":"ws1"}"#).unwrap();
+        let list = tool_by_name(&tools, "continuum_list_workspaces");
+        let out = list.call("{}").unwrap();
+        let workspaces: Vec<Workspace> = serde_json::from_str(&out).unwrap();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].name, "ws1");
+    }
+
+    #[test]
     fn missing_required_field_is_an_error() {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api.clone());
@@ -499,7 +655,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "continuum");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

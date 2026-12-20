@@ -40,7 +40,10 @@ pub trait MemoryApi: Send + Sync {
     ) -> Result<Memory, String>;
     fn accept_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn verify_memory(&self, memory_id: &str, verified: bool) -> Result<Memory, String>;
+    fn activate_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn get_memory(&self, memory_id: &str) -> Result<Memory, String>;
+    fn list_memories(&self) -> Result<Vec<Memory>, String>;
+    fn list_workspaces(&self) -> Result<Vec<Workspace>, String>;
 }
 
 /// HTTP-backed implementation of [`MemoryApi`].
@@ -138,6 +141,21 @@ impl MemoryApi for HttpMemoryApi {
         let body = self.request("GET", &format!("/memories/{memory_id}"), None)?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
     }
+
+    fn activate_memory(&self, memory_id: &str) -> Result<Memory, String> {
+        let body = self.request("POST", &format!("/memories/{memory_id}/activate"), None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
+    }
+
+    fn list_memories(&self) -> Result<Vec<Memory>, String> {
+        let body = self.request("GET", "/memories", None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse memories: {e}"))
+    }
+
+    fn list_workspaces(&self) -> Result<Vec<Workspace>, String> {
+        let body = self.request("GET", "/workspaces", None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse workspaces: {e}"))
+    }
 }
 
 fn trim_trailing_slash(url: &str) -> String {
@@ -182,6 +200,38 @@ mod tests {
         let ws = api.create_workspace("ws1").unwrap();
         assert_eq!(ws.id, "00000000-0000-0000-0000-000000000001");
         assert_eq!(ws.name, "ws1");
+    }
+
+    const MEMORY_JSON: &str = r#"{"id":"00000000-0000-0000-0000-000000000003","workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c","lifecycle_status":"active","verification_status":"verified","authority":"admin_api","created_at":"2026-12-20T00:00:00Z"}"#;
+
+    #[test]
+    fn memory_api_activate_memory() {
+        let port = mock_server(&canned_response("200 OK", MEMORY_JSON));
+        let api = HttpMemoryApi::new(format!("http://127.0.0.1:{port}"));
+        let mem = api
+            .activate_memory("00000000-0000-0000-0000-000000000003")
+            .unwrap();
+        assert_eq!(mem.lifecycle_status, "active");
+    }
+
+    #[test]
+    fn memory_api_list_memories() {
+        let body = format!("[{MEMORY_JSON}]");
+        let port = mock_server(&canned_response("200 OK", &body));
+        let api = HttpMemoryApi::new(format!("http://127.0.0.1:{port}"));
+        let memories = api.list_memories().unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].id, "00000000-0000-0000-0000-000000000003");
+    }
+
+    #[test]
+    fn memory_api_list_workspaces() {
+        let body = r#"[{"id":"00000000-0000-0000-0000-000000000001","name":"ws1","organization_id":null,"scope":"global","created_at":"2026-12-20T00:00:00Z"}]"#;
+        let port = mock_server(&canned_response("200 OK", body));
+        let api = HttpMemoryApi::new(format!("http://127.0.0.1:{port}"));
+        let workspaces = api.list_workspaces().unwrap();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].name, "ws1");
     }
 
     #[test]
