@@ -85,7 +85,7 @@ h3 {
 }
 
 h1 {
-  font-size: clamp(2.65rem, 5.4vw, 4.85rem);
+  font-size: clamp(1.8rem, 3.6vw, 3.25rem);
 }
 
 .nowrap {
