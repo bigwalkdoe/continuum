@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::rejection::JsonRejection,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::Json,
     routing::{get, post},
@@ -19,8 +19,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage};
-use continuum_core::MemoryId;
-use continuum_memory::Memory;
+use continuum_core::{MemoryId, RelationType};
+use continuum_graph::Graph;
+use continuum_memory::{Memory, MemoryRelation};
 use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
 use uuid::Uuid;
 
@@ -106,6 +107,10 @@ impl AdminApiServer {
             // Context compiler
             .route("/context", post(compile_context))
             .route("/context/:id", get(get_context))
+            // Relations and graph analysis
+            .route("/relations", get(list_relations).post(create_relation))
+            .route("/graph/contradictions", get(graph_contradictions))
+            .route("/graph/cycles", get(graph_cycles))
             .with_state(state)
     }
 }
@@ -263,6 +268,47 @@ struct ContextItemResponse {
 struct CompileContextResponse {
     package: ContextPackageResponse,
     items: Vec<ContextItemResponse>,
+}
+
+#[derive(Deserialize)]
+struct CreateRelationRequest {
+    workspace_id: String,
+    source_memory_id: String,
+    target_memory_id: String,
+    relation_type: String,
+    confidence: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct RelationResponse {
+    id: String,
+    workspace_id: String,
+    source_memory_id: String,
+    target_memory_id: String,
+    relation_type: String,
+    confidence: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ListRelationsQuery {
+    workspace_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceQuery {
+    workspace_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ContradictionResponse {
+    source_memory_id: String,
+    target_memory_id: String,
+    confidence: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct CycleResponse {
+    memory_ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -818,6 +864,170 @@ async fn get_context(
     }))
 }
 
+/// Ensures `workspace_id` names an existing workspace.
+async fn validate_workspace(
+    state: &AppState,
+    workspace_id: Uuid,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if state
+        .store
+        .workspace_exists(workspace_id)
+        .await
+        .map_err(store_error)?
+    {
+        Ok(())
+    } else {
+        Err(bad_request("workspace not found"))
+    }
+}
+
+async fn create_relation(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateRelationRequest>,
+) -> Result<Json<RelationResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    let source_memory_id = Uuid::parse_str(&payload.source_memory_id)
+        .map_err(|_| bad_request("invalid source_memory_id"))?;
+    let target_memory_id = Uuid::parse_str(&payload.target_memory_id)
+        .map_err(|_| bad_request("invalid target_memory_id"))?;
+    let relation_type = RelationType::parse(&payload.relation_type)
+        .ok_or_else(|| bad_request("invalid relation_type"))?;
+    if let Some(confidence) = payload.confidence {
+        if !(0.0..=1.0).contains(&confidence) {
+            return Err(bad_request("confidence must be between 0 and 1"));
+        }
+    }
+    validate_workspace(&state, workspace_id).await?;
+    for memory_id in [source_memory_id, target_memory_id] {
+        let memory = state
+            .store
+            .get_memory(memory_id)
+            .await
+            .map_err(store_error)?;
+        match memory {
+            Some(memory) if memory.workspace_id == workspace_id => {}
+            _ => return Err(bad_request("memory not found")),
+        }
+    }
+    let relation = MemoryRelation {
+        id: Uuid::now_v7(),
+        workspace_id,
+        source_memory_id,
+        target_memory_id,
+        relation_type,
+        confidence: payload.confidence,
+    };
+    let relation = state
+        .store
+        .insert_relation(relation)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(relation_response(&relation)))
+}
+
+async fn list_relations(
+    State(state): State<AppState>,
+    Query(query): Query<ListRelationsQuery>,
+) -> Result<Json<Vec<RelationResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = match query.workspace_id.as_deref() {
+        None => None,
+        Some(text) => {
+            let id = Uuid::parse_str(text).map_err(|_| bad_request("invalid workspace_id"))?;
+            validate_workspace(&state, id).await?;
+            Some(id)
+        }
+    };
+    let relations = state
+        .store
+        .list_relations(workspace_id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(relations.iter().map(relation_response).collect()))
+}
+
+/// Loads the workspace's relations into a graph engine.
+async fn load_graph(
+    state: &AppState,
+    workspace_id: Uuid,
+) -> Result<Graph, (StatusCode, Json<ErrorResponse>)> {
+    let relations = state
+        .store
+        .list_relations(Some(workspace_id))
+        .await
+        .map_err(store_error)?;
+    let mut graph = Graph::new();
+    for relation in relations {
+        // Uniqueness is enforced at write time; ignore any duplicate here.
+        let _ = graph.add_edge(relation);
+    }
+    Ok(graph)
+}
+
+fn required_workspace_id(
+    query: &WorkspaceQuery,
+) -> Result<Uuid, (StatusCode, Json<ErrorResponse>)> {
+    let text = query
+        .workspace_id
+        .as_deref()
+        .ok_or_else(|| bad_request("workspace_id is required"))?;
+    Uuid::parse_str(text).map_err(|_| bad_request("invalid workspace_id"))
+}
+
+async fn graph_contradictions(
+    State(state): State<AppState>,
+    Query(query): Query<WorkspaceQuery>,
+) -> Result<Json<Vec<ContradictionResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = required_workspace_id(&query)?;
+    validate_workspace(&state, workspace_id).await?;
+    let graph = load_graph(&state, workspace_id).await?;
+    let memories = state
+        .store
+        .list_memories_in_workspace(workspace_id)
+        .await
+        .map_err(store_error)?;
+    let contradictions = graph.find_contradictions(&memories);
+    Ok(Json(
+        contradictions
+            .iter()
+            .map(|contradiction| ContradictionResponse {
+                source_memory_id: contradiction.source_memory_id.to_string(),
+                target_memory_id: contradiction.target_memory_id.to_string(),
+                confidence: contradiction.confidence,
+            })
+            .collect(),
+    ))
+}
+
+async fn graph_cycles(
+    State(state): State<AppState>,
+    Query(query): Query<WorkspaceQuery>,
+) -> Result<Json<Vec<CycleResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = required_workspace_id(&query)?;
+    validate_workspace(&state, workspace_id).await?;
+    let graph = load_graph(&state, workspace_id).await?;
+    let cycles = graph.detect_cycles();
+    Ok(Json(
+        cycles
+            .iter()
+            .map(|cycle| CycleResponse {
+                memory_ids: cycle.memory_ids.iter().map(|id| id.to_string()).collect(),
+            })
+            .collect(),
+    ))
+}
+
+fn relation_response(relation: &MemoryRelation) -> RelationResponse {
+    RelationResponse {
+        id: relation.id.to_string(),
+        workspace_id: relation.workspace_id.to_string(),
+        source_memory_id: relation.source_memory_id.to_string(),
+        target_memory_id: relation.target_memory_id.to_string(),
+        relation_type: relation.relation_type.as_str().to_string(),
+        confidence: relation.confidence,
+    }
+}
+
 fn package_response(package: &ContextPackage) -> ContextPackageResponse {
     ContextPackageResponse {
         id: package.id.to_string(),
@@ -881,6 +1091,12 @@ fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
             }),
         ),
         StoreError::InvalidTransition(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: message.to_string(),
+            }),
+        ),
+        StoreError::Conflict(message) => (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: message.to_string(),
@@ -1437,5 +1653,219 @@ mod tests {
         let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(mem["lifecycle_status"], "verified");
         assert_eq!(mem["verification_status"], "verified");
+    }
+
+    // -----------------------------------------------------------------------
+    // Graph / relation endpoints
+    // -----------------------------------------------------------------------
+
+    async fn post_relation(router: &Router, body: String) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/relations")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn get_json(router: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn relation_fixture() -> (AppState, Router, String, Memory, Memory) {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws = Uuid::parse_str(&workspace_id).unwrap();
+        let source = store_active_memory(&state, ws, "source", "cs").await;
+        let target = store_active_memory(&state, ws, "target", "ct").await;
+        (state, router, workspace_id, source, target)
+    }
+
+    #[tokio::test]
+    async fn test_relation_create_and_list() {
+        let (_state, router, workspace_id, source, target) = relation_fixture().await;
+        let (status, body) = post_relation(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"CONTRADICTS","confidence":0.8}}"#,
+                source.id, target.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["relation_type"], "CONTRADICTS");
+        assert_eq!(body["confidence"], 0.8);
+
+        let (status, list) =
+            get_json(&router, &format!("/relations?workspace_id={workspace_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let (_, all) = get_json(&router, "/relations").await;
+        assert!(all
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == body["id"]));
+    }
+
+    #[tokio::test]
+    async fn test_relation_invalid_type_is_400() {
+        let (_state, router, workspace_id, source, target) = relation_fixture().await;
+        let (status, body) = post_relation(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"BOGUS"}}"#,
+                source.id, target.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid relation_type");
+    }
+
+    #[tokio::test]
+    async fn test_relation_unknown_memory_is_400() {
+        let (_state, router, workspace_id, source, _target) = relation_fixture().await;
+        let (status, body) = post_relation(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"SUPPORTS"}}"#,
+                source.id,
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "memory not found");
+    }
+
+    #[tokio::test]
+    async fn test_relation_cross_workspace_memory_is_400() {
+        let (state, router, workspace_id, source, _target) = relation_fixture().await;
+        // a memory that lives in another workspace
+        let other_ws = create_workspace_id(&router).await;
+        let foreign =
+            store_active_memory(&state, Uuid::parse_str(&other_ws).unwrap(), "foreign", "cf").await;
+        let (status, body) = post_relation(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"SUPPORTS"}}"#,
+                source.id, foreign.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "memory not found");
+    }
+
+    #[tokio::test]
+    async fn test_relation_duplicate_is_400() {
+        let (_state, router, workspace_id, source, target) = relation_fixture().await;
+        let payload = format!(
+            r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"RELATED_TO"}}"#,
+            source.id, target.id
+        );
+        let (status, _) = post_relation(&router, payload.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = post_relation(&router, payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "duplicate relation");
+    }
+
+    #[tokio::test]
+    async fn test_graph_contradictions() {
+        let (_state, router, workspace_id, source, target) = relation_fixture().await;
+        let (status, _) = post_relation(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"CONTRADICTS","confidence":0.9}}"#,
+                source.id, target.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = get_json(
+            &router,
+            &format!("/graph/contradictions?workspace_id={workspace_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pairs = body.as_array().unwrap();
+        assert_eq!(pairs.len(), 1);
+        let pair = &pairs[0];
+        assert!(
+            (pair["source_memory_id"] == source.id.to_string()
+                && pair["target_memory_id"] == target.id.to_string())
+                || (pair["source_memory_id"] == target.id.to_string()
+                    && pair["target_memory_id"] == source.id.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_graph_cycles() {
+        let (_state, router, workspace_id, a, b) = relation_fixture().await;
+        for (source, target) in [(a.id, b.id), (b.id, a.id)] {
+            let (status, _) = post_relation(
+                &router,
+                format!(
+                    r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{source}","target_memory_id":"{target}","relation_type":"DEPENDS_ON"}}"#
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, body) = get_json(
+            &router,
+            &format!("/graph/cycles?workspace_id={workspace_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cycles = body.as_array().unwrap();
+        assert_eq!(cycles.len(), 1);
+        let ids: Vec<&str> = cycles[0]["memory_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&a.id.to_string().as_str()));
+        assert!(ids.contains(&b.id.to_string().as_str()));
+    }
+
+    #[tokio::test]
+    async fn test_graph_requires_workspace_id() {
+        let router = build_router().await;
+        let (status, body) = get_json(&router, "/graph/cycles").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "workspace_id is required");
+    }
+
+    #[tokio::test]
+    async fn test_workspace_scoped_gets_reject_unknown_workspace() {
+        let router = build_router().await;
+        let unknown = Uuid::now_v7();
+        for uri in [
+            format!("/relations?workspace_id={unknown}"),
+            format!("/graph/contradictions?workspace_id={unknown}"),
+            format!("/graph/cycles?workspace_id={unknown}"),
+        ] {
+            let (status, body) = get_json(&router, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "uri: {uri}");
+            assert_eq!(body["error"], "workspace not found", "uri: {uri}");
+        }
     }
 }
