@@ -135,6 +135,20 @@ curl http://127.0.0.1:8080/context/<CONTEXT_ID>
 
 Only active or verified memories are eligible; items are ranked by relevance with a token budget enforced.
 
+Link memories and run graph analysis:
+
+```bash
+curl -X POST http://127.0.0.1:8080/relations \
+  -H 'content-type: application/json' \
+  -d "{\"workspace_id\":\"$WORKSPACE\",\"source_memory_id\":\"$MEMORY\",\"target_memory_id\":\"<OTHER_MEMORY>\",\"relation_type\":\"CONTRADICTS\",\"confidence\":0.8}"
+
+curl "http://127.0.0.1:8080/relations?workspace_id=$WORKSPACE"
+curl "http://127.0.0.1:8080/graph/contradictions?workspace_id=$WORKSPACE"
+curl "http://127.0.0.1:8080/graph/cycles?workspace_id=$WORKSPACE"
+```
+
+Relation types: `DEPENDS_ON`, `SUPERSEDES`, `CONTRADICTS`, `SUPPORTS`, `DERIVED_FROM`, `BELONGS_TO`, `IMPLEMENTED_BY`, `BLOCKED_BY`, `RELATED_TO`.
+
 ### MCP quickstart: a verified agent flow
 
 The MCP server is a stdio JSON-RPC 2.0 program that proxies the five memory tools to the admin API. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
