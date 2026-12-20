@@ -69,6 +69,20 @@ impl MemoryLifecycleState {
             MemoryLifecycleState::Archived => "archived",
         }
     }
+
+    pub fn parse(s: &str) -> Option<MemoryLifecycleState> {
+        match s {
+            "candidate" => Some(MemoryLifecycleState::Candidate),
+            "accepted" => Some(MemoryLifecycleState::Accepted),
+            "verified" => Some(MemoryLifecycleState::Verified),
+            "unverified" => Some(MemoryLifecycleState::Unverified),
+            "active" => Some(MemoryLifecycleState::Active),
+            "contested" => Some(MemoryLifecycleState::Contested),
+            "superseded" => Some(MemoryLifecycleState::Superseded),
+            "archived" => Some(MemoryLifecycleState::Archived),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +96,14 @@ impl MemoryVerificationStatus {
         match self {
             MemoryVerificationStatus::Unverified => "unverified",
             MemoryVerificationStatus::Verified => "verified",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<MemoryVerificationStatus> {
+        match s {
+            "unverified" => Some(MemoryVerificationStatus::Unverified),
+            "verified" => Some(MemoryVerificationStatus::Verified),
+            _ => None,
         }
     }
 }
@@ -431,5 +453,36 @@ mod tests {
 
         let tc6 = TraceChain::execution_outcome(session_id);
         assert_eq!(tc6.steps[0].kind, TraceKind::ExecutionOutcome);
+    }
+
+    #[test]
+    fn lifecycle_state_round_trips_through_str() {
+        for state in [
+            MemoryLifecycleState::Candidate,
+            MemoryLifecycleState::Accepted,
+            MemoryLifecycleState::Verified,
+            MemoryLifecycleState::Unverified,
+            MemoryLifecycleState::Active,
+            MemoryLifecycleState::Contested,
+            MemoryLifecycleState::Superseded,
+            MemoryLifecycleState::Archived,
+        ] {
+            assert_eq!(MemoryLifecycleState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(MemoryLifecycleState::parse("bogus"), None);
+    }
+
+    #[test]
+    fn verification_status_round_trips_through_str() {
+        for status in [
+            MemoryVerificationStatus::Unverified,
+            MemoryVerificationStatus::Verified,
+        ] {
+            assert_eq!(
+                MemoryVerificationStatus::parse(status.as_str()),
+                Some(status)
+            );
+        }
+        assert_eq!(MemoryVerificationStatus::parse("bogus"), None);
     }
 }
