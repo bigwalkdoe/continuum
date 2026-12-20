@@ -1,0 +1,524 @@
+//! Memory tools for `continuum-mcp`.
+//!
+//! Each tool is a thin client of the admin HTTP API; lifecycle decisions stay
+//! server-side.
+
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use super::memory_api::MemoryApi;
+use super::McpTool;
+
+/// Extracts a required string field, or returns a clear MCP error.
+fn field<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing required field: {key}"))
+}
+
+/// Parses `input` as a JSON object, or returns a clear MCP error.
+fn parse_input(input: &str) -> Result<Value, String> {
+    serde_json::from_str(input).map_err(|e| format!("invalid JSON input: {e}"))
+}
+
+/// Builds the five memory tools, each backed by `api`.
+pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
+    vec![
+        Box::new(CreateWorkspace { api: api.clone() }),
+        Box::new(CreateMemoryCandidate { api: api.clone() }),
+        Box::new(AcceptMemory { api: api.clone() }),
+        Box::new(VerifyMemory { api: api.clone() }),
+        Box::new(GetMemory { api: api.clone() }),
+    ]
+}
+
+struct CreateWorkspace {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for CreateWorkspace {
+    fn name(&self) -> &str {
+        "continuum_create_workspace"
+    }
+    fn description(&self) -> &str {
+        "Create a workspace."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let name = field(&params, "name")?;
+        let workspace = self.api.create_workspace(name)?;
+        serde_json::to_string(&workspace).map_err(|e| format!("serialize workspace: {e}"))
+    }
+}
+
+struct CreateMemoryCandidate {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for CreateMemoryCandidate {
+    fn name(&self) -> &str {
+        "continuum_create_memory_candidate"
+    }
+    fn description(&self) -> &str {
+        "Create a candidate memory."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "workspace_id": { "type": "string" },
+                "memory_type": { "type": "string" },
+                "title": { "type": "string" },
+                "content": { "type": "string" }
+            },
+            "required": ["workspace_id", "memory_type", "title", "content"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let workspace_id = field(&params, "workspace_id")?;
+        let memory_type = field(&params, "memory_type")?;
+        let title = field(&params, "title")?;
+        let content = field(&params, "content")?;
+        let memory = self
+            .api
+            .create_memory_candidate(workspace_id, memory_type, title, content)?;
+        serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+struct AcceptMemory {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for AcceptMemory {
+    fn name(&self) -> &str {
+        "continuum_accept_memory"
+    }
+    fn description(&self) -> &str {
+        "Accept a candidate memory."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "memory_id": { "type": "string" } },
+            "required": ["memory_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let memory_id = field(&params, "memory_id")?;
+        let memory = self.api.accept_memory(memory_id)?;
+        serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+struct VerifyMemory {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for VerifyMemory {
+    fn name(&self) -> &str {
+        "continuum_verify_memory"
+    }
+    fn description(&self) -> &str {
+        "Verify or reject a memory."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "memory_id": { "type": "string" },
+                "verified": { "type": "boolean" }
+            },
+            "required": ["memory_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let memory_id = field(&params, "memory_id")?;
+        let verified = params
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let memory = self.api.verify_memory(memory_id, verified)?;
+        serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+struct GetMemory {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for GetMemory {
+    fn name(&self) -> &str {
+        "continuum_get_memory"
+    }
+    fn description(&self) -> &str {
+        "Get a memory by id."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "memory_id": { "type": "string" } },
+            "required": ["memory_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let memory_id = field(&params, "memory_id")?;
+        let memory = self.api.get_memory(memory_id)?;
+        serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::memory_api::{Memory, MemoryApi, Workspace};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    struct FakeApi {
+        workspaces: Mutex<HashMap<String, Workspace>>,
+        memories: Mutex<HashMap<String, Memory>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeApi {
+        fn new() -> Self {
+            Self {
+                workspaces: Mutex::new(HashMap::new()),
+                memories: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl MemoryApi for FakeApi {
+        fn create_workspace(&self, name: &str) -> Result<Workspace, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("create_workspace {name}"));
+            let id = Uuid::now_v7().to_string();
+            let ws = Workspace {
+                id: id.clone(),
+                name: name.to_string(),
+            };
+            self.workspaces
+                .lock()
+                .unwrap()
+                .insert(id.clone(), ws.clone());
+            Ok(ws)
+        }
+
+        fn create_memory_candidate(
+            &self,
+            workspace_id: &str,
+            memory_type: &str,
+            title: &str,
+            content: &str,
+        ) -> Result<Memory, String> {
+            self.calls.lock().unwrap().push(format!(
+                "create_memory_candidate {workspace_id} {memory_type} {title}"
+            ));
+            let id = Uuid::now_v7().to_string();
+            let mem = Memory {
+                id: id.clone(),
+                workspace_id: workspace_id.to_string(),
+                memory_type: memory_type.to_string(),
+                title: title.to_string(),
+                content: content.to_string(),
+                lifecycle_status: "candidate".to_string(),
+                verification_status: "unverified".to_string(),
+                authority: "agent_observed".to_string(),
+                created_at: "2026-12-20T00:00:00Z".to_string(),
+            };
+            self.memories
+                .lock()
+                .unwrap()
+                .insert(id.clone(), mem.clone());
+            Ok(mem)
+        }
+
+        fn accept_memory(&self, memory_id: &str) -> Result<Memory, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("accept_memory {memory_id}"));
+            let mut memories = self.memories.lock().unwrap();
+            let mem = memories
+                .get_mut(memory_id)
+                .ok_or_else(|| format!("memory not found: {memory_id}"))?;
+            mem.lifecycle_status = "accepted".to_string();
+            Ok(mem.clone())
+        }
+
+        fn verify_memory(&self, memory_id: &str, verified: bool) -> Result<Memory, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("verify_memory {memory_id} {verified}"));
+            let mut memories = self.memories.lock().unwrap();
+            let mem = memories
+                .get_mut(memory_id)
+                .ok_or_else(|| format!("memory not found: {memory_id}"))?;
+            if verified {
+                mem.lifecycle_status = "verified".to_string();
+                mem.verification_status = "verified".to_string();
+            } else {
+                mem.lifecycle_status = "unverified".to_string();
+                mem.verification_status = "unverified".to_string();
+            }
+            Ok(mem.clone())
+        }
+
+        fn get_memory(&self, memory_id: &str) -> Result<Memory, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("get_memory {memory_id}"));
+            self.memories
+                .lock()
+                .unwrap()
+                .get(memory_id)
+                .cloned()
+                .ok_or_else(|| format!("memory not found: {memory_id}"))
+        }
+    }
+
+    fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
+        tools
+            .iter()
+            .find(|t| t.name() == name)
+            .map(|t| t.as_ref())
+            .unwrap_or_else(|| panic!("tool {name} not found"))
+    }
+
+    #[test]
+    fn tools_register_all_five() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api);
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert_eq!(tools.len(), 5);
+        assert!(names.contains(&"continuum_create_workspace"));
+        assert!(names.contains(&"continuum_create_memory_candidate"));
+        assert!(names.contains(&"continuum_accept_memory"));
+        assert!(names.contains(&"continuum_verify_memory"));
+        assert!(names.contains(&"continuum_get_memory"));
+    }
+
+    #[test]
+    fn tool_schemas_require_the_right_fields() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api);
+        let required = |name: &str| {
+            let schema = tool_by_name(&tools, name).input_schema();
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(required("continuum_create_workspace"), vec!["name"]);
+        assert_eq!(
+            required("continuum_create_memory_candidate"),
+            vec!["workspace_id", "memory_type", "title", "content"]
+        );
+        assert_eq!(required("continuum_accept_memory"), vec!["memory_id"]);
+        assert_eq!(required("continuum_verify_memory"), vec!["memory_id"]);
+        assert_eq!(required("continuum_get_memory"), vec!["memory_id"]);
+    }
+
+    #[test]
+    fn create_workspace_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let tool = tool_by_name(&tools, "continuum_create_workspace");
+        let out = tool.call(r#"{"name":"ws1"}"#).unwrap();
+        let ws: Workspace = serde_json::from_str(&out).unwrap();
+        assert_eq!(ws.name, "ws1");
+        assert!(!ws.id.is_empty());
+        assert!(api.calls().contains(&"create_workspace ws1".to_string()));
+    }
+
+    #[test]
+    fn create_memory_candidate_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let tool = tool_by_name(&tools, "continuum_create_memory_candidate");
+        let out = tool
+            .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+            .unwrap();
+        let mem: Memory = serde_json::from_str(&out).unwrap();
+        assert_eq!(mem.lifecycle_status, "candidate");
+        assert_eq!(mem.verification_status, "unverified");
+        assert_eq!(mem.title, "t");
+    }
+
+    #[test]
+    fn accept_memory_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let mem_id = {
+            let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+            let out = create
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+                .unwrap();
+            serde_json::from_str::<Memory>(&out).unwrap().id
+        };
+        let accept = tool_by_name(&tools, "continuum_accept_memory");
+        let out = accept
+            .call(&format!(r#"{{"memory_id":"{mem_id}"}}"#))
+            .unwrap();
+        let mem: Memory = serde_json::from_str(&out).unwrap();
+        assert_eq!(mem.lifecycle_status, "accepted");
+    }
+
+    #[test]
+    fn verify_memory_true_and_false() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let mem_id = {
+            let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+            let out = create
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+                .unwrap();
+            serde_json::from_str::<Memory>(&out).unwrap().id
+        };
+        // accept first (required lifecycle predecessor)
+        let accept = tool_by_name(&tools, "continuum_accept_memory");
+        accept
+            .call(&format!(r#"{{"memory_id":"{mem_id}"}}"#))
+            .unwrap();
+
+        let verify = tool_by_name(&tools, "continuum_verify_memory");
+        let out = verify
+            .call(&format!(r#"{{"memory_id":"{mem_id}","verified":true}}"#))
+            .unwrap();
+        let mem: Memory = serde_json::from_str(&out).unwrap();
+        assert_eq!(mem.lifecycle_status, "verified");
+        assert_eq!(mem.verification_status, "verified");
+
+        // a second memory, verify false
+        let mem_id2 = {
+            let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+            let out = create
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t2","content":"c2"}"#)
+                .unwrap();
+            serde_json::from_str::<Memory>(&out).unwrap().id
+        };
+        accept
+            .call(&format!(r#"{{"memory_id":"{mem_id2}"}}"#))
+            .unwrap();
+        let out = verify
+            .call(&format!(r#"{{"memory_id":"{mem_id2}","verified":false}}"#))
+            .unwrap();
+        let mem: Memory = serde_json::from_str(&out).unwrap();
+        assert_eq!(mem.lifecycle_status, "unverified");
+        assert_eq!(mem.verification_status, "unverified");
+    }
+
+    #[test]
+    fn get_memory_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let mem_id = {
+            let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+            let out = create
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+                .unwrap();
+            serde_json::from_str::<Memory>(&out).unwrap().id
+        };
+        let get = tool_by_name(&tools, "continuum_get_memory");
+        let out = get.call(&format!(r#"{{"memory_id":"{mem_id}"}}"#)).unwrap();
+        let mem: Memory = serde_json::from_str(&out).unwrap();
+        assert_eq!(mem.id, mem_id);
+        assert_eq!(mem.lifecycle_status, "candidate");
+    }
+
+    #[test]
+    fn missing_required_field_is_an_error() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let tool = tool_by_name(&tools, "continuum_create_workspace");
+        let err = tool.call("{}").unwrap_err();
+        assert!(err.contains("missing required field: name"), "err: {err}");
+    }
+
+    #[test]
+    fn malformed_json_input_is_an_error() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let tool = tool_by_name(&tools, "continuum_get_memory");
+        let err = tool.call("{not json").unwrap_err();
+        assert!(err.contains("invalid JSON input"), "err: {err}");
+    }
+
+    #[test]
+    fn unknown_memory_is_an_error() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let get = tool_by_name(&tools, "continuum_get_memory");
+        let err = get
+            .call(r#"{"memory_id":"00000000-0000-0000-0000-000000000000"}"#)
+            .unwrap_err();
+        assert!(err.contains("memory not found"), "err: {err}");
+    }
+
+    #[test]
+    fn stdio_initialize_list_and_call() {
+        let api = Arc::new(FakeApi::new());
+        let input_bytes = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\
+                         \n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\
+                         \n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\
+                         {\"name\":\"continuum_create_workspace\",\"arguments\":{\"name\":\"ws1\"}}}\n";
+        let mut input: &[u8] = input_bytes;
+        let mut output = Vec::new();
+        crate::run_with(&mut input, &mut output, api).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "lines: {lines:?}");
+
+        let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "continuum");
+
+        let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+
+        let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        let text = call["result"]["content"][0]["text"].as_str().unwrap();
+        let ws: Workspace = serde_json::from_str(text).unwrap();
+        assert_eq!(ws.name, "ws1");
+    }
+
+    #[test]
+    fn stdio_tool_error_is_error_frame() {
+        let api = Arc::new(FakeApi::new());
+        let input_bytes = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\
+                         {\"name\":\"continuum_get_memory\",\"arguments\":\
+                         {\"memory_id\":\"00000000-0000-0000-0000-000000000000\"}}}\n";
+        let mut input: &[u8] = input_bytes;
+        let mut output = Vec::new();
+        crate::run_with(&mut input, &mut output, api).unwrap();
+        let line = String::from_utf8(output).unwrap();
+        let response: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["error"].is_null());
+    }
+}

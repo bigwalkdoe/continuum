@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
+    extract::rejection::JsonRejection,
     extract::{Path, State},
     http::StatusCode,
     response::Json,
     routing::{get, post},
     Router,
 };
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -637,7 +637,7 @@ async fn accept_memory(
 async fn verify_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    body: bytes::Bytes,
+    body: Result<Json<VerifyMemoryRequest>, JsonRejection>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = match Uuid::parse_str(&id) {
         Ok(id) => id,
@@ -650,18 +650,20 @@ async fn verify_memory(
             ))
         }
     };
-    let verified = if body.is_empty() {
-        true
-    } else {
-        serde_json::from_slice::<VerifyMemoryRequest>(&body).map_err(|_| {
-            (
+    let verified = match body {
+        Ok(Json(request)) => request.verified,
+        // An empty body means "verify", so the original no-body call keeps
+        // working (with or without a JSON content-type).
+        Err(JsonRejection::MissingJsonContentType(_)) => true,
+        Err(JsonRejection::JsonSyntaxError(rejection)) if rejection.body_text().is_empty() => true,
+        Err(_) => {
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
                     error: "invalid verify body".to_string(),
                 }),
-            )
-        })?
-        .verified
+            ))
+        }
     };
     let mut inner = state.inner.write().await;
     let memory = match inner.memories.get_mut(&memory_id) {
