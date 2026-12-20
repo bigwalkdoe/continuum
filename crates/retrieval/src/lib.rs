@@ -77,7 +77,7 @@ impl RetrievalEngine for SimpleRetrievalEngine {
 
         for (rank, (score, m)) in (1_i64..).zip(scored) {
             let cost = (m.title.chars().count() + m.content.chars().count()) as i64;
-            if token_count + cost > token_budget && !items.is_empty() {
+            if token_count + cost > token_budget {
                 break;
             }
             token_count += cost;
@@ -242,6 +242,17 @@ mod tests {
         let result = engine.search("task", ws, 1500, &memories);
         assert!(result.total_token_count <= 1500);
         assert!(!result.items.is_empty());
+    }
+
+    #[test]
+    fn test_search_strict_budget_drops_oversized_first_item() {
+        let ws = WorkspaceId::now_v7();
+        let huge = "x".repeat(1000);
+        let memories = vec![make_memory(ws, MemoryLifecycleState::Active, "big", &huge)];
+        let engine = SimpleRetrievalEngine;
+        let result = engine.search("task", ws, 10, &memories);
+        assert!(result.items.is_empty());
+        assert_eq!(result.total_token_count, 0);
     }
 
     #[test]
