@@ -30,6 +30,7 @@ pub struct Checkpoint {
     pub checksum: String,
 }
 
+#[derive(Clone, Debug)]
 pub struct ContextPackage {
     pub id: ContextPackageId,
     pub workspace_id: WorkspaceId,
@@ -42,6 +43,7 @@ pub struct ContextPackage {
     pub manifest_hash: String,
 }
 
+#[derive(Clone, Debug)]
 pub struct ContextItem {
     pub context_id: ContextPackageId,
     pub memory_id: MemoryId,

@@ -12,9 +12,10 @@ use crate::store::{
     AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
     StoreResult, WorkspaceRow,
 };
+use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
-    MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId, ProjectId,
-    WorkspaceId,
+    ContextPackageId, MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId,
+    ProjectId, WorkspaceId,
 };
 use continuum_memory::Memory;
 
@@ -369,6 +370,21 @@ impl AdminStore for PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(memory)
+    }
+
+    async fn insert_context_package(
+        &self,
+        _package: ContextPackage,
+        _items: Vec<ContextItem>,
+    ) -> StoreResult<(ContextPackage, Vec<ContextItem>)> {
+        unimplemented!("implemented in a later task of the context-compiler plan")
+    }
+
+    async fn get_context_package(
+        &self,
+        _id: ContextPackageId,
+    ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>> {
+        unimplemented!("implemented in a later task of the context-compiler plan")
     }
 }
 

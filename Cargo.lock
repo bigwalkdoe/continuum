@@ -336,6 +336,7 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "continuum-continuity",
  "continuum-core",
  "continuum-memory",
  "serde",
