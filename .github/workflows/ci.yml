@@ -17,6 +17,22 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: continuum
+          POSTGRES_USER: continuum
+          POSTGRES_PASSWORD: continuum
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://continuum:continuum@localhost:5432/continuum
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -28,6 +44,9 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Load schema
+        run: psql "$DATABASE_URL" -f db/schema.sql
 
       - name: Format
         run: cargo fmt --all -- --check
