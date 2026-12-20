@@ -84,7 +84,6 @@ mod error {
 }
 
 /// MCP server exposing registered tools over stdio JSON-RPC 2.0.
-
 pub mod memory_api;
 pub mod memory_tools;
 pub struct McpServer {
@@ -353,7 +352,10 @@ mod tests {
                 "params": { "name": "schema_tool", "arguments": { "text": "hello" } }
             }))
             .unwrap();
-        assert_eq!(response["result"]["content"][0]["text"], r#"{"text":"hello"}"#);
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            r#"{"text":"hello"}"#
+        );
     }
 
     #[test]
