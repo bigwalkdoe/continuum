@@ -15,7 +15,7 @@ use crate::store::{
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
     ContextPackageId, MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId,
-    ProjectId, WorkspaceId,
+    ProjectId, RelationType, WorkspaceId,
 };
 use continuum_memory::{Memory, MemoryRelation};
 
@@ -497,16 +497,99 @@ impl AdminStore for PostgresStore {
         Ok(Some((package, items)))
     }
 
-    async fn insert_relation(&self, _relation: MemoryRelation) -> StoreResult<MemoryRelation> {
-        unimplemented!("implemented in a later task of the graph-plane plan")
+    async fn insert_relation(&self, relation: MemoryRelation) -> StoreResult<MemoryRelation> {
+        let result = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(
+            "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
+                target_memory_id, relation_type, confidence)
+             VALUES ($1, $2, $3, $4, $5, $6::float8::numeric)
+             RETURNING id, workspace_id, source_memory_id, target_memory_id,
+                relation_type, confidence::float8",
+        )
+        .bind(relation.id)
+        .bind(relation.workspace_id)
+        .bind(relation.source_memory_id)
+        .bind(relation.target_memory_id)
+        .bind(relation.relation_type.as_str())
+        .bind(relation.confidence)
+        .fetch_one(&self.pool)
+        .await;
+        match result {
+            Ok((
+                id,
+                workspace_id,
+                source_memory_id,
+                target_memory_id,
+                relation_type,
+                confidence,
+            )) => Ok(MemoryRelation {
+                id,
+                workspace_id,
+                source_memory_id,
+                target_memory_id,
+                relation_type: parse_relation_type(&relation_type)?,
+                confidence,
+            }),
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                Err(StoreError::Conflict("duplicate relation"))
+            }
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+                Err(StoreError::NotFound("memory"))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn list_relations(
         &self,
-        _workspace_id: Option<WorkspaceId>,
+        workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>> {
-        unimplemented!("implemented in a later task of the graph-plane plan")
+        const COLUMNS: &str = "id, workspace_id, source_memory_id, target_memory_id, \
+             relation_type, confidence::float8";
+        let rows = match workspace_id {
+            Some(workspace_id) => {
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(&format!(
+                    "SELECT {COLUMNS} FROM memory_relations WHERE workspace_id = $1 ORDER BY id"
+                ))
+                .bind(workspace_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(&format!(
+                    "SELECT {COLUMNS} FROM memory_relations ORDER BY id"
+                ))
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    workspace_id,
+                    source_memory_id,
+                    target_memory_id,
+                    relation_type,
+                    confidence,
+                )| {
+                    Ok(MemoryRelation {
+                        id,
+                        workspace_id,
+                        source_memory_id,
+                        target_memory_id,
+                        relation_type: parse_relation_type(&relation_type)?,
+                        confidence,
+                    })
+                },
+            )
+            .collect()
     }
+}
+
+/// Parses a stored relation type, surfacing corrupt text as a store error.
+fn parse_relation_type(text: &str) -> StoreResult<RelationType> {
+    RelationType::parse(text)
+        .ok_or_else(|| StoreError::Database(format!("unknown relation type: {text}")))
 }
 
 /// Columns selected when reading a memory; `confidence` and `metadata` are
@@ -563,7 +646,7 @@ mod tests {
     use super::*;
     use crate::store::AdminStore;
     use chrono::Utc;
-    use continuum_core::AgentId;
+    use continuum_core::{AgentId, RelationType};
 
     /// Serializes the DB tests: one corrupt-row test would otherwise poison
     /// `list_memories` in every test running in parallel.
@@ -934,5 +1017,55 @@ mod tests {
         let listed = store.list_memories_in_workspace(ws1.id).await.unwrap();
         assert!(listed.iter().any(|m| m.id == in_ws1.id));
         assert!(listed.iter().all(|m| m.workspace_id == ws1.id));
+    }
+
+    async fn a_relation_ready(store: &PostgresStore) -> MemoryRelation {
+        let workspace = a_workspace(store).await;
+        let source = store.insert_memory(a_memory(workspace.id)).await.unwrap();
+        let target = store.insert_memory(a_memory(workspace.id)).await.unwrap();
+        MemoryRelation {
+            id: Uuid::now_v7(),
+            workspace_id: workspace.id,
+            source_memory_id: source.id,
+            target_memory_id: target.id,
+            relation_type: RelationType::Contradicts,
+            confidence: Some(0.8),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_relation_round_trip() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let relation = a_relation_ready(&store).await;
+        let stored = store.insert_relation(relation.clone()).await.unwrap();
+        assert_eq!(stored.id, relation.id);
+        let listed = store
+            .list_relations(Some(relation.workspace_id))
+            .await
+            .unwrap();
+        let found = listed.iter().find(|r| r.id == relation.id).unwrap();
+        assert_eq!(found.relation_type, RelationType::Contradicts);
+        assert_eq!(found.confidence, Some(0.8));
+        assert_eq!(found.source_memory_id, relation.source_memory_id);
+        assert_eq!(found.target_memory_id, relation.target_memory_id);
+    }
+
+    #[tokio::test]
+    async fn postgres_duplicate_relation_is_conflict() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let relation = a_relation_ready(&store).await;
+        store.insert_relation(relation.clone()).await.unwrap();
+        let duplicate = MemoryRelation {
+            id: Uuid::now_v7(),
+            ..relation
+        };
+        let error = store.insert_relation(duplicate).await.unwrap_err();
+        assert!(matches!(error, StoreError::Conflict("duplicate relation")));
     }
 }
