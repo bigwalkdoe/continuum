@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use continuum_core::{AgentId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
+use continuum_continuity::{ContextItem, ContextPackage};
+use continuum_core::{AgentId, ContextPackageId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
 use continuum_memory::Memory;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -64,6 +65,16 @@ pub trait AdminStore: Send + Sync {
         id: MemoryId,
         transition: MemoryTransition,
     ) -> StoreResult<Memory>;
+
+    async fn insert_context_package(
+        &self,
+        package: ContextPackage,
+        items: Vec<ContextItem>,
+    ) -> StoreResult<(ContextPackage, Vec<ContextItem>)>;
+    async fn get_context_package(
+        &self,
+        id: ContextPackageId,
+    ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>>;
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +127,7 @@ pub struct InMemoryState {
     pub agents: HashMap<AgentId, AgentRow>,
     pub devices: HashMap<Uuid, DeviceRow>,
     pub memories: HashMap<MemoryId, Memory>,
+    pub context_packages: HashMap<ContextPackageId, (ContextPackage, Vec<ContextItem>)>,
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
@@ -260,6 +272,26 @@ impl AdminStore for InMemoryStore {
         }
         Ok(memory.clone())
     }
+
+    async fn insert_context_package(
+        &self,
+        package: ContextPackage,
+        items: Vec<ContextItem>,
+    ) -> StoreResult<(ContextPackage, Vec<ContextItem>)> {
+        self.inner
+            .write()
+            .await
+            .context_packages
+            .insert(package.id, (package.clone(), items.clone()));
+        Ok((package, items))
+    }
+
+    async fn get_context_package(
+        &self,
+        id: ContextPackageId,
+    ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>> {
+        Ok(self.inner.read().await.context_packages.get(&id).cloned())
+    }
 }
 
 #[cfg(test)]
@@ -363,5 +395,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound("memory")));
+    }
+
+    #[tokio::test]
+    async fn in_memory_context_package_round_trip() {
+        use continuum_continuity::assemble_context_package;
+
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let (package, items) = assemble_context_package(
+            workspace_id,
+            "task",
+            "v1",
+            "cv1",
+            100,
+            5,
+            &[(memory.id, 1, Some(0.5), "reason".to_string())],
+        );
+        let (stored_pkg, stored_items) = store
+            .insert_context_package(package.clone(), items.clone())
+            .await
+            .unwrap();
+        assert_eq!(stored_pkg.id, package.id);
+        assert_eq!(stored_items.len(), 1);
+        let (read_pkg, read_items) = store
+            .get_context_package(package.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_pkg.id, package.id);
+        assert_eq!(read_items.len(), 1);
+        assert_eq!(read_items[0].memory_id, memory.id);
+        assert_eq!(read_items[0].relevance_score, Some(0.5));
+    }
+
+    #[tokio::test]
+    async fn in_memory_unknown_context_package_is_none() {
+        let store = InMemoryStore::new();
+        assert!(store
+            .get_context_package(Uuid::now_v7())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

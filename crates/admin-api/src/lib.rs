@@ -18,7 +18,10 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage};
+use continuum_core::MemoryId;
 use continuum_memory::Memory;
+use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
 use uuid::Uuid;
 
 pub mod postgres;
@@ -100,6 +103,9 @@ impl AdminApiServer {
             .route("/memories/:id/accept", post(accept_memory))
             .route("/memories/:id/verify", post(verify_memory))
             .route("/memories/:id/activate", post(activate_memory))
+            // Context compiler
+            .route("/context", post(compile_context))
+            .route("/context/:id", get(get_context))
             .with_state(state)
     }
 }
@@ -222,6 +228,41 @@ struct MemoryResponse {
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,
+}
+
+#[derive(Deserialize)]
+struct CompileContextRequest {
+    workspace_id: String,
+    task_description: String,
+    token_budget: i64,
+    policy_version: Option<String>,
+    compiler_version: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ContextPackageResponse {
+    id: String,
+    workspace_id: String,
+    task_description: String,
+    policy_version: String,
+    compiler_version: String,
+    token_budget: i64,
+    token_count: i64,
+    manifest_hash: String,
+}
+
+#[derive(Serialize)]
+struct ContextItemResponse {
+    memory_id: String,
+    rank: i64,
+    relevance_score: Option<f64>,
+    inclusion_reason: String,
+}
+
+#[derive(Serialize)]
+struct CompileContextResponse {
+    package: ContextPackageResponse,
+    items: Vec<ContextItemResponse>,
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +727,124 @@ async fn activate_memory(
     Ok(Json(memory_response(&memory)))
 }
 
+async fn compile_context(
+    State(state): State<AppState>,
+    Json(payload): Json<CompileContextRequest>,
+) -> Result<Json<CompileContextResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    if payload.token_budget <= 0 {
+        return Err(bad_request("token_budget must be positive"));
+    }
+    if payload.token_budget > i32::MAX as i64 {
+        return Err(bad_request("token_budget too large"));
+    }
+    if !state
+        .store
+        .workspace_exists(workspace_id)
+        .await
+        .map_err(store_error)?
+    {
+        return Err(bad_request("workspace not found"));
+    }
+    let policy_version = payload.policy_version.unwrap_or_else(|| "v1".to_string());
+    let compiler_version = payload
+        .compiler_version
+        .unwrap_or_else(|| "simple-v1".to_string());
+    let memories = state.store.list_memories().await.map_err(store_error)?;
+    let result = SimpleRetrievalEngine.search(
+        &payload.task_description,
+        workspace_id,
+        payload.token_budget,
+        &memories,
+    );
+    let ranked: Vec<(MemoryId, i64, Option<f64>, String)> = result
+        .items
+        .iter()
+        .map(|item| {
+            (
+                item.memory_id,
+                item.rank,
+                Some(item.relevance_score),
+                item.inclusion_reason.clone(),
+            )
+        })
+        .collect();
+    let (package, items) = assemble_context_package(
+        workspace_id,
+        &payload.task_description,
+        &policy_version,
+        &compiler_version,
+        payload.token_budget,
+        result.total_token_count,
+        &ranked,
+    );
+    let (package, items) = state
+        .store
+        .insert_context_package(package, items)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(CompileContextResponse {
+        package: package_response(&package),
+        items: items.iter().map(item_response).collect(),
+    }))
+}
+
+async fn get_context(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CompileContextResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let context_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid context id"))?;
+    let (package, items) = state
+        .store
+        .get_context_package(context_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "context package not found".to_string(),
+                }),
+            )
+        })?;
+    Ok(Json(CompileContextResponse {
+        package: package_response(&package),
+        items: items.iter().map(item_response).collect(),
+    }))
+}
+
+fn package_response(package: &ContextPackage) -> ContextPackageResponse {
+    ContextPackageResponse {
+        id: package.id.to_string(),
+        workspace_id: package.workspace_id.to_string(),
+        task_description: package.task_description.clone(),
+        policy_version: package.policy_version.clone(),
+        compiler_version: package.compiler_version.clone(),
+        token_budget: package.token_budget,
+        token_count: package.token_count,
+        manifest_hash: package.manifest_hash.clone(),
+    }
+}
+
+fn item_response(item: &ContextItem) -> ContextItemResponse {
+    ContextItemResponse {
+        memory_id: item.memory_id.to_string(),
+        rank: item.rank,
+        relevance_score: item.relevance_score,
+        inclusion_reason: item.inclusion_reason.clone(),
+    }
+}
+
+fn bad_request(message: &str) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse {
+            error: message.to_string(),
+        }),
+    )
+}
+
 /// The one memory-to-response conversion every memory handler shares.
 fn memory_response(memory: &Memory) -> MemoryResponse {
     MemoryResponse {
@@ -759,6 +918,208 @@ mod tests {
             .unwrap();
         let ws: serde_json::Value = serde_json::from_slice(&body).unwrap();
         ws["id"].as_str().unwrap().to_string()
+    }
+
+    /// Inserts an Active memory for `workspace_id` directly through the store.
+    async fn store_active_memory(
+        state: &AppState,
+        workspace_id: Uuid,
+        title: &str,
+        content: &str,
+    ) -> Memory {
+        let mut memory = Memory::new_candidate(
+            Uuid::now_v7(),
+            workspace_id,
+            None,
+            "fact".to_string(),
+            title.to_string(),
+            content.to_string(),
+        );
+        memory.accept().unwrap();
+        memory.verify(true).unwrap();
+        memory.activate().unwrap();
+        state.store.insert_memory(memory.clone()).await.unwrap();
+        memory
+    }
+
+    async fn post_context(router: &Router, body: String) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/context")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_context_compile_and_read_back() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        let memory = store_active_memory(&state, ws_uuid, "auth design", "tokens rotate").await;
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"auth bug","token_budget":1000}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["package"]["workspace_id"], workspace_id.as_str());
+        assert_eq!(body["package"]["policy_version"], "v1");
+        assert_eq!(body["package"]["compiler_version"], "simple-v1");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["memory_id"], memory.id.to_string());
+        assert!(items[0]["relevance_score"].as_f64().unwrap() > 0.0);
+
+        let context_id = body["package"]["id"].as_str().unwrap();
+        let req = Request::builder()
+            .uri(format!("/context/{context_id}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let read: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read["package"]["id"], body["package"]["id"]);
+        assert_eq!(read["items"].as_array().unwrap().len(), 1);
+        assert_eq!(read["items"][0]["memory_id"], memory.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_context_excludes_ineligible_memories() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        // a candidate (not eligible) memory
+        let memory = Memory::new_candidate(
+            Uuid::now_v7(),
+            ws_uuid,
+            None,
+            "fact".to_string(),
+            "candidate".to_string(),
+            "not eligible".to_string(),
+        );
+        state.store.insert_memory(memory).await.unwrap();
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"task","token_budget":1000}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["items"].as_array().unwrap().is_empty());
+        assert_eq!(body["package"]["token_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn test_context_respects_budget() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        let long = "x".repeat(500);
+        store_active_memory(&state, ws_uuid, "a", &long).await;
+        store_active_memory(&state, ws_uuid, "b", &long).await;
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"task","token_budget":600}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let token_count = body["package"]["token_count"].as_i64().unwrap();
+        assert!(token_count <= 600, "token_count={token_count}");
+    }
+
+    #[tokio::test]
+    async fn test_context_oversized_memory_yields_empty_package() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        store_active_memory(&state, ws_uuid, "big", &"x".repeat(1000)).await;
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"task","token_budget":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["items"].as_array().unwrap().is_empty());
+        assert_eq!(body["package"]["token_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn test_context_unknown_workspace_is_400() {
+        let router = build_router().await;
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{}","task_description":"t","token_budget":10}}"#,
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "workspace not found");
+    }
+
+    #[tokio::test]
+    async fn test_context_invalid_inputs_are_400() {
+        let router = build_router().await;
+        let (status, body) = post_context(
+            &router,
+            r#"{"workspace_id":"nope","task_description":"t","token_budget":10}"#.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid workspace_id");
+
+        let workspace_id = create_workspace_id(&router).await;
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"t","token_budget":0}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "token_budget must be positive");
+    }
+
+    #[tokio::test]
+    async fn test_context_unknown_id_is_404() {
+        let router = build_router().await;
+        let req = Request::builder()
+            .uri(format!("/context/{}", Uuid::now_v7()))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "context package not found");
     }
 
     #[tokio::test]
