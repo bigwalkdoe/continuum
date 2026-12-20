@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-label="Continuum — Agent Continuity Infrastructure">
+  <rect width="1200" height="630" rx="0" fill="#0b0c0f"></rect>
+  <circle cx="220" cy="210" r="60" fill="#d6ff6b"></rect>
+  <circle cx="540" cy="210" r="60" fill="#8ab4ff"></rect>
+  <circle cx="360" cy="440" r="60" fill="#ece9e2"></rect>
+  <path d="M250 240l120 240M570 240l-120 240M360 470v80" stroke="#d6ff6b" stroke-width="10" stroke-linecap="round" fill="none"></path>
+  <text x="60" y="540" fill="#ece9e2" font-family="ui-sans-serif, system-ui, sans-serif" font-size="56" font-weight="700" letter-spacing="-0.02em">Continuum</text>
+  <text x="60" y="600" fill="#a5a8b0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="32" font-weight="400">Agent Continuity Infrastructure</text>
+</svg>
