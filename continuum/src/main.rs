@@ -1,7 +1,9 @@
 //! Continuum binary - wires the crates together and exposes the admin API.
 //!
-//! Run with:
-//!   cargo run --bin continuum -- --host 0.0.0.0 --port 8080
+//! Run with (default binds loopback only):
+//!   cargo run --bin continuum
+//! To expose it on a non-loopback address, opt in explicitly:
+//!   cargo run --bin continuum -- --host 0.0.0.0 --port 8080 --allow-remote
 
 use clap::Parser;
 use std::net::{IpAddr, SocketAddr};
@@ -56,6 +58,11 @@ struct Args {
     /// Logging level (e.g. error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// Allow binding the admin API to a non-loopback address despite the
+    /// loopback-only guard. Exposes an unauthenticated API (see issue #6).
+    #[arg(long, default_value_t = false)]
+    allow_remote: bool,
 }
 
 #[tokio::main]
@@ -72,7 +79,21 @@ async fn main() -> anyhow::Result<()> {
     let subscriber = FmtSubscriber::builder().with_env_filter(filter).finish();
     tracing::subscriber::set_global_default(subscriber).expect("setting tracing default failed");
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let allow_remote = args.allow_remote
+        || std::env::var("CONTINUUM_ALLOW_REMOTE")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    let addr = resolve_bind(&args.host, args.port, allow_remote)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    if allow_remote && !is_loopback(&args.host) {
+        tracing::warn!(
+            "binding the admin API to non-loopback address {addr} without authentication \
+             (--allow-remote / CONTINUUM_ALLOW_REMOTE); unsafe outside a trusted network — see issue #6"
+        );
+    }
 
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("DATABASE_URL is required (PostgreSQL connection string)"))?;
