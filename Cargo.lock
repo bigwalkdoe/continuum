@@ -338,6 +338,7 @@ dependencies = [
  "chrono",
  "continuum-continuity",
  "continuum-core",
+ "continuum-graph",
  "continuum-memory",
  "continuum-retrieval",
  "serde",
