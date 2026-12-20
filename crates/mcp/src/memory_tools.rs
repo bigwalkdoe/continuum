@@ -301,10 +301,11 @@ mod tests {
         }
     }
 
-    fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a Box<dyn McpTool> {
+    fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
         tools
             .iter()
             .find(|t| t.name() == name)
+            .map(|t| t.as_ref())
             .unwrap_or_else(|| panic!("tool {name} not found"))
     }
 
