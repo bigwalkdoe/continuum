@@ -50,6 +50,66 @@ pub struct ContextItem {
     pub inclusion_reason: String,
 }
 
+/// Assembles a context package and its items from ranked selections.
+///
+/// `ranked` entries are `(memory_id, rank, relevance_score, inclusion_reason)`.
+/// The manifest hash covers the task, versions and the ordered item list, so
+/// the same inputs yield the same hash and a different order yields a
+/// different one.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_context_package(
+    workspace_id: WorkspaceId,
+    task: &str,
+    policy_version: &str,
+    compiler_version: &str,
+    token_budget: i64,
+    token_count: i64,
+    ranked: &[(MemoryId, i64, Option<f64>, String)],
+) -> (ContextPackage, Vec<ContextItem>) {
+    let id = ContextPackageId::now_v7();
+    let items: Vec<ContextItem> = ranked
+        .iter()
+        .map(
+            |(memory_id, rank, relevance_score, inclusion_reason)| ContextItem {
+                context_id: id,
+                memory_id: *memory_id,
+                rank: *rank,
+                relevance_score: *relevance_score,
+                inclusion_reason: inclusion_reason.clone(),
+            },
+        )
+        .collect();
+
+    let manifest_str = format!(
+        "{}|{}|{}|{}",
+        task,
+        policy_version,
+        compiler_version,
+        items
+            .iter()
+            .map(|item| format!("{}:{}", item.memory_id, item.rank))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut hasher = DefaultHasher::new();
+    manifest_str.hash(&mut hasher);
+    let manifest_hash = format!("{:x}", hasher.finish());
+
+    let pkg = ContextPackage {
+        id,
+        workspace_id,
+        session_id: None,
+        task_description: task.to_string(),
+        policy_version: policy_version.to_string(),
+        compiler_version: compiler_version.to_string(),
+        token_budget,
+        token_count,
+        manifest_hash,
+    };
+
+    (pkg, items)
+}
+
 pub fn compile_task_context(
     task: &str,
     policy_version: &str,
@@ -77,49 +137,33 @@ pub fn compile_task_context(
         token_count -= (dropped.title.chars().count() + dropped.content.chars().count()) as i64;
     }
 
-    let items: Vec<ContextItem> = selected
+    let ranked: Vec<(MemoryId, i64, Option<f64>, String)> = selected
         .iter()
         .enumerate()
-        .map(|(i, m)| ContextItem {
-            context_id: ContextPackageId::now_v7(),
-            memory_id: m.id,
-            rank: (i + 1) as i64,
-            relevance_score: None,
-            inclusion_reason: format!("task context: {}", m.title),
+        .map(|(i, m)| {
+            (
+                m.id,
+                (i + 1) as i64,
+                None,
+                format!("task context: {}", m.title),
+            )
         })
         .collect();
 
-    let manifest_str = format!(
-        "{}|{}|{}|{}",
+    let workspace_id = selected
+        .first()
+        .map(|m| m.workspace_id)
+        .unwrap_or_else(WorkspaceId::nil);
+
+    assemble_context_package(
+        workspace_id,
         task,
         policy_version,
         compiler_version,
-        items
-            .iter()
-            .map(|item| format!("{}:{}", item.memory_id, item.rank))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let mut hasher = DefaultHasher::new();
-    manifest_str.hash(&mut hasher);
-    let manifest_hash = format!("{:x}", hasher.finish());
-
-    let pkg = ContextPackage {
-        id: ContextPackageId::now_v7(),
-        workspace_id: selected
-            .first()
-            .map(|m| m.workspace_id)
-            .unwrap_or_else(WorkspaceId::nil),
-        session_id: None,
-        task_description: task.to_string(),
-        policy_version: policy_version.to_string(),
-        compiler_version: compiler_version.to_string(),
         token_budget,
         token_count,
-        manifest_hash,
-    };
-
-    (pkg, items)
+        &ranked,
+    )
 }
 
 #[cfg(test)]
@@ -237,5 +281,56 @@ mod tests {
         let (_pkg, items) = compile_task_context("task", "v1", "v1", 10000, &memories);
         assert_eq!(items.len(), 0);
         assert_eq!(_pkg.token_count, 0);
+    }
+
+    #[test]
+    fn test_assemble_uses_ranked_items() {
+        let ws = WorkspaceId::now_v7();
+        let a = MemoryId::now_v7();
+        let b = MemoryId::now_v7();
+        let ranked = vec![
+            (a, 1_i64, Some(0.9_f64), "first".to_string()),
+            (b, 2_i64, None, "second".to_string()),
+        ];
+        let (pkg, items) = assemble_context_package(ws, "task", "v1", "cv1", 100, 42, &ranked);
+        assert_eq!(pkg.workspace_id, ws);
+        assert_eq!(pkg.token_count, 42);
+        assert_eq!(pkg.token_budget, 100);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].memory_id, a);
+        assert_eq!(items[0].rank, 1);
+        assert_eq!(items[0].relevance_score, Some(0.9));
+        assert_eq!(items[0].inclusion_reason, "first");
+        assert!(items.iter().all(|i| i.context_id == pkg.id));
+    }
+
+    #[test]
+    fn test_manifest_hash_is_order_sensitive() {
+        let ws = WorkspaceId::now_v7();
+        let a = MemoryId::now_v7();
+        let b = MemoryId::now_v7();
+        let forward = assemble_context_package(
+            ws,
+            "t",
+            "v1",
+            "cv1",
+            10,
+            1,
+            &[(a, 1, None, "x".into()), (b, 2, None, "y".into())],
+        )
+        .0
+        .manifest_hash;
+        let backward = assemble_context_package(
+            ws,
+            "t",
+            "v1",
+            "cv1",
+            10,
+            1,
+            &[(b, 1, None, "y".into()), (a, 2, None, "x".into())],
+        )
+        .0
+        .manifest_hash;
+        assert_ne!(forward, backward);
     }
 }
