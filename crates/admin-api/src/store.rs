@@ -26,6 +26,8 @@ pub enum StoreError {
     InvalidTransition(&'static str),
     /// The request conflicts with existing data (e.g. a duplicate relation).
     Conflict(&'static str),
+    /// The request references a project that belongs to a different workspace.
+    CrossWorkspaceProject(String),
     /// Any database failure, rendered as a 500.
     Database(String),
 }
@@ -246,8 +248,15 @@ impl AdminStore for InMemoryStore {
             return Err(StoreError::NotFound("workspace"));
         }
         if let Some(project_id) = memory.project_id {
-            if !state.projects.contains_key(&project_id) {
-                return Err(StoreError::NotFound("project"));
+            match state.projects.get(&project_id) {
+                None => return Err(StoreError::NotFound("project")),
+                Some(project) if project.workspace_id != memory.workspace_id => {
+                    return Err(StoreError::CrossWorkspaceProject(format!(
+                        "project {project_id} does not belong to workspace {}",
+                        memory.workspace_id
+                    )));
+                }
+                Some(_) => {}
             }
         }
         state.memories.insert(memory.id, memory.clone());
