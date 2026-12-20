@@ -84,6 +84,8 @@ cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 
 `DATABASE_URL` is required - the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
 
+The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a non-loopback address (`0.0.0.0`, `::`, or any other interface) unless you pass `--allow-remote` or set `CONTINUUM_ALLOW_REMOTE=1`. The override logs a warning because it exposes an API that has no authentication yet (see issue #6). Full authentication, authorization, and row-level security are a separate follow-on; until then, keep the API on loopback or behind a trusted network.
+
 Or start PostgreSQL and the admin API together with Docker Compose:
 
 ```bash
