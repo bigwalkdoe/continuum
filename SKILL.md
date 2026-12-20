@@ -32,7 +32,7 @@ cargo run --bin continuum -- --host 127.0.0.1 --port 8080   # admin API
 ```
 
 - Needs Rust 1.100+, PostgreSQL 18+ (schema in `db/schema.sql`), or Docker Compose (`docker compose up -d --wait`, API on `:18081`, Postgres on `:15532`).
-- The admin API binds loopback by default and refuses non-loopback addresses unless `--allow-remote` / `CONTINUUM_ALLOW_REMOTE=1` is passed - that exposes an unauthenticated API (see issue #6), so keep it on loopback or a trusted network. Full auth/RLS is a separate follow-on.
+- The admin API binds loopback by default and refuses non-loopback addresses unless `--allow-remote` / `CONTINUUM_ALLOW_REMOTE=1` is passed - that exposes an unauthenticated API (see issue #6), so keep it on loopback or a trusted network. Full auth/RLS is a separate follow-on. Hostnames are not supported — pass a numeric IP address (also with the override).
 - Status: alpha.
 
 ## The optimal loop
