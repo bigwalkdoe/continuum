@@ -7,7 +7,9 @@ edition = "2021"
 continuum-core = { path = "../core" }
 continuum-memory = { path = "../memory" }
 
+async-trait = "0.1"
 axum = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
 bytes = "1"
 tokio = { workspace = true }
 serde = { workspace = true }

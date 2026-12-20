@@ -49,6 +49,15 @@ CREATE TABLE agents (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Registered devices that may operate against this deployment
+CREATE TABLE devices (
+    id UUID PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX devices_node_idx ON devices(node_id);
+
 -- Immutable memory event ledger
 CREATE TABLE memory_events (
     id UUID PRIMARY KEY,

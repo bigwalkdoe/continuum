@@ -1,11 +1,10 @@
 //! Admin API for Continuum.
 //!
 //! Exposes HTTP handlers for managing organizations, workspaces, projects,
-//! agents, devices, and memories. State is held in memory for local
-//! development; a PostgreSQL-backed implementation can be swapped in later
-//! behind the same `AdminApi` trait boundary.
+//! agents, devices, and memories. Storage sits behind [`AdminStore`]: the
+//! in-memory implementation is a test double, and PostgreSQL is the
+//! production backend.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -16,31 +15,47 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 
-use continuum_core::{AgentId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
 use continuum_memory::Memory;
 use uuid::Uuid;
 
-/// Shared in-memory application state.
-#[derive(Clone, Default)]
+pub mod postgres;
+pub mod store;
+
+pub use postgres::PostgresStore;
+
+use store::{
+    AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
+    WorkspaceRow,
+};
+
+/// Shared application state: one store behind an `Arc`.
+#[derive(Clone)]
 pub struct AppState {
-    pub inner: Arc<RwLock<AppStateInner>>,
+    pub store: Arc<dyn AdminStore>,
 }
 
-#[derive(Clone, Default, Debug)]
-pub struct AppStateInner {
-    pub organizations: HashMap<OrganizationId, OrganizationRow>,
-    pub workspaces: HashMap<WorkspaceId, WorkspaceRow>,
-    pub projects: HashMap<ProjectId, ProjectRow>,
-    pub agents: HashMap<AgentId, AgentRow>,
-    pub devices: HashMap<Uuid, DeviceRow>,
-    pub memories: HashMap<MemoryId, Memory>,
+impl AppState {
+    /// State backed by the in-memory test double.
+    pub fn in_memory() -> Self {
+        Self::from_store(Arc::new(store::InMemoryStore::new()))
+    }
+
+    /// State backed by `store` (the PostgreSQL store in production).
+    pub fn from_store(store: Arc<dyn AdminStore>) -> Self {
+        Self { store }
+    }
 }
 
-/// An admin API built on in-memory state.
+impl Default for AppState {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+/// An admin API server.
 pub struct AdminApiServer {
     state: AppState,
 }
@@ -220,11 +235,15 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn list_organizations(State(state): State<AppState>) -> Json<Vec<OrganizationResponse>> {
-    let inner = state.inner.read().await;
-    let mut out: Vec<OrganizationResponse> = inner
-        .organizations
-        .values()
+async fn list_organizations(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<OrganizationResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let mut out: Vec<OrganizationResponse> = state
+        .store
+        .list_organizations()
+        .await
+        .map_err(store_error)?
+        .iter()
         .map(|o| OrganizationResponse {
             id: o.id.to_string(),
             name: o.name.clone(),
@@ -232,37 +251,39 @@ async fn list_organizations(State(state): State<AppState>) -> Json<Vec<Organizat
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    Ok(Json(out))
 }
 
 async fn create_organization(
     State(state): State<AppState>,
     Json(payload): Json<CreateOrganizationRequest>,
 ) -> Result<Json<OrganizationResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let id = Uuid::now_v7();
     let row = OrganizationRow {
-        id,
+        id: Uuid::now_v7(),
         name: payload.name,
         created_at: Utc::now(),
     };
-    state
-        .inner
-        .write()
+    let row = state
+        .store
+        .insert_organization(row)
         .await
-        .organizations
-        .insert(id, row.clone());
+        .map_err(store_error)?;
     Ok(Json(OrganizationResponse {
-        id: id.to_string(),
+        id: row.id.to_string(),
         name: row.name,
         created_at: row.created_at.to_rfc3339(),
     }))
 }
 
-async fn list_workspaces(State(state): State<AppState>) -> Json<Vec<WorkspaceResponse>> {
-    let inner = state.inner.read().await;
-    let mut out: Vec<WorkspaceResponse> = inner
-        .workspaces
-        .values()
+async fn list_workspaces(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<WorkspaceResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let mut out: Vec<WorkspaceResponse> = state
+        .store
+        .list_workspaces()
+        .await
+        .map_err(store_error)?
+        .iter()
         .map(|w| WorkspaceResponse {
             id: w.id.to_string(),
             name: w.name.clone(),
@@ -272,14 +293,13 @@ async fn list_workspaces(State(state): State<AppState>) -> Json<Vec<WorkspaceRes
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    Ok(Json(out))
 }
 
 async fn create_workspace(
     State(state): State<AppState>,
     Json(payload): Json<CreateWorkspaceRequest>,
 ) -> Result<Json<WorkspaceResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let id = Uuid::now_v7();
     let org_id = match payload.organization_id.as_deref() {
         None => None,
         Some(s) => Some(Uuid::parse_str(s).map_err(|_| {
@@ -292,8 +312,12 @@ async fn create_workspace(
         })?),
     };
     if let Some(org_id) = org_id {
-        let inner = state.inner.read().await;
-        if !inner.organizations.contains_key(&org_id) {
+        if !state
+            .store
+            .organization_exists(org_id)
+            .await
+            .map_err(store_error)?
+        {
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -303,15 +327,19 @@ async fn create_workspace(
         }
     }
     let row = WorkspaceRow {
-        id,
+        id: Uuid::now_v7(),
         name: payload.name,
         organization_id: org_id,
         scope: payload.scope.unwrap_or_else(|| "personal".to_string()),
         created_at: Utc::now(),
     };
-    state.inner.write().await.workspaces.insert(id, row.clone());
+    let row = state
+        .store
+        .insert_workspace(row)
+        .await
+        .map_err(store_error)?;
     Ok(Json(WorkspaceResponse {
-        id: id.to_string(),
+        id: row.id.to_string(),
         name: row.name,
         organization_id: row.organization_id.map(|o| o.to_string()),
         scope: row.scope,
@@ -319,11 +347,15 @@ async fn create_workspace(
     }))
 }
 
-async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectResponse>> {
-    let inner = state.inner.read().await;
-    let mut out: Vec<ProjectResponse> = inner
-        .projects
-        .values()
+async fn list_projects(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ProjectResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let mut out: Vec<ProjectResponse> = state
+        .store
+        .list_projects()
+        .await
+        .map_err(store_error)?
+        .iter()
         .map(|p| ProjectResponse {
             id: p.id.to_string(),
             workspace_id: p.workspace_id.to_string(),
@@ -333,7 +365,7 @@ async fn list_projects(State(state): State<AppState>) -> Json<Vec<ProjectRespons
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    Ok(Json(out))
 }
 
 async fn create_project(
@@ -351,8 +383,12 @@ async fn create_project(
             ))
         }
     };
-    let inner = state.inner.read().await;
-    if !inner.workspaces.contains_key(&workspace_id) {
+    if !state
+        .store
+        .workspace_exists(workspace_id)
+        .await
+        .map_err(store_error)?
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -360,19 +396,17 @@ async fn create_project(
             }),
         ));
     }
-    drop(inner);
 
-    let id = Uuid::now_v7();
     let row = ProjectRow {
-        id,
+        id: Uuid::now_v7(),
         workspace_id,
         name: payload.name,
         external_ref: payload.external_ref,
         created_at: Utc::now(),
     };
-    state.inner.write().await.projects.insert(id, row.clone());
+    let row = state.store.insert_project(row).await.map_err(store_error)?;
     Ok(Json(ProjectResponse {
-        id: id.to_string(),
+        id: row.id.to_string(),
         workspace_id: row.workspace_id.to_string(),
         name: row.name,
         external_ref: row.external_ref,
@@ -380,11 +414,15 @@ async fn create_project(
     }))
 }
 
-async fn list_agents(State(state): State<AppState>) -> Json<Vec<AgentResponse>> {
-    let inner = state.inner.read().await;
-    let mut out: Vec<AgentResponse> = inner
-        .agents
-        .values()
+async fn list_agents(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AgentResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let mut out: Vec<AgentResponse> = state
+        .store
+        .list_agents()
+        .await
+        .map_err(store_error)?
+        .iter()
         .map(|a| AgentResponse {
             id: a.id.to_string(),
             workspace_id: a.workspace_id.to_string(),
@@ -394,7 +432,7 @@ async fn list_agents(State(state): State<AppState>) -> Json<Vec<AgentResponse>> 
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    Ok(Json(out))
 }
 
 async fn create_agent(
@@ -412,8 +450,12 @@ async fn create_agent(
             ))
         }
     };
-    let inner = state.inner.read().await;
-    if !inner.workspaces.contains_key(&workspace_id) {
+    if !state
+        .store
+        .workspace_exists(workspace_id)
+        .await
+        .map_err(store_error)?
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -421,19 +463,17 @@ async fn create_agent(
             }),
         ));
     }
-    drop(inner);
 
-    let id = Uuid::now_v7();
     let row = AgentRow {
-        id,
+        id: Uuid::now_v7(),
         workspace_id,
         name: payload.name,
         adapter: payload.adapter,
         created_at: Utc::now(),
     };
-    state.inner.write().await.agents.insert(id, row.clone());
+    let row = state.store.insert_agent(row).await.map_err(store_error)?;
     Ok(Json(AgentResponse {
-        id: id.to_string(),
+        id: row.id.to_string(),
         workspace_id: row.workspace_id.to_string(),
         name: row.name,
         adapter: row.adapter,
@@ -441,11 +481,15 @@ async fn create_agent(
     }))
 }
 
-async fn list_devices(State(state): State<AppState>) -> Json<Vec<DeviceResponse>> {
-    let inner = state.inner.read().await;
-    let mut out: Vec<DeviceResponse> = inner
-        .devices
-        .values()
+async fn list_devices(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<DeviceResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let mut out: Vec<DeviceResponse> = state
+        .store
+        .list_devices()
+        .await
+        .map_err(store_error)?
+        .iter()
         .map(|d| DeviceResponse {
             id: d.id.to_string(),
             node_id: d.node_id.clone(),
@@ -453,47 +497,39 @@ async fn list_devices(State(state): State<AppState>) -> Json<Vec<DeviceResponse>
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    Ok(Json(out))
 }
 
 async fn create_device(
     State(state): State<AppState>,
     Json(payload): Json<CreateDeviceRequest>,
-) -> Json<DeviceResponse> {
-    let id = Uuid::now_v7();
+) -> Result<Json<DeviceResponse>, (StatusCode, Json<ErrorResponse>)> {
     let row = DeviceRow {
-        id,
+        id: Uuid::now_v7(),
         node_id: payload.node_id,
         created_at: Utc::now(),
     };
-    state.inner.write().await.devices.insert(id, row.clone());
-    Json(DeviceResponse {
-        id: id.to_string(),
+    let row = state.store.insert_device(row).await.map_err(store_error)?;
+    Ok(Json(DeviceResponse {
+        id: row.id.to_string(),
         node_id: row.node_id,
         created_at: row.created_at.to_rfc3339(),
-    })
+    }))
 }
 
-async fn list_memories(State(state): State<AppState>) -> Json<Vec<MemoryResponse>> {
-    let inner = state.inner.read().await;
-    let mut out: Vec<MemoryResponse> = inner
-        .memories
-        .values()
-        .map(|m| MemoryResponse {
-            id: m.id.to_string(),
-            workspace_id: m.workspace_id.to_string(),
-            project_id: m.project_id.map(|p| p.to_string()),
-            memory_type: m.memory_type.clone(),
-            title: m.title.clone(),
-            content: m.content.clone(),
-            lifecycle_status: m.lifecycle_status.as_str().to_string(),
-            verification_status: m.verification_status.as_str().to_string(),
-            authority: m.authority.clone(),
-            created_at: m.created_at.to_rfc3339(),
-        })
+async fn list_memories(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<MemoryResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let mut out: Vec<MemoryResponse> = state
+        .store
+        .list_memories()
+        .await
+        .map_err(store_error)?
+        .iter()
+        .map(memory_response)
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(out)
+    Ok(Json(out))
 }
 
 async fn create_memory(
@@ -516,9 +552,8 @@ async fn create_memory(
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
 
-    let id = Uuid::now_v7();
     let mut memory = Memory::new_candidate(
-        id,
+        Uuid::now_v7(),
         workspace_id,
         project_id,
         payload.memory_type,
@@ -527,21 +562,12 @@ async fn create_memory(
     );
     memory.authority = "admin_api".to_string();
 
-    let response = MemoryResponse {
-        id: memory.id.to_string(),
-        workspace_id: memory.workspace_id.to_string(),
-        project_id: memory.project_id.map(|p| p.to_string()),
-        memory_type: memory.memory_type.clone(),
-        title: memory.title.clone(),
-        content: memory.content.clone(),
-        lifecycle_status: memory.lifecycle_status.as_str().to_string(),
-        verification_status: memory.verification_status.as_str().to_string(),
-        authority: memory.authority.clone(),
-        created_at: memory.created_at.to_rfc3339(),
-    };
-
-    state.inner.write().await.memories.insert(id, memory);
-    Ok(Json(response))
+    let memory = state
+        .store
+        .insert_memory(memory)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
 }
 
 async fn get_memory(
@@ -559,30 +585,20 @@ async fn get_memory(
             ))
         }
     };
-    let inner = state.inner.read().await;
-    let memory = match inner.memories.get(&memory_id) {
-        Some(m) => m,
-        None => {
-            return Err((
+    let memory = state
+        .store
+        .get_memory(memory_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            (
                 StatusCode::NOT_FOUND,
                 Json(ErrorResponse {
                     error: "memory not found".to_string(),
                 }),
-            ))
-        }
-    };
-    Ok(Json(MemoryResponse {
-        id: memory.id.to_string(),
-        workspace_id: memory.workspace_id.to_string(),
-        project_id: memory.project_id.map(|p| p.to_string()),
-        memory_type: memory.memory_type.clone(),
-        title: memory.title.clone(),
-        content: memory.content.clone(),
-        lifecycle_status: memory.lifecycle_status.as_str().to_string(),
-        verification_status: memory.verification_status.as_str().to_string(),
-        authority: memory.authority.clone(),
-        created_at: memory.created_at.to_rfc3339(),
-    }))
+            )
+        })?;
+    Ok(Json(memory_response(&memory)))
 }
 
 async fn accept_memory(
@@ -600,38 +616,12 @@ async fn accept_memory(
             ))
         }
     };
-    let mut inner = state.inner.write().await;
-    let memory = match inner.memories.get_mut(&memory_id) {
-        Some(m) => m,
-        None => {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: "memory not found".to_string(),
-                }),
-            ))
-        }
-    };
-    memory.accept().map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "cannot accept memory in current lifecycle state".to_string(),
-            }),
-        )
-    })?;
-    Ok(Json(MemoryResponse {
-        id: memory.id.to_string(),
-        workspace_id: memory.workspace_id.to_string(),
-        project_id: memory.project_id.map(|p| p.to_string()),
-        memory_type: memory.memory_type.clone(),
-        title: memory.title.clone(),
-        content: memory.content.clone(),
-        lifecycle_status: memory.lifecycle_status.as_str().to_string(),
-        verification_status: memory.verification_status.as_str().to_string(),
-        authority: memory.authority.clone(),
-        created_at: memory.created_at.to_rfc3339(),
-    }))
+    let memory = state
+        .store
+        .transition_memory(memory_id, MemoryTransition::Accept)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
 }
 
 async fn verify_memory(
@@ -665,38 +655,12 @@ async fn verify_memory(
             ))
         }
     };
-    let mut inner = state.inner.write().await;
-    let memory = match inner.memories.get_mut(&memory_id) {
-        Some(m) => m,
-        None => {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: "memory not found".to_string(),
-                }),
-            ))
-        }
-    };
-    memory.verify(verified).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "cannot verify memory in current lifecycle state".to_string(),
-            }),
-        )
-    })?;
-    Ok(Json(MemoryResponse {
-        id: memory.id.to_string(),
-        workspace_id: memory.workspace_id.to_string(),
-        project_id: memory.project_id.map(|p| p.to_string()),
-        memory_type: memory.memory_type.clone(),
-        title: memory.title.clone(),
-        content: memory.content.clone(),
-        lifecycle_status: memory.lifecycle_status.as_str().to_string(),
-        verification_status: memory.verification_status.as_str().to_string(),
-        authority: memory.authority.clone(),
-        created_at: memory.created_at.to_rfc3339(),
-    }))
+    let memory = state
+        .store
+        .transition_memory(memory_id, MemoryTransition::Verify(verified))
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
 }
 
 async fn activate_memory(
@@ -714,27 +678,17 @@ async fn activate_memory(
             ))
         }
     };
-    let mut inner = state.inner.write().await;
-    let memory = match inner.memories.get_mut(&memory_id) {
-        Some(m) => m,
-        None => {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: "memory not found".to_string(),
-                }),
-            ))
-        }
-    };
-    memory.activate().map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "cannot activate memory in current lifecycle state".to_string(),
-            }),
-        )
-    })?;
-    Ok(Json(MemoryResponse {
+    let memory = state
+        .store
+        .transition_memory(memory_id, MemoryTransition::Activate)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
+}
+
+/// The one memory-to-response conversion every memory handler shares.
+fn memory_response(memory: &Memory) -> MemoryResponse {
+    MemoryResponse {
         id: memory.id.to_string(),
         workspace_id: memory.workspace_id.to_string(),
         project_id: memory.project_id.map(|p| p.to_string()),
@@ -745,52 +699,35 @@ async fn activate_memory(
         verification_status: memory.verification_status.as_str().to_string(),
         authority: memory.authority.clone(),
         created_at: memory.created_at.to_rfc3339(),
-    }))
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Internal row types
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-pub struct OrganizationRow {
-    id: OrganizationId,
-    name: String,
-    created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct WorkspaceRow {
-    id: WorkspaceId,
-    name: String,
-    organization_id: Option<OrganizationId>,
-    scope: String,
-    created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProjectRow {
-    id: ProjectId,
-    workspace_id: WorkspaceId,
-    name: String,
-    external_ref: Option<String>,
-    created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct AgentRow {
-    id: AgentId,
-    workspace_id: WorkspaceId,
-    name: String,
-    adapter: String,
-    created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug)]
-pub struct DeviceRow {
-    id: Uuid,
-    node_id: String,
-    created_at: DateTime<Utc>,
+/// Maps a store failure to the HTTP status and error body.
+fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
+    match error {
+        StoreError::NotFound("memory") => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "memory not found".to_string(),
+            }),
+        ),
+        StoreError::NotFound(what) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("{what} not found"),
+            }),
+        ),
+        StoreError::InvalidTransition(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: message.to_string(),
+            }),
+        ),
+        StoreError::Database(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: message }),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -805,6 +742,23 @@ mod tests {
 
     async fn build_router() -> Router {
         AdminApiServer::router(AppState::default())
+    }
+
+    /// Creates a workspace through the API and returns its id.
+    async fn create_workspace_id(router: &Router) -> String {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/workspaces")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"ws1"}"#))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        ws["id"].as_str().unwrap().to_string()
     }
 
     #[tokio::test]
@@ -909,6 +863,7 @@ mod tests {
     async fn test_memory_lifecycle_via_api() {
         let state = AppState::default();
         let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
 
         // create memory
         let req = Request::builder()
@@ -917,7 +872,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(
                 Body::from(
-                    r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#
+                    format!(r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#)
                 )
             )
             .unwrap();
@@ -1031,14 +986,15 @@ mod tests {
     async fn test_memory_verify_false() {
         let state = AppState::default();
         let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
 
         let req = Request::builder()
             .method("POST")
             .uri("/memories")
             .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#,
-            ))
+            .body(Body::from(format!(
+                r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
+            )))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1077,14 +1033,15 @@ mod tests {
     async fn test_memory_verify_defaults_true_when_body_empty() {
         let state = AppState::default();
         let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
 
         let req = Request::builder()
             .method("POST")
             .uri("/memories")
             .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#,
-            ))
+            .body(Body::from(format!(
+                r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
+            )))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

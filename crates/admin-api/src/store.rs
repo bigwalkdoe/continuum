@@ -1,0 +1,367 @@
+//! Storage abstraction for the admin API.
+//!
+//! Handlers talk to [`AdminStore`] only. The in-memory implementation is a
+//! test double; production runs on the PostgreSQL implementation in
+//! [`crate::postgres`].
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use continuum_core::{AgentId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
+use continuum_memory::Memory;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+/// Result type for store operations.
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// A storage failure the HTTP layer can map to a status code.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The named entity does not exist ("organization", "workspace", "memory").
+    NotFound(&'static str),
+    /// A lifecycle transition was refused; carries the user-facing message.
+    InvalidTransition(&'static str),
+    /// Any database failure, rendered as a 500.
+    Database(String),
+}
+
+/// A lifecycle transition applied atomically by the store.
+#[derive(Clone, Copy, Debug)]
+pub enum MemoryTransition {
+    Accept,
+    Verify(bool),
+    Activate,
+}
+
+/// Persistence for every entity the admin API manages.
+#[async_trait]
+pub trait AdminStore: Send + Sync {
+    async fn insert_organization(&self, row: OrganizationRow) -> StoreResult<OrganizationRow>;
+    async fn list_organizations(&self) -> StoreResult<Vec<OrganizationRow>>;
+    async fn organization_exists(&self, id: OrganizationId) -> StoreResult<bool>;
+
+    async fn insert_workspace(&self, row: WorkspaceRow) -> StoreResult<WorkspaceRow>;
+    async fn list_workspaces(&self) -> StoreResult<Vec<WorkspaceRow>>;
+    async fn workspace_exists(&self, id: WorkspaceId) -> StoreResult<bool>;
+
+    async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow>;
+    async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>>;
+    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool>;
+
+    async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow>;
+    async fn list_agents(&self) -> StoreResult<Vec<AgentRow>>;
+
+    async fn insert_device(&self, row: DeviceRow) -> StoreResult<DeviceRow>;
+    async fn list_devices(&self) -> StoreResult<Vec<DeviceRow>>;
+
+    async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory>;
+    async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>>;
+    async fn list_memories(&self) -> StoreResult<Vec<Memory>>;
+    async fn transition_memory(
+        &self,
+        id: MemoryId,
+        transition: MemoryTransition,
+    ) -> StoreResult<Memory>;
+}
+
+#[derive(Clone, Debug)]
+pub struct OrganizationRow {
+    pub id: OrganizationId,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceRow {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub organization_id: Option<OrganizationId>,
+    pub scope: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectRow {
+    pub id: ProjectId,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub external_ref: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentRow {
+    pub id: AgentId,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub adapter: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceRow {
+    pub id: Uuid,
+    pub node_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Today's in-memory state, kept only as a test double.
+#[derive(Debug, Default)]
+pub struct InMemoryState {
+    pub organizations: HashMap<OrganizationId, OrganizationRow>,
+    pub workspaces: HashMap<WorkspaceId, WorkspaceRow>,
+    pub projects: HashMap<ProjectId, ProjectRow>,
+    pub agents: HashMap<AgentId, AgentRow>,
+    pub devices: HashMap<Uuid, DeviceRow>,
+    pub memories: HashMap<MemoryId, Memory>,
+}
+
+/// In-memory [`AdminStore`], used by unit tests and local experiments.
+#[derive(Debug, Default)]
+pub struct InMemoryStore {
+    inner: RwLock<InMemoryState>,
+}
+
+impl InMemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl AdminStore for InMemoryStore {
+    async fn insert_organization(&self, row: OrganizationRow) -> StoreResult<OrganizationRow> {
+        self.inner
+            .write()
+            .await
+            .organizations
+            .insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_organizations(&self) -> StoreResult<Vec<OrganizationRow>> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .organizations
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn organization_exists(&self, id: OrganizationId) -> StoreResult<bool> {
+        Ok(self.inner.read().await.organizations.contains_key(&id))
+    }
+
+    async fn insert_workspace(&self, row: WorkspaceRow) -> StoreResult<WorkspaceRow> {
+        self.inner
+            .write()
+            .await
+            .workspaces
+            .insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_workspaces(&self) -> StoreResult<Vec<WorkspaceRow>> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .workspaces
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn workspace_exists(&self, id: WorkspaceId) -> StoreResult<bool> {
+        Ok(self.inner.read().await.workspaces.contains_key(&id))
+    }
+
+    async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow> {
+        self.inner
+            .write()
+            .await
+            .projects
+            .insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>> {
+        Ok(self.inner.read().await.projects.values().cloned().collect())
+    }
+
+    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool> {
+        Ok(self.inner.read().await.projects.contains_key(&id))
+    }
+
+    async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow> {
+        self.inner.write().await.agents.insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_agents(&self) -> StoreResult<Vec<AgentRow>> {
+        Ok(self.inner.read().await.agents.values().cloned().collect())
+    }
+
+    async fn insert_device(&self, row: DeviceRow) -> StoreResult<DeviceRow> {
+        self.inner.write().await.devices.insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_devices(&self) -> StoreResult<Vec<DeviceRow>> {
+        Ok(self.inner.read().await.devices.values().cloned().collect())
+    }
+
+    async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory> {
+        let mut state = self.inner.write().await;
+        if !state.workspaces.contains_key(&memory.workspace_id) {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        if let Some(project_id) = memory.project_id {
+            if !state.projects.contains_key(&project_id) {
+                return Err(StoreError::NotFound("project"));
+            }
+        }
+        state.memories.insert(memory.id, memory.clone());
+        Ok(memory)
+    }
+
+    async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>> {
+        Ok(self.inner.read().await.memories.get(&id).cloned())
+    }
+
+    async fn list_memories(&self) -> StoreResult<Vec<Memory>> {
+        Ok(self.inner.read().await.memories.values().cloned().collect())
+    }
+
+    async fn transition_memory(
+        &self,
+        id: MemoryId,
+        transition: MemoryTransition,
+    ) -> StoreResult<Memory> {
+        let mut state = self.inner.write().await;
+        let memory = state
+            .memories
+            .get_mut(&id)
+            .ok_or(StoreError::NotFound("memory"))?;
+        match transition {
+            MemoryTransition::Accept => memory.accept().map_err(|_| {
+                StoreError::InvalidTransition("cannot accept memory in current lifecycle state")
+            })?,
+            MemoryTransition::Verify(verified) => memory.verify(verified).map_err(|_| {
+                StoreError::InvalidTransition("cannot verify memory in current lifecycle state")
+            })?,
+            MemoryTransition::Activate => memory.activate().map_err(|_| {
+                StoreError::InvalidTransition("cannot activate memory in current lifecycle state")
+            })?,
+        }
+        Ok(memory.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use continuum_core::{MemoryLifecycleState, MemoryVerificationStatus};
+
+    fn candidate(workspace_id: WorkspaceId) -> Memory {
+        Memory::new_candidate(
+            Uuid::now_v7(),
+            workspace_id,
+            None,
+            "fact".to_string(),
+            "title".to_string(),
+            "content".to_string(),
+        )
+    }
+
+    async fn store_with_workspace() -> (InMemoryStore, WorkspaceId) {
+        let store = InMemoryStore::new();
+        let workspace = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "ws".to_string(),
+            organization_id: None,
+            scope: "personal".to_string(),
+            created_at: Utc::now(),
+        };
+        let workspace = store.insert_workspace(workspace).await.unwrap();
+        (store, workspace.id)
+    }
+
+    #[tokio::test]
+    async fn in_memory_memory_requires_existing_workspace() {
+        let store = InMemoryStore::new();
+        let error = store
+            .insert_memory(candidate(Uuid::now_v7()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("workspace")));
+    }
+
+    #[tokio::test]
+    async fn in_memory_memory_requires_existing_project() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let mut memory = candidate(workspace_id);
+        memory.project_id = Some(Uuid::now_v7());
+        let error = store.insert_memory(memory).await.unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("project")));
+    }
+
+    #[tokio::test]
+    async fn in_memory_lifecycle_transitions() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let accepted = store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        assert_eq!(accepted.lifecycle_status, MemoryLifecycleState::Accepted);
+        let verified = store
+            .transition_memory(memory.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        assert_eq!(verified.lifecycle_status, MemoryLifecycleState::Verified);
+        assert_eq!(
+            verified.verification_status,
+            MemoryVerificationStatus::Verified
+        );
+        let active = store
+            .transition_memory(memory.id, MemoryTransition::Activate)
+            .await
+            .unwrap();
+        assert_eq!(active.lifecycle_status, MemoryLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn in_memory_double_accept_fails() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        let error = store
+            .transition_memory(memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap_err();
+        match error {
+            StoreError::InvalidTransition(message) => {
+                assert!(message.contains("cannot accept memory"))
+            }
+            other => panic!("expected InvalidTransition, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_unknown_memory_is_not_found() {
+        let store = InMemoryStore::new();
+        let error = store
+            .transition_memory(Uuid::now_v7(), MemoryTransition::Accept)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("memory")));
+    }
+}

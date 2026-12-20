@@ -4,7 +4,6 @@
 //!   cargo run --bin continuum -- --host 0.0.0.0 --port 8080
 
 use clap::Parser;
-use continuum_admin_api::AdminApiServer;
 use std::net::SocketAddr;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -12,11 +11,11 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 #[command(author, version, about = "Continuum - Agent Continuity Infrastructure")]
 struct Args {
     /// Bind address for the admin API server.
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, env = "HOST", default_value = "127.0.0.1")]
     host: String,
 
     /// Port for the admin API server.
-    #[arg(long, default_value = "8080")]
+    #[arg(long, env = "PORT", default_value = "8080")]
     port: u16,
 
     /// Logging level (e.g. error, warn, info, debug, trace).
@@ -40,8 +39,10 @@ async fn main() -> anyhow::Result<()> {
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
 
-    let api = AdminApiServer::new();
-    let state = api.state();
+    let database_url = std::env::var("DATABASE_URL")
+        .map_err(|_| anyhow::anyhow!("DATABASE_URL is required (PostgreSQL connection string)"))?;
+    let store = continuum_admin_api::PostgresStore::connect(&database_url).await?;
+    let state = continuum_admin_api::AppState::from_store(std::sync::Arc::new(store));
     let app = continuum_admin_api::AdminApiServer::router(state);
 
     tracing::info!("Continuum admin API listening on http://{}", addr);
