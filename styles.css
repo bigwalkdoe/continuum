@@ -88,6 +88,10 @@ h1 {
   font-size: clamp(2.65rem, 5.4vw, 4.85rem);
 }
 
+.nowrap {
+  white-space: nowrap;
+}
+
 h2 {
   font-size: clamp(2rem, 4vw, 3.55rem);
 }
