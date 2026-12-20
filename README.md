@@ -123,6 +123,18 @@ curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/verify"
 curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/activate"
 ```
 
+Compile a task-specific context package (ranked, budgeted, persisted) and read it back:
+
+```bash
+curl -X POST http://127.0.0.1:8080/context \
+  -H 'content-type: application/json' \
+  -d "{\"workspace_id\":\"$WORKSPACE\",\"task_description\":\"summarize the auth design\",\"token_budget\":2000}"
+
+curl http://127.0.0.1:8080/context/<CONTEXT_ID>
+```
+
+Only active or verified memories are eligible; items are ranked by relevance with a token budget enforced.
+
 ### MCP quickstart: a verified agent flow
 
 The MCP server is a stdio JSON-RPC 2.0 program that proxies the five memory tools to the admin API. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
