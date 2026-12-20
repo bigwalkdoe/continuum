@@ -62,6 +62,10 @@ pub trait AdminStore: Send + Sync {
     async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory>;
     async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>>;
     async fn list_memories(&self) -> StoreResult<Vec<Memory>>;
+    async fn list_memories_in_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<Vec<Memory>>;
     async fn transition_memory(
         &self,
         id: MemoryId,
@@ -256,6 +260,21 @@ impl AdminStore for InMemoryStore {
 
     async fn list_memories(&self) -> StoreResult<Vec<Memory>> {
         Ok(self.inner.read().await.memories.values().cloned().collect())
+    }
+
+    async fn list_memories_in_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<Vec<Memory>> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .memories
+            .values()
+            .filter(|memory| memory.workspace_id == workspace_id)
+            .cloned()
+            .collect())
     }
 
     async fn transition_memory(
@@ -465,6 +484,33 @@ mod tests {
         assert_eq!(read_items.len(), 1);
         assert_eq!(read_items[0].memory_id, memory.id);
         assert_eq!(read_items[0].relevance_score, Some(0.5));
+    }
+
+    #[tokio::test]
+    async fn in_memory_list_memories_in_workspace_filters() {
+        let store = InMemoryStore::new();
+        let ws1 = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "ws1".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        let ws2 = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "ws2".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        store.insert_workspace(ws1.clone()).await.unwrap();
+        store.insert_workspace(ws2.clone()).await.unwrap();
+        let in_ws1 = store.insert_memory(candidate(ws1.id)).await.unwrap();
+        store.insert_memory(candidate(ws2.id)).await.unwrap();
+
+        let listed = store.list_memories_in_workspace(ws1.id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, in_ws1.id);
     }
 
     #[tokio::test]
