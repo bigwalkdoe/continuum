@@ -88,7 +88,7 @@ POST /memories/{id}/accept
 POST /memories/{id}/verify
 POST /memories/{id}/activate</code></pre>
         <button class="copy-button" type="button" data-copy-target="hero-api">Copy</button>
-        <p class="code-note">Illustrative API shape. The current admin API is in-memory; the PostgreSQL runtime is next.</p>
+        <p class="code-note">Illustrative API shape. The admin API persists state to PostgreSQL 18.</p>
       </div>
     </section>
 
@@ -175,12 +175,12 @@ POST /memories/{id}/activate</code></pre>
         <article class="card pillar">
           <p class="card-index">04</p>
           <h3>Workspace isolation &amp; RLS</h3>
-          <p>Designed for Rust on PostgreSQL 18 with workspace-scoped foreign keys and Row-Level Security policies. The current admin API is in-memory; the PostgreSQL-backed runtime is next.</p>
+          <p>Rust on PostgreSQL 18 with workspace-scoped foreign keys and Row-Level Security policies in the schema. The admin API persists every entity to PostgreSQL.</p>
         </article>
         <article class="card pillar">
           <p class="card-index">05</p>
           <h3>MCP JSON-RPC core &amp; admin API</h3>
-          <p>An MCP JSON-RPC server core and tool registry, plus an Axum admin API for workspaces, devices, and memory lifecycle transitions. Tool integrations are in build.</p>
+          <p>An MCP stdio server with eight memory tools covering the full lifecycle, plus an Axum admin API for workspaces, devices, and memories, persisted in PostgreSQL.</p>
         </article>
       </div>
     </section>
@@ -201,14 +201,13 @@ POST /memories/{id}/activate</code></pre>
             <li>Graph contradiction and dependency-cycle detection in <code>crates/graph</code>, with tests</li>
             <li>Ranked retrieval and task-aware context compilation in <code>crates/retrieval</code> and <code>crates/continuity</code></li>
             <li>PostgreSQL 18 schema with workspace-scoped foreign keys and RLS policies in <code>db/schema.sql</code></li>
-            <li>MCP JSON-RPC server core and tool registry in <code>crates/mcp</code>, with tests</li>
+            <li>PostgreSQL-backed admin API: every entity persists through a store trait, lifecycle transitions are transactional</li>
+            <li>MCP stdio server with eight memory tools (create, accept, verify, activate, get, list) in <code>crates/mcp</code>, with tests</li>
           </ul>
         </article>
         <article class="status-card status-next">
           <h3>In build / next</h3>
           <ul>
-            <li>PostgreSQL-backed admin runtime. The current API holds state in memory; restarts do not persist it yet.</li>
-            <li>MCP tool integrations wired to the admin API. The MCP core is implemented; the binary does not expose tools yet.</li>
             <li>Sync, audit hardening, and the production controls described in the architecture specification.</li>
             <li>Commercial enterprise extension for weighted evidence scoring, task-aware relevance compilation, and advanced policy gating.</li>
           </ul>
@@ -257,7 +256,7 @@ POST /memories/{id}/activate</code></pre>
             </tr>
             <tr>
               <th scope="row">Security &amp; tenancy</th>
-              <td data-label="Continuum">Designed for Rust + PostgreSQL 18 with workspace scoping &amp; RLS</td>
+              <td data-label="Continuum">Rust + PostgreSQL 18, workspace scoping &amp; RLS in the schema</td>
               <td data-label="Supermemory / Mem0">Often cloud-hosted SaaS APIs</td>
             </tr>
             <tr>
@@ -280,7 +279,7 @@ POST /memories/{id}/activate</code></pre>
         <article class="card open-card">
           <p class="card-kicker">Open-source core</p>
           <h3>Free to self-host, forever.</h3>
-          <p>The Rust core, seven-state lifecycle, contradiction graph, checkpoint/context compilation, MCP JSON-RPC core, and PostgreSQL 18 schema with RLS are Apache-2.0. The current admin API is in-memory; the schema and policies are ready for the PostgreSQL runtime.</p>
+          <p>The Rust core, seven-state lifecycle, contradiction graph, checkpoint/context compilation, MCP stdio server, and PostgreSQL 18 schema with RLS are Apache-2.0. The admin API runs on PostgreSQL; the RLS policies are defined in the schema.</p>
         </article>
         <article class="card open-card open-commercial">
           <p class="card-kicker">Commercial extension</p>
@@ -294,7 +293,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">Get started</p>
         <h2 id="get-started-title">Run the state plane locally.</h2>
-        <p class="section-lede">Deploy with Docker Compose in about a minute, or compile from source with Cargo. Both paths use the current in-memory admin API.</p>
+        <p class="section-lede">Deploy with Docker Compose in about a minute, or compile from source with Cargo. Both paths run the PostgreSQL-backed admin API.</p>
       </div>
 
       <div class="start-grid">
@@ -309,7 +308,7 @@ docker compose up -d --wait</code></pre>
             <li>Admin API: <code>http://localhost:18081</code></li>
             <li>PostgreSQL: <code>localhost:15532</code> (database, user, and password are all <code>continuum</code>)</li>
             <li>The Postgres image loads <code>db/schema.sql</code> on first initialization.</li>
-            <li>The API currently keeps state in memory; it is not wired to PostgreSQL yet.</li>
+            <li>The API connects to that PostgreSQL and persists all state there.</li>
           </ul>
         </article>
 
@@ -317,12 +316,14 @@ docker compose up -d --wait</code></pre>
           <p class="card-kicker">From source</p>
           <h3>Cargo build</h3>
           <pre class="code-block" id="cargo-code"><code>cargo build --workspace
+docker compose up -d --wait postgres
+export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080</code></pre>
           <button class="copy-button" type="button" data-copy-target="cargo-code">Copy</button>
           <ul class="detail-list">
             <li>Rust 1.100 or newer.</li>
             <li>PostgreSQL 18 or newer for the schema.</li>
-            <li>The binary serves the admin API on the port you pass; the local run uses in-memory state.</li>
+            <li>The binary serves the admin API on the port you pass and requires <code>DATABASE_URL</code>; the in-memory store exists only for tests.</li>
           </ul>
         </article>
       </div>
