@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Continuum — Agent Continuity Infrastructure</title>
+  <meta name="description" content="Continuum is an open-core agent continuity plane: evidence-gated memory, contradiction detection, and recoverable operational state for AI agents, built in Rust and PostgreSQL.">
+  <meta name="theme-color" content="#0b0c0f">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://bigwalkdoe.github.io/continuum/">
+  <meta property="og:title" content="Continuum — Agent Continuity Infrastructure">
+  <meta property="og:description" content="Stop letting AI agents hallucinate into their own long-term memory. Evidence-gated memory, contradiction detection, and recoverable checkpoints — open core, self-hosted.">
+  <meta property="og:image" content="https://bigwalkdoe.github.io/continuum/og-image.svg">
+  <meta property="og:image:type" content="image/svg+xml">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Continuum — Agent Continuity Infrastructure">
+  <meta name="twitter:description" content="Stop letting AI agents hallucinate into their own long-term memory. Evidence-gated memory, contradiction detection, and recoverable checkpoints — open core, self-hosted.">
+  <meta name="twitter:image" content="https://bigwalkdoe.github.io/continuum/og-image.svg">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="script.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header" id="top">
+    <a class="wordmark" href="#top" aria-label="Continuum home">continuum<span class="wordmark-dot">.</span></a>
+
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+      <span class="nav-toggle-label">Menu</span>
+    </button>
+
+    <nav id="site-nav" class="site-nav" aria-label="Primary">
+      <a href="#problem">Problem</a>
+      <a href="#how">How it works</a>
+      <a href="#status">Status</a>
+      <a href="#compare">Compare</a>
+      <a href="#open-core">Open core</a>
+      <a href="#get-started">Get started</a>
+      <a class="nav-github" href="https://github.com/bigwalkdoe/continuum" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">Open-core agent continuity infrastructure</p>
+        <h1 id="hero-title">Stop letting AI agents hallucinate into their own long-term memory.</h1>
+        <p class="hero-lede">
+          Vector RAG and auto-extracting memory tools turn one-off agent mistakes into permanent corruption.
+          Continuum is the Rust and PostgreSQL state plane for evidence-verified agent memory, contradiction
+          detection, and recoverable checkpoints — with an MCP JSON-RPC core.
+        </p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#get-started">Get Started with Docker</a>
+          <a class="button button-secondary" href="https://github.com/bigwalkdoe/continuum/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Read the Architecture</a>
+        </div>
+        <p class="status-pill"><span class="status-dot" aria-hidden="true"></span> Alpha · Apache-2.0 core</p>
+      </div>
+
+      <div class="hero-card" aria-label="Continuum lifecycle and API shape">
+        <div class="hero-card-head">
+          <span class="card-kicker">The write path</span>
+          <span class="card-live"><span class="status-dot" aria-hidden="true"></span> state-gated</span>
+        </div>
+
+        <ol class="mini-lifecycle" aria-label="Memory lifecycle states">
+          <li>Candidate</li>
+          <li>Accepted</li>
+          <li>Verified</li>
+          <li>Active</li>
+        </ol>
+
+        <div class="mini-flow" aria-hidden="true">
+          <span class="flow-arrow">↓</span>
+          <span>Contested · Superseded · Archived</span>
+        </div>
+
+        <pre class="code-block" id="hero-api"><code>docker compose up -d --wait
+
+# propose a fact (candidate)
+POST /memories
+
+# gate it through the lifecycle
+POST /memories/{id}/accept
+POST /memories/{id}/verify
+POST /memories/{id}/activate</code></pre>
+        <button class="copy-button" type="button" data-copy-target="hero-api">Copy</button>
+        <p class="code-note">Illustrative API shape. The current admin API is in-memory; the PostgreSQL runtime is next.</p>
+      </div>
+    </section>
+
+    <section class="section" id="problem" aria-labelledby="problem-title">
+      <div class="section-head">
+        <p class="eyebrow">The problem</p>
+        <h2 id="problem-title">Fuzzy recall breaks autonomous workflows.</h2>
+        <p class="section-lede">A chat memory tool is built to retrieve plausible text. An autonomous agent needs a record it can trust, conflict with, and resume from.</p>
+      </div>
+
+      <div class="card-grid card-grid-four">
+        <article class="card">
+          <h3>Memory poisoning</h3>
+          <p>Auto-extraction tools blindly index agent outputs. When an agent guesses wrong once, that error gets retrieved forever and treated as ground truth.</p>
+        </article>
+        <article class="card">
+          <h3>Silent contradictions</h3>
+          <p>Vector stores happily retrieve two conflicting architecture decisions or stale customer states side by side, without flagging that they conflict.</p>
+        </article>
+        <article class="card">
+          <h3>No operational checkpoints</h3>
+          <p>Remembering what a user said is not enough for multi-agent handoffs. Agents need recoverable session state, dependency graphs, and audit trails when a workflow crashes mid-task.</p>
+        </article>
+        <article class="card">
+          <h3>SaaS data leakage</h3>
+          <p>Shipping internal codebase context, compliance workflows, or proprietary state to a third-party cloud memory API is a non-starter for enterprise security teams.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="how" aria-labelledby="how-title">
+      <div class="section-head">
+        <p class="eyebrow">How Continuum works</p>
+        <h2 id="how-title">Deterministic state governance for non-deterministic agents.</h2>
+        <p class="section-lede">Memories do not jump straight into prompt context. They move through an explicit lifecycle, with evidence and graph rules deciding what is allowed to compile.</p>
+      </div>
+
+      <div class="lifecycle-panel">
+        <div class="lifecycle-head">
+          <h3>Seven-state verification lifecycle</h3>
+          <p>The happy path is candidate → accepted → verified → active. Verification can also return an unverified outcome; contested, superseded, and archived are explicit terminal or review states.</p>
+        </div>
+        <ol class="lifecycle-list" aria-label="Memory lifecycle states">
+          <li><span>01</span> Candidate</li>
+          <li><span>02</span> Accepted</li>
+          <li><span>03</span> Verified</li>
+          <li><span>04</span> Active</li>
+          <li><span>05</span> Contested</li>
+          <li><span>06</span> Superseded</li>
+          <li><span>07</span> Archived</li>
+        </ol>
+      </div>
+
+      <div class="write-path">
+        <div class="write-path-head">
+          <h3>Write path</h3>
+          <p>Propose, gate, verify, activate, compile. Only eligible states are selected for context.</p>
+        </div>
+        <ol class="flow-list">
+          <li><span>01</span> Propose <small>candidate</small></li>
+          <li><span>02</span> Accept <small>reviewed</small></li>
+          <li><span>03</span> Verify <small>evidence checked</small></li>
+          <li><span>04</span> Activate <small>eligible</small></li>
+          <li><span>05</span> Compile <small>context package</small></li>
+        </ol>
+      </div>
+
+      <div class="pillar-grid">
+        <article class="card pillar">
+          <p class="card-index">01</p>
+          <h3>Evidence-gated lifecycle</h3>
+          <p>A memory is a candidate until it is accepted and verified. Only active or verified records are eligible for compiled context; transitions are explicit and auditable.</p>
+        </article>
+        <article class="card pillar">
+          <p class="card-index">02</p>
+          <h3>Graph contradiction &amp; cycle detection</h3>
+          <p>Graph analysis flags conflicting facts and dependency cycles in the core. Compiled context is limited to eligible memories, so a contradiction does not silently become instructions.</p>
+        </article>
+        <article class="card pillar">
+          <p class="card-index">03</p>
+          <h3>Sessions &amp; checkpoints</h3>
+          <p>Session and checkpoint models give multi-agent handoffs a durable shape, while context compilation selects the memories relevant to the current task.</p>
+        </article>
+        <article class="card pillar">
+          <p class="card-index">04</p>
+          <h3>Workspace isolation &amp; RLS</h3>
+          <p>Designed for Rust on PostgreSQL 18 with workspace-scoped foreign keys and Row-Level Security policies. The current admin API is in-memory; the PostgreSQL-backed runtime is next.</p>
+        </article>
+        <article class="card pillar">
+          <p class="card-index">05</p>
+          <h3>MCP JSON-RPC core &amp; admin API</h3>
+          <p>An MCP JSON-RPC server core and tool registry, plus an Axum admin API for workspaces, devices, and memory lifecycle transitions. Tool integrations are in build.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="status" aria-labelledby="status-title">
+      <div class="section-head">
+        <p class="eyebrow">Current status</p>
+        <h2 id="status-title">The core is real; the runtime is still early.</h2>
+        <p class="section-lede">Continuum is Alpha. Here is exactly what a deploy today gets you, and what is still in build.</p>
+      </div>
+
+      <div class="status-grid">
+        <article class="status-card status-live">
+          <h3>Live today</h3>
+          <ul>
+            <li>Lifecycle state machine and transition rules in <code>crates/core</code> and <code>crates/memory</code></li>
+            <li>Evidence and verification model, including verify/unverified outcomes</li>
+            <li>Graph contradiction and dependency-cycle detection in <code>crates/graph</code>, with tests</li>
+            <li>Ranked retrieval and task-aware context compilation in <code>crates/retrieval</code> and <code>crates/continuity</code></li>
+            <li>PostgreSQL 18 schema with workspace-scoped foreign keys and RLS policies in <code>db/schema.sql</code></li>
+            <li>MCP JSON-RPC server core and tool registry in <code>crates/mcp</code>, with tests</li>
+          </ul>
+        </article>
+        <article class="status-card status-next">
+          <h3>In build / next</h3>
+          <ul>
+            <li>PostgreSQL-backed admin runtime. The current API holds state in memory; restarts do not persist it yet.</li>
+            <li>MCP tool integrations wired to the admin API. The MCP core is implemented; the binary does not expose tools yet.</li>
+            <li>Sync, audit hardening, and the production controls described in the architecture specification.</li>
+            <li>Commercial enterprise extension for weighted evidence scoring, task-aware relevance compilation, and advanced policy gating.</li>
+          </ul>
+        </article>
+      </div>
+
+      <p class="status-note">Evaluating for production? Start with the <a href="https://github.com/bigwalkdoe/continuum/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">architecture specification</a> and pin expectations against the API contract.</p>
+    </section>
+
+    <section class="section section-alt" id="compare" aria-labelledby="compare-title">
+      <div class="section-head">
+        <p class="eyebrow">Comparison</p>
+        <h2 id="compare-title">Built for production systems, not just chat recall.</h2>
+      </div>
+
+      <div class="table-wrap">
+        <table class="compare-table">
+          <caption>Continuum compared with chat-memory tools. Continuum entries describe the architecture and current alpha scope; see Current status. Competitor descriptions are generalizations, not benchmarks. Continuum is not a vector database, a SaaS memory API, or an auto-extraction tool — it is a state plane you run yourself.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Capability</th>
+              <th scope="col">Continuum</th>
+              <th scope="col">Supermemory / Mem0</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Core model</th>
+              <td data-label="Continuum">Verifiable state machine &amp; operational continuity</td>
+              <td data-label="Supermemory / Mem0">Semantic vector search &amp; auto-extracted chat notes</td>
+            </tr>
+            <tr>
+              <th scope="row">Write path</th>
+              <td data-label="Continuum">Evidence-gated (candidate → verified → active)</td>
+              <td data-label="Supermemory / Mem0">Automatic background ingestion without verification</td>
+            </tr>
+            <tr>
+              <th scope="row">Conflict resolution</th>
+              <td data-label="Continuum">Graph contradiction &amp; cycle detection in the core</td>
+              <td data-label="Supermemory / Mem0">Implicit overwrite or duplicate top-k retrieval</td>
+            </tr>
+            <tr>
+              <th scope="row">Multi-agent handoffs</th>
+              <td data-label="Continuum">Session/checkpoint models &amp; context compilation</td>
+              <td data-label="Supermemory / Mem0">Stateless namespace / user-ID filtering</td>
+            </tr>
+            <tr>
+              <th scope="row">Security &amp; tenancy</th>
+              <td data-label="Continuum">Designed for Rust + PostgreSQL 18 with workspace scoping &amp; RLS</td>
+              <td data-label="Supermemory / Mem0">Often cloud-hosted SaaS APIs</td>
+            </tr>
+            <tr>
+              <th scope="row">Auditability</th>
+              <td data-label="Continuum">Lifecycle transitions &amp; workspace audit schema</td>
+              <td data-label="Supermemory / Mem0">Limited visibility into why facts changed</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section" id="open-core" aria-labelledby="open-core-title">
+      <div class="section-head">
+        <p class="eyebrow">Open core</p>
+        <h2 id="open-core-title">Apache-2.0 core. Built for teams that scale.</h2>
+      </div>
+
+      <div class="open-grid">
+        <article class="card open-card">
+          <p class="card-kicker">Open-source core</p>
+          <h3>Free to self-host, forever.</h3>
+          <p>The Rust core, seven-state lifecycle, contradiction graph, checkpoint/context compilation, MCP JSON-RPC core, and PostgreSQL 18 schema with RLS are Apache-2.0. The current admin API is in-memory; the schema and policies are ready for the PostgreSQL runtime.</p>
+        </article>
+        <article class="card open-card open-commercial">
+          <p class="card-kicker">Commercial extension</p>
+          <h3>Built for multi-team production.</h3>
+          <p>Designed for deployments requiring weighted automated evidence scoring, task-aware relevance compilation, and advanced policy gating. The open-core workspace includes the premium extension crate; enterprise deployment and policy support are separate.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="get-started" aria-labelledby="get-started-title">
+      <div class="section-head">
+        <p class="eyebrow">Get started</p>
+        <h2 id="get-started-title">Run the state plane locally.</h2>
+        <p class="section-lede">Deploy with Docker Compose in about a minute, or compile from source with Cargo. Both paths use the current in-memory admin API.</p>
+      </div>
+
+      <div class="start-grid">
+        <article class="card start-card">
+          <p class="card-kicker">Docker Compose</p>
+          <h3>One command stack</h3>
+          <pre class="code-block" id="docker-code"><code>git clone https://github.com/bigwalkdoe/continuum.git
+cd continuum
+docker compose up -d --wait</code></pre>
+          <button class="copy-button" type="button" data-copy-target="docker-code">Copy</button>
+          <ul class="detail-list">
+            <li>Admin API: <code>http://localhost:18081</code></li>
+            <li>PostgreSQL: <code>localhost:15532</code> (database, user, and password are all <code>continuum</code>)</li>
+            <li>The Postgres image loads <code>db/schema.sql</code> on first initialization.</li>
+            <li>The API currently keeps state in memory; it is not wired to PostgreSQL yet.</li>
+          </ul>
+        </article>
+
+        <article class="card start-card">
+          <p class="card-kicker">From source</p>
+          <h3>Cargo build</h3>
+          <pre class="code-block" id="cargo-code"><code>cargo build --workspace
+cargo run --bin continuum -- --host 127.0.0.1 --port 8080</code></pre>
+          <button class="copy-button" type="button" data-copy-target="cargo-code">Copy</button>
+          <ul class="detail-list">
+            <li>Rust 1.100 or newer.</li>
+            <li>PostgreSQL 18 or newer for the schema.</li>
+            <li>The binary serves the admin API on the port you pass; the local run uses in-memory state.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section class="final-cta" id="final" aria-labelledby="final-title">
+      <p class="eyebrow">Next</p>
+      <h2 id="final-title">Give your agents a memory you can actually audit.</h2>
+      <p class="final-lede">Deploy locally in about a minute with Docker Compose or compile directly from source with Cargo.</p>
+      <div class="hero-actions">
+        <a class="button button-primary" href="https://github.com/bigwalkdoe/continuum" target="_blank" rel="noopener noreferrer">Star on GitHub</a>
+        <a class="button button-secondary" href="https://github.com/bigwalkdoe/continuum/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Read the Architecture</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-brand">
+      <a class="wordmark" href="#top" aria-label="Continuum home">continuum<span class="wordmark-dot">.</span></a>
+      <p>Agent Continuity Infrastructure. Apache-2.0. Alpha.</p>
+    </div>
+    <nav class="footer-nav" aria-label="Footer">
+      <a href="https://github.com/bigwalkdoe/continuum/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+      <a href="https://github.com/bigwalkdoe/continuum/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+      <a href="https://github.com/bigwalkdoe/continuum/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+      <a href="https://github.com/bigwalkdoe/continuum" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </nav>
+    <p class="footer-note">Built in the open. Memory is only as trustworthy as the process that gates it.</p>
+  </footer>
+
+  <div class="sr-only" role="status" aria-live="polite" id="copy-status"></div>
+</body>
+</html>
