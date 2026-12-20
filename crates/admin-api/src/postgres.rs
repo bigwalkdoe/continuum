@@ -17,7 +17,7 @@ use continuum_core::{
     ContextPackageId, MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId,
     ProjectId, WorkspaceId,
 };
-use continuum_memory::Memory;
+use continuum_memory::{Memory, MemoryRelation};
 
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
@@ -482,6 +482,17 @@ impl AdminStore for PostgresStore {
             manifest_hash,
         };
         Ok(Some((package, items)))
+    }
+
+    async fn insert_relation(&self, _relation: MemoryRelation) -> StoreResult<MemoryRelation> {
+        unimplemented!("implemented in a later task of the graph-plane plan")
+    }
+
+    async fn list_relations(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+    ) -> StoreResult<Vec<MemoryRelation>> {
+        unimplemented!("implemented in a later task of the graph-plane plan")
     }
 }
 
