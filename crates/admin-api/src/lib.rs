@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -177,6 +178,16 @@ struct CreateMemoryRequest {
     memory_type: String,
     title: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct VerifyMemoryRequest {
+    #[serde(default = "default_true")]
+    verified: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize)]
@@ -626,6 +637,7 @@ async fn accept_memory(
 async fn verify_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: bytes::Bytes,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = match Uuid::parse_str(&id) {
         Ok(id) => id,
@@ -637,6 +649,19 @@ async fn verify_memory(
                 }),
             ))
         }
+    };
+    let verified = if body.is_empty() {
+        true
+    } else {
+        serde_json::from_slice::<VerifyMemoryRequest>(&body).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid verify body".to_string(),
+                }),
+            )
+        })?
+        .verified
     };
     let mut inner = state.inner.write().await;
     let memory = match inner.memories.get_mut(&memory_id) {
@@ -650,7 +675,7 @@ async fn verify_memory(
             ))
         }
     };
-    memory.verify(true).map_err(|_| {
+    memory.verify(verified).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -998,5 +1023,95 @@ mod tests {
         let request = Request::builder().uri("/nope").body(Body::empty()).unwrap();
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_memory_verify_false() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/memories")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#,
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mem["lifecycle_status"], "candidate");
+        let mem_id = mem["id"].as_str().unwrap().to_string();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{}/accept", mem_id))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{}/verify", mem_id))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"verified":false}"#))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mem["lifecycle_status"], "unverified");
+        assert_eq!(mem["verification_status"], "unverified");
+    }
+
+    #[tokio::test]
+    async fn test_memory_verify_defaults_true_when_body_empty() {
+        let state = AppState::default();
+        let router = AdminApiServer::router(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/memories")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"workspace_id":"00000000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c"}"#,
+            ))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mem_id = mem["id"].as_str().unwrap().to_string();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{}/accept", mem_id))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{}/verify", mem_id))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mem["lifecycle_status"], "verified");
+        assert_eq!(mem["verification_status"], "verified");
     }
 }
