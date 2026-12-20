@@ -9,3 +9,6 @@
 
 # OS
 .DS_Store
+
+# Internal agent planning artifacts
+/docs/superpowers/

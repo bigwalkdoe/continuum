@@ -1,7 +1,26 @@
+use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+
+use memory_api::{HttpMemoryApi, MemoryApi};
+use memory_tools::memory_tools;
+
 pub trait McpTool {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    }
     fn call(&self, input: &str) -> Result<String, String>;
+}
+
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
 }
 
 pub struct ToolRegistry {
@@ -17,10 +36,14 @@ impl ToolRegistry {
         self.tools.push(tool);
     }
 
-    pub fn list(&self) -> Vec<(String, String)> {
+    pub fn list(&self) -> Vec<ToolInfo> {
         self.tools
             .iter()
-            .map(|t| (t.name().to_string(), t.description().to_string()))
+            .map(|tool| ToolInfo {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.input_schema(),
+            })
             .collect()
     }
 
@@ -39,6 +62,17 @@ impl Default for ToolRegistry {
     }
 }
 
+/// JSON-RPC tool call arguments may arrive as a string (legacy form) or as
+/// a JSON object (MCP standard form). Normalize to a string that tools
+/// receive as their `input`.
+fn normalize_tool_arguments(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(_) => value.to_string(),
+        _ => "{}".to_string(),
+    }
+}
+
 /// JSON-RPC 2.0 error codes.
 #[allow(dead_code)]
 mod error {
@@ -50,8 +84,8 @@ mod error {
 }
 
 /// MCP server exposing registered tools over stdio JSON-RPC 2.0.
-
 pub mod memory_api;
+pub mod memory_tools;
 pub struct McpServer {
     registry: ToolRegistry,
     name: String,
@@ -111,15 +145,11 @@ impl McpServer {
             .registry
             .list()
             .iter()
-            .map(|(name, description)| {
+            .map(|tool| {
                 serde_json::json!({
-                    "name": name,
-                    "description": description,
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": false
-                    }
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema
                 })
             })
             .collect();
@@ -134,10 +164,10 @@ impl McpServer {
             .unwrap_or("");
         let input = params
             .and_then(|p| p.get("arguments"))
-            .and_then(|a| a.as_str())
-            .unwrap_or("");
+            .map(normalize_tool_arguments)
+            .unwrap_or_else(|| "{}".to_string());
 
-        match self.registry.call(name, input) {
+        match self.registry.call(name, &input) {
             Ok(output) => serde_json::json!({
                 "content": [
                     {
@@ -206,6 +236,46 @@ impl Default for McpServer {
     }
 }
 
+/// Drives one MCP session over `input`/`output`, dispatching JSON-RPC lines
+/// to the memory tools backed by `api`. Reads until EOF.
+pub fn run_with<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    api: Arc<dyn MemoryApi>,
+) -> io::Result<()> {
+    let mut registry = ToolRegistry::new();
+    for tool in memory_tools(api) {
+        registry.register(tool);
+    }
+    let server = McpServer::new(registry);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(response) = server.process_line(&line) {
+                    writeln!(output, "{response}")?;
+                    output.flush()?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Entry point for the `continuum-mcp` stdio binary.
+///
+/// Reads `CONTINUUM_API_URL` (default `http://127.0.0.1:8080`) and proxies
+/// the stdio MCP session to the admin API.
+pub fn run_stdio() -> io::Result<()> {
+    let api = HttpMemoryApi::from_env();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_with(&mut stdin.lock(), &mut stdout.lock(), Arc::new(api))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +293,27 @@ mod tests {
         }
     }
 
+    struct SchemaTool;
+    impl McpTool for SchemaTool {
+        fn name(&self) -> &str {
+            "schema_tool"
+        }
+        fn description(&self) -> &str {
+            "Tool with a schema"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false
+            })
+        }
+        fn call(&self, input: &str) -> Result<String, String> {
+            Ok(input.to_string())
+        }
+    }
+
     #[test]
     fn test_registry_register_list_call() {
         let mut reg = ToolRegistry::new();
@@ -230,14 +321,41 @@ mod tests {
 
         let list = reg.list();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].0, "test_tool");
-        assert_eq!(list[0].1, "A test tool");
+        assert_eq!(list[0].name, "test_tool");
+        assert_eq!(list[0].description, "A test tool");
 
         let result = reg.call("test_tool", "hello").unwrap();
         assert_eq!(result, "output: hello");
 
         let err = reg.call("unknown", "x").unwrap_err();
         assert!(err.contains("not found"));
+    }
+
+    #[test]
+    fn test_tools_list_includes_input_schema() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(SchemaTool));
+        let tools = registry.list();
+        assert_eq!(tools[0].input_schema["required"][0], "text");
+    }
+
+    #[test]
+    fn test_tools_call_with_object_arguments() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(SchemaTool));
+        let server = McpServer::new(registry);
+        let response = server
+            .handle_request(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "schema_tool", "arguments": { "text": "hello" } }
+            }))
+            .unwrap();
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            r#"{"text":"hello"}"#
+        );
     }
 
     #[test]

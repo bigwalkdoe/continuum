@@ -19,6 +19,12 @@
 
 AI agents lose context when a session ends: memory, decisions, and verification state scatter across chats and tools. Continuum is an open-core durability plane that gives agents a persistent, queryable memory with lifecycle tracking (candidate → accepted → verified → active → contested → superseded → archived), evidence evaluation, graph relationships, contradiction and cycle detection, ranked retrieval, and an MCP server so agents can read and write their own operational state across sessions.
 
+## Why not vector RAG?
+
+Vector RAG answers "what is semantically similar?" Continuum answers "what is known, supported, and current?" A retrieved chunk is not a verified fact: it has no lifecycle, no evidence trail, and no way to supersede a stale conclusion without leaving contradictory copies behind.
+
+Continuum tracks each memory through a lifecycle (candidate → accepted → verified → active → contested → superseded → archived), records the authority and evidence behind it, detects contradictions and dependency cycles, and lets agents read and write their own operational state across sessions over MCP. Use RAG for discovery; use Continuum for the state agents must act on.
+
 ## Status
 
 - **Stage:** alpha
@@ -38,6 +44,12 @@ AI agents lose context when a session ends: memory, decisions, and verification 
 - Open-core premium extension for weighted verification, relevance compilation, and feature gating
 - PostgreSQL schema with workspace-scoped foreign keys and row-level security policies
 - Docker Compose tooling for PostgreSQL and the admin API
+
+## Open core
+
+Continuum is open core. The core durability plane — the memory lifecycle, MCP server, Axum admin API, and PostgreSQL schema — is Apache-2.0 forever.
+
+Premium capabilities (weighted verification, relevance compilation, and feature gating) live in commercial builds. The `crates/premium` crate currently ships in-repo under Apache-2.0 as an unwired placeholder; it is not connected to the MCP server or admin API and carries no behavior yet.
 
 ## Getting Started
 
@@ -79,19 +91,18 @@ Check API health:
 curl http://127.0.0.1:8080/health
 ```
 
-Create a workspace:
+Create a workspace and capture the id it returns:
 
 ```bash
-curl -X POST http://127.0.0.1:8080/workspaces \
+WORKSPACE=$(curl -s -X POST http://127.0.0.1:8080/workspaces \
   -H 'content-type: application/json' \
-  -d '{"name":"ws1"}'
+  -d '{"name":"ws1"}' | jq -r .id)
+echo "$WORKSPACE"
 ```
 
 Create a memory and advance it through the lifecycle:
 
 ```bash
-WORKSPACE="00000000-0000-0000-0000-000000000001"
-
 MEMORY=$(curl -s -X POST http://127.0.0.1:8080/memories \
   -H 'content-type: application/json' \
   -d "{\"workspace_id\":\"$WORKSPACE\",\"memory_type\":\"fact\",\"title\":\"title\",\"content\":\"content\"}" | jq -r .id)
@@ -99,6 +110,59 @@ MEMORY=$(curl -s -X POST http://127.0.0.1:8080/memories \
 curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/accept"
 curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/verify"
 curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/activate"
+```
+
+### MCP quickstart: a verified agent flow
+
+The MCP server is a stdio JSON-RPC 2.0 program that proxies the five memory tools to the admin API. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
+
+Start the admin API, then point an MCP client at the binary:
+
+```bash
+# Terminal 1: admin API
+cargo run --bin continuum -- --host 127.0.0.1 --port 8080
+```
+
+`mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "continuum": {
+      "command": "cargo",
+      "args": ["run", "-p", "continuum-mcp"],
+      "env": { "CONTINUUM_API_URL": "http://127.0.0.1:8080" }
+    }
+  }
+}
+```
+
+Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run -p continuum-mcp`. Setup, then the five tool steps:
+
+```text
+# Setup: initialize
+{"jsonrpc":"2.0","id":1,"method":"initialize"}
+=> {"result":{"serverInfo":{"name":"continuum","version":"0.1.0"},"capabilities":{"tools":{}}}}
+
+# Setup: tools/list
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_get_memory]}}
+
+# 1. create workspace   (capture <WORKSPACE_ID> from the returned text)
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"continuum_create_workspace","arguments":{"name":"ws1"}}}
+=> {"result":{"content":[{"type":"text","text":"{\"id\":\"<WORKSPACE_ID>\",\"name\":\"ws1\"}"}]}}
+
+# 2. create candidate   (lifecycle_status "candidate")
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"continuum_create_memory_candidate","arguments":{"workspace_id":"<WORKSPACE_ID>","memory_type":"fact","title":"title","content":"content"}}}
+
+# 3. accept             (lifecycle_status "accepted")
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"continuum_accept_memory","arguments":{"memory_id":"<MEMORY_ID>"}}}
+
+# 4. verify true        (lifecycle_status "verified")
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"continuum_verify_memory","arguments":{"memory_id":"<MEMORY_ID>","verified":true}}}
+
+# 5. get                (returns the memory with lifecycle_status "verified")
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"continuum_get_memory","arguments":{"memory_id":"<MEMORY_ID>"}}}
 ```
 
 Load the database schema directly:
