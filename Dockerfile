@@ -33,6 +33,8 @@ EXPOSE 8080
 ENV RUST_LOG=info
 ENV HOST=0.0.0.0
 ENV PORT=8080
+# Containers must bind 0.0.0.0 for port mapping; opt in explicitly (see issue #6).
+ENV CONTINUUM_ALLOW_REMOTE=1
 
 ENTRYPOINT ["continuum"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]

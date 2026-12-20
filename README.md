@@ -92,7 +92,7 @@ Or start PostgreSQL and the admin API together with Docker Compose:
 docker compose up -d --wait
 ```
 
-The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`.
+The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs.
 
 The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. After a schema change, recreate it with `docker compose down -v` (this deletes local data).
 
