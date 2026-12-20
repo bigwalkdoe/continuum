@@ -12,7 +12,7 @@ use crate::store::{
     AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
     StoreResult, WorkspaceRow,
 };
-use continuum_core::{AgentId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
+use continuum_core::{MemoryId, OrganizationId, WorkspaceId};
 use continuum_memory::Memory;
 
 impl From<sqlx::Error> for StoreError {
@@ -276,7 +276,7 @@ mod tests {
     use super::*;
     use crate::store::AdminStore;
     use chrono::Utc;
-    use continuum_core::OrganizationId;
+    use continuum_core::{AgentId, OrganizationId, ProjectId};
 
     async fn test_store() -> Option<PostgresStore> {
         let url = std::env::var("DATABASE_URL").ok()?;
