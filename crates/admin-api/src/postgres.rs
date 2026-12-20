@@ -13,7 +13,8 @@ use crate::store::{
     StoreResult, WorkspaceRow,
 };
 use continuum_core::{
-    MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId, WorkspaceId,
+    MemoryId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId, ProjectId,
+    WorkspaceId,
 };
 use continuum_memory::Memory;
 
@@ -179,6 +180,15 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
+    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool> {
+        let (exists,) =
+            sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(exists)
+    }
+
     async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow> {
         let (id, workspace_id, name, adapter, created_at) =
             sqlx::query_as::<_, (Uuid, Uuid, String, String, DateTime<Utc>)>(
@@ -256,6 +266,11 @@ impl AdminStore for PostgresStore {
         if !self.workspace_exists(memory.workspace_id).await? {
             return Err(StoreError::NotFound("workspace"));
         }
+        if let Some(project_id) = memory.project_id {
+            if !self.project_exists(project_id).await? {
+                return Err(StoreError::NotFound("project"));
+            }
+        }
         let result = sqlx::query(
             "INSERT INTO memories (
                 id, workspace_id, project_id, memory_type, title, content,
@@ -289,10 +304,10 @@ impl AdminStore for PostgresStore {
         .await;
         match result {
             Ok(_) => Ok(memory),
-            // Foreign-key violation: the workspace vanished between the check
-            // and the insert.
+            // Foreign-key violation: a referenced row vanished between the
+            // checks and the insert.
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
-                Err(StoreError::NotFound("workspace"))
+                Err(fk_violation(db.constraint()))
             }
             Err(error) => Err(error.into()),
         }
@@ -364,6 +379,14 @@ const MEMORY_COLUMNS: &str = "id, workspace_id, project_id, memory_type, title, 
      confidence::float8 AS confidence, valid_from, valid_until, source_event_id, \
      supersedes_id, metadata::text AS metadata, created_at";
 
+/// Maps a foreign-key violation on `memories` to the entity that was missing.
+fn fk_violation(constraint: Option<&str>) -> StoreError {
+    match constraint {
+        Some("memories_project_id_fkey") => StoreError::NotFound("project"),
+        _ => StoreError::NotFound("workspace"),
+    }
+}
+
 /// Rebuilds a domain [`Memory`] from a `memories` row.
 fn memory_from_row(row: &PgRow) -> StoreResult<Memory> {
     let lifecycle_status: String = row.try_get("lifecycle_status")?;
@@ -403,9 +426,7 @@ mod tests {
     use super::*;
     use crate::store::AdminStore;
     use chrono::Utc;
-    use continuum_core::{
-        AgentId, MemoryLifecycleState, MemoryVerificationStatus, OrganizationId, ProjectId,
-    };
+    use continuum_core::AgentId;
 
     /// Serializes the DB tests: one corrupt-row test would otherwise poison
     /// `list_memories` in every test running in parallel.
@@ -674,5 +695,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound("workspace")));
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_unknown_project_is_not_found() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace = a_workspace(&store).await;
+        let mut memory = a_memory(workspace.id);
+        memory.project_id = Some(ProjectId::now_v7());
+        let error = store.insert_memory(memory).await.unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("project")));
+    }
+
+    #[test]
+    fn fk_constraint_names_map_to_entities() {
+        assert!(matches!(
+            fk_violation(Some("memories_project_id_fkey")),
+            StoreError::NotFound("project")
+        ));
+        assert!(matches!(
+            fk_violation(Some("memories_workspace_id_fkey")),
+            StoreError::NotFound("workspace")
+        ));
+        assert!(matches!(
+            fk_violation(None),
+            StoreError::NotFound("workspace")
+        ));
     }
 }

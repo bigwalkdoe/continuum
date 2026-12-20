@@ -48,6 +48,7 @@ pub trait AdminStore: Send + Sync {
 
     async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow>;
     async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>>;
+    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool>;
 
     async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow>;
     async fn list_agents(&self) -> StoreResult<Vec<AgentRow>>;
@@ -192,6 +193,10 @@ impl AdminStore for InMemoryStore {
         Ok(self.inner.read().await.projects.values().cloned().collect())
     }
 
+    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool> {
+        Ok(self.inner.read().await.projects.contains_key(&id))
+    }
+
     async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow> {
         self.inner.write().await.agents.insert(row.id, row.clone());
         Ok(row)
@@ -214,6 +219,11 @@ impl AdminStore for InMemoryStore {
         let mut state = self.inner.write().await;
         if !state.workspaces.contains_key(&memory.workspace_id) {
             return Err(StoreError::NotFound("workspace"));
+        }
+        if let Some(project_id) = memory.project_id {
+            if !state.projects.contains_key(&project_id) {
+                return Err(StoreError::NotFound("project"));
+            }
         }
         state.memories.insert(memory.id, memory.clone());
         Ok(memory)
@@ -289,6 +299,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound("workspace")));
+    }
+
+    #[tokio::test]
+    async fn in_memory_memory_requires_existing_project() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let mut memory = candidate(workspace_id);
+        memory.project_id = Some(Uuid::now_v7());
+        let error = store.insert_memory(memory).await.unwrap_err();
+        assert!(matches!(error, StoreError::NotFound("project")));
     }
 
     #[tokio::test]
