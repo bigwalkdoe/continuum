@@ -374,17 +374,114 @@ impl AdminStore for PostgresStore {
 
     async fn insert_context_package(
         &self,
-        _package: ContextPackage,
-        _items: Vec<ContextItem>,
+        package: ContextPackage,
+        items: Vec<ContextItem>,
     ) -> StoreResult<(ContextPackage, Vec<ContextItem>)> {
-        unimplemented!("implemented in a later task of the context-compiler plan")
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO context_packages (id, workspace_id, session_id, task_description,
+                policy_version, compiler_version, token_budget, token_count, manifest_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8::bigint, $9)",
+        )
+        .bind(package.id)
+        .bind(package.workspace_id)
+        .bind(package.session_id)
+        .bind(&package.task_description)
+        .bind(&package.policy_version)
+        .bind(&package.compiler_version)
+        .bind(package.token_budget)
+        .bind(package.token_count)
+        .bind(&package.manifest_hash)
+        .execute(&mut *tx)
+        .await?;
+        for item in &items {
+            sqlx::query(
+                "INSERT INTO context_items (context_id, memory_id, rank, relevance_score,
+                    inclusion_reason)
+                 VALUES ($1, $2, $3::bigint, $4::float8::numeric, $5)",
+            )
+            .bind(item.context_id)
+            .bind(item.memory_id)
+            .bind(item.rank)
+            .bind(item.relevance_score)
+            .bind(&item.inclusion_reason)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok((package, items))
     }
 
     async fn get_context_package(
         &self,
-        _id: ContextPackageId,
+        id: ContextPackageId,
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>> {
-        unimplemented!("implemented in a later task of the context-compiler plan")
+        let package = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Option<Uuid>,
+                String,
+                String,
+                String,
+                i32,
+                i32,
+                String,
+            ),
+        >(
+            "SELECT id, workspace_id, session_id, task_description, policy_version,
+                compiler_version, token_budget, token_count, manifest_hash
+             FROM context_packages WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((
+            id,
+            workspace_id,
+            session_id,
+            task_description,
+            policy_version,
+            compiler_version,
+            token_budget,
+            token_count,
+            manifest_hash,
+        )) = package
+        else {
+            return Ok(None);
+        };
+        let item_rows = sqlx::query_as::<_, (Uuid, Uuid, i32, Option<f64>, String)>(
+            "SELECT context_id, memory_id, rank, relevance_score::float8, inclusion_reason
+             FROM context_items WHERE context_id = $1 ORDER BY rank",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let items = item_rows
+            .into_iter()
+            .map(
+                |(context_id, memory_id, rank, relevance_score, inclusion_reason)| ContextItem {
+                    context_id,
+                    memory_id,
+                    rank: rank as i64,
+                    relevance_score,
+                    inclusion_reason,
+                },
+            )
+            .collect();
+        let package = ContextPackage {
+            id,
+            workspace_id,
+            session_id,
+            task_description,
+            policy_version,
+            compiler_version,
+            token_budget: token_budget as i64,
+            token_count: token_count as i64,
+            manifest_hash,
+        };
+        Ok(Some((package, items)))
     }
 }
 
@@ -740,5 +837,63 @@ mod tests {
             fk_violation(None),
             StoreError::NotFound("workspace")
         ));
+    }
+
+    #[tokio::test]
+    async fn postgres_context_package_round_trip() {
+        use continuum_continuity::assemble_context_package;
+
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let workspace = a_workspace(&store).await;
+        let first = store.insert_memory(a_memory(workspace.id)).await.unwrap();
+        let second = store.insert_memory(a_memory(workspace.id)).await.unwrap();
+        let (package, items) = assemble_context_package(
+            workspace.id,
+            "task",
+            "v1",
+            "cv1",
+            100,
+            7,
+            &[
+                (second.id, 1, Some(0.25), "second first".to_string()),
+                (first.id, 2, Some(0.125), "first second".to_string()),
+            ],
+        );
+        store
+            .insert_context_package(package.clone(), items)
+            .await
+            .unwrap();
+        let (read_pkg, read_items) = store
+            .get_context_package(package.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_pkg.id, package.id);
+        assert_eq!(read_pkg.manifest_hash, package.manifest_hash);
+        assert_eq!(read_pkg.token_count, 7);
+        assert_eq!(read_items.len(), 2);
+        // ordered by rank, scores survive NUMERIC(7,6)
+        assert_eq!(read_items[0].memory_id, second.id);
+        assert_eq!(read_items[0].rank, 1);
+        assert_eq!(read_items[0].relevance_score, Some(0.25));
+        assert_eq!(read_items[1].memory_id, first.id);
+        assert_eq!(read_items[1].rank, 2);
+        assert_eq!(read_items[1].relevance_score, Some(0.125));
+    }
+
+    #[tokio::test]
+    async fn postgres_unknown_context_package_is_none() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        assert!(store
+            .get_context_package(Uuid::now_v7())
+            .await
+            .unwrap()
+            .is_none());
     }
 }
