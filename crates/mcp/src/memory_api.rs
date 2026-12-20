@@ -5,7 +5,7 @@
 //! `Result<String, String>`.
 
 use serde::{Deserialize, Serialize};
-use ureq::{Agent, config::Config};
+use ureq::{config::Config, Agent};
 
 /// A workspace as returned by the admin API.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,9 +52,7 @@ pub struct HttpMemoryApi {
 impl HttpMemoryApi {
     /// Creates a client for `base_url`. A trailing slash is stripped.
     pub fn new(base_url: String) -> Self {
-        let agent = Agent::new_with_config(
-            Config::builder().http_status_as_error(false).build(),
-        );
+        let agent = Agent::new_with_config(Config::builder().http_status_as_error(false).build());
         Self {
             agent,
             base_url: trim_trailing_slash(&base_url),
@@ -70,11 +68,19 @@ impl HttpMemoryApi {
 
     /// Issues one HTTP request and returns the body as a string. Non-2xx
     /// statuses are surfaced as errors rather than failed requests.
-    fn request(&self, path: &str, body: Option<&serde_json::Value>) -> Result<String, String> {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<String, String> {
         let url = format!("{}{}", self.base_url, path);
-        let response = match body {
-            Some(payload) => self.agent.post(url).send_json(payload),
-            None => self.agent.get(url).call(),
+        let response = match (method, body) {
+            ("GET", None) => self.agent.get(url).call(),
+            ("POST", None) => self.agent.post(url).send_json(serde_json::json!({})),
+            ("POST", Some(payload)) => self.agent.post(url).send_json(payload),
+            ("GET", Some(_)) => return Err("GET requests do not support a body".to_string()),
+            (other, _) => return Err(format!("unsupported HTTP method: {other}")),
         }
         .map_err(|e| format!("request failed: {e}"))?;
         let status = response.status();
@@ -92,7 +98,7 @@ impl HttpMemoryApi {
 impl MemoryApi for HttpMemoryApi {
     fn create_workspace(&self, name: &str) -> Result<Workspace, String> {
         let payload = serde_json::json!({ "name": name });
-        let body = self.request("/workspaces", Some(&payload))?;
+        let body = self.request("POST", "/workspaces", Some(&payload))?;
         serde_json::from_str(&body).map_err(|e| format!("parse workspace: {e}"))
     }
 
@@ -109,23 +115,27 @@ impl MemoryApi for HttpMemoryApi {
             "title": title,
             "content": content,
         });
-        let body = self.request("/memories", Some(&payload))?;
+        let body = self.request("POST", "/memories", Some(&payload))?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
     }
 
     fn accept_memory(&self, memory_id: &str) -> Result<Memory, String> {
-        let body = self.request(&format!("/memories/{memory_id}/accept"), None)?;
+        let body = self.request("POST", &format!("/memories/{memory_id}/accept"), None)?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
     }
 
     fn verify_memory(&self, memory_id: &str, verified: bool) -> Result<Memory, String> {
         let payload = serde_json::json!({ "verified": verified });
-        let body = self.request(&format!("/memories/{memory_id}/verify"), Some(&payload))?;
+        let body = self.request(
+            "POST",
+            &format!("/memories/{memory_id}/verify"),
+            Some(&payload),
+        )?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
     }
 
     fn get_memory(&self, memory_id: &str) -> Result<Memory, String> {
-        let body = self.request(&format!("/memories/{memory_id}"), None)?;
+        let body = self.request("GET", &format!("/memories/{memory_id}"), None)?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
     }
 }
@@ -191,7 +201,9 @@ mod tests {
         let body = r#"{"id":"00000000-0000-0000-0000-000000000003","workspace_id":"0000-0000-0000-0000-000000000001","memory_type":"fact","title":"t","content":"c","lifecycle_status":"unverified","verification_status":"unverified","authority":"admin_api","created_at":"2026-12-20T00:00:00Z"}"#;
         let port = mock_server(&canned_response("200 OK", body));
         let api = HttpMemoryApi::new(format!("http://127.0.0.1:{port}"));
-        let mem = api.verify_memory("00000000-0000-0000-0000-000000000003", false).unwrap();
+        let mem = api
+            .verify_memory("00000000-0000-0000-0000-000000000003", false)
+            .unwrap();
         assert_eq!(mem.lifecycle_status, "unverified");
         assert_eq!(mem.verification_status, "unverified");
     }
@@ -200,7 +212,9 @@ mod tests {
     fn memory_api_from_env_uses_default() {
         // No CONTINUUM_API_URL set: falls back to the local admin API.
         let api = HttpMemoryApi::from_env();
-        let err = api.get_memory("00000000-0000-0000-0000-000000000001").unwrap_err();
+        let err = api
+            .get_memory("00000000-0000-0000-0000-000000000001")
+            .unwrap_err();
         assert!(
             err.contains("connection")
                 || err.contains("HostNotFound")
