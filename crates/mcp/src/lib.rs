@@ -50,6 +50,8 @@ mod error {
 }
 
 /// MCP server exposing registered tools over stdio JSON-RPC 2.0.
+
+pub mod memory_api;
 pub struct McpServer {
     registry: ToolRegistry,
     name: String,
