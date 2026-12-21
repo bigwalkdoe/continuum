@@ -335,101 +335,227 @@ struct CreateRelation {
     api: Arc<dyn MemoryApi>,
 }
 impl McpTool for CreateRelation {
-    fn name(&self) -> &str { "continuum_create_relation" }
-    fn description(&self) -> &str { "Create (idempotent) a memory relation in a workspace." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"source_memory_id":{"type":"string"},"target_memory_id":{"type":"string"},"relation_type":{"type":"string"},"confidence":{"type":"number"}},"required":["workspace_id","source_memory_id","target_memory_id","relation_type"],"additionalProperties":false}) }
+    fn name(&self) -> &str {
+        "continuum_create_relation"
+    }
+    fn description(&self) -> &str {
+        "Create (idempotent) a memory relation in a workspace."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"workspace_id":{"type":"string"},"source_memory_id":{"type":"string"},"target_memory_id":{"type":"string"},"relation_type":{"type":"string"},"confidence":{"type":"number"}},"required":["workspace_id","source_memory_id","target_memory_id","relation_type"],"additionalProperties":false})
+    }
     fn call(&self, input: &str) -> Result<String, String> {
         let p = parse_input(input)?;
         let c = p.get("confidence").and_then(|v| v.as_f64());
-        let r = self.api.create_relation(field(&p,"workspace_id")?, field(&p,"source_memory_id")?, field(&p,"target_memory_id")?, field(&p,"relation_type")?, c)?;
+        let r = self.api.create_relation(
+            field(&p, "workspace_id")?,
+            field(&p, "source_memory_id")?,
+            field(&p, "target_memory_id")?,
+            field(&p, "relation_type")?,
+            c,
+        )?;
         serde_json::to_string(&r).map_err(|e| format!("serialize: {e}"))
     }
 }
 
-struct ListRelations { api: Arc<dyn MemoryApi> }
+struct ListRelations {
+    api: Arc<dyn MemoryApi>,
+}
 impl McpTool for ListRelations {
-    fn name(&self) -> &str { "continuum_list_relations" }
-    fn description(&self) -> &str { "List memory relations for a workspace." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false}) }
+    fn name(&self) -> &str {
+        "continuum_list_relations"
+    }
+    fn description(&self) -> &str {
+        "List memory relations for a workspace."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"workspace_id":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false})
+    }
     fn call(&self, input: &str) -> Result<String, String> {
         let p = parse_input(input)?;
-        let r = self.api.list_relations(field(&p,"workspace_id")?)?;
+        let r = self.api.list_relations(field(&p, "workspace_id")?)?;
         serde_json::to_string(&r).map_err(|e| format!("serialize: {e}"))
     }
 }
 
-struct DeleteRelation { api: Arc<dyn MemoryApi> }
+struct DeleteRelation {
+    api: Arc<dyn MemoryApi>,
+}
 impl McpTool for DeleteRelation {
-    fn name(&self) -> &str { "continuum_delete_relation" }
-    fn description(&self) -> &str { "Delete a memory relation by id (idempotent)." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"relation_id":{"type":"string"}},"required":["relation_id"],"additionalProperties":false}) }
+    fn name(&self) -> &str {
+        "continuum_delete_relation"
+    }
+    fn description(&self) -> &str {
+        "Delete a memory relation by id (idempotent)."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"relation_id":{"type":"string"}},"required":["relation_id"],"additionalProperties":false})
+    }
     fn call(&self, input: &str) -> Result<String, String> {
         let p = parse_input(input)?;
-        let ok = self.api.delete_relation(field(&p,"relation_id")?)?;
+        let ok = self.api.delete_relation(field(&p, "relation_id")?)?;
         Ok(json!({"deleted": ok}).to_string())
     }
 }
 
-struct StartSession { api: Arc<dyn MemoryApi> }
+struct StartSession {
+    api: Arc<dyn MemoryApi>,
+}
 impl McpTool for StartSession {
-    fn name(&self) -> &str { "continuum_start_session" }
-    fn description(&self) -> &str { "Start a workspace session." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"objective":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false}) }
-    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.start_session(field(&p,"workspace_id")?, p.get("objective").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
-}
-struct EndSession { api: Arc<dyn MemoryApi> }
-impl McpTool for EndSession {
-    fn name(&self) -> &str { "continuum_end_session" }
-    fn description(&self) -> &str { "End a session." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"],"additionalProperties":false}) }
-    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.end_session(field(&p,"session_id")?)?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
-}
-struct CreateCheckpoint { api: Arc<dyn MemoryApi> }
-impl McpTool for CreateCheckpoint {
-    fn name(&self) -> &str { "continuum_create_checkpoint" }
-    fn description(&self) -> &str { "Create a session checkpoint (resume state)." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"session_id":{"type":"string"},"summary":{"type":"string"},"context_package_id":{"type":"string"},"last_event_id":{"type":"string"}},"required":["session_id","summary"],"additionalProperties":false}) }
-    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.create_checkpoint(field(&p,"session_id")?, field(&p,"summary")?, p.get("context_package_id").and_then(|v|v.as_str()), p.get("last_event_id").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
-}
-struct GetLatestCheckpoint { api: Arc<dyn MemoryApi> }
-impl McpTool for GetLatestCheckpoint {
-    fn name(&self) -> &str { "continuum_latest_checkpoint" }
-    fn description(&self) -> &str { "Get latest session checkpoint for resume." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"],"additionalProperties":false}) }
-    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.latest_checkpoint(field(&p,"session_id")?)?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
-}
-struct IngestMemory { api: Arc<dyn MemoryApi> }
-impl McpTool for IngestMemory {
-    fn name(&self) -> &str { "continuum_ingest_memory" }
-    fn description(&self) -> &str { "Normalize + idempotently ingest a memory candidate with provenance." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"memory_type":{"type":"string"},"title":{"type":"string"},"content":{"type":"string"},"source_ref":{"type":"string"}},"required":["workspace_id","memory_type","title","content"],"additionalProperties":false}) }
-    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.ingest_memory(field(&p,"workspace_id")?, field(&p,"memory_type")?, field(&p,"title")?, field(&p,"content")?, p.get("source_ref").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
-}
-
-struct SyncOutbox { api: Arc<dyn MemoryApi> }
-impl McpTool for SyncOutbox {
-    fn name(&self) -> &str { "continuum_sync_outbox" }
-    fn description(&self) -> &str { "List sync outbox entries for a workspace after an optional sequence number." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"after_seq":{"type":"integer"},"limit":{"type":"integer"}},"required":["workspace_id"],"additionalProperties":false}) }
+    fn name(&self) -> &str {
+        "continuum_start_session"
+    }
+    fn description(&self) -> &str {
+        "Start a workspace session."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"workspace_id":{"type":"string"},"objective":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false})
+    }
     fn call(&self, input: &str) -> Result<String, String> {
         let p = parse_input(input)?;
-        let v = self.api.list_sync_outbox(field(&p, "workspace_id")?, p.get("after_seq").and_then(|v| v.as_i64()), p.get("limit").and_then(|v| v.as_i64()))?;
+        let v = self.api.start_session(
+            field(&p, "workspace_id")?,
+            p.get("objective").and_then(|v| v.as_str()),
+        )?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+struct EndSession {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for EndSession {
+    fn name(&self) -> &str {
+        "continuum_end_session"
+    }
+    fn description(&self) -> &str {
+        "End a session."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"],"additionalProperties":false})
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.end_session(field(&p, "session_id")?)?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+struct CreateCheckpoint {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for CreateCheckpoint {
+    fn name(&self) -> &str {
+        "continuum_create_checkpoint"
+    }
+    fn description(&self) -> &str {
+        "Create a session checkpoint (resume state)."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"session_id":{"type":"string"},"summary":{"type":"string"},"context_package_id":{"type":"string"},"last_event_id":{"type":"string"}},"required":["session_id","summary"],"additionalProperties":false})
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.create_checkpoint(
+            field(&p, "session_id")?,
+            field(&p, "summary")?,
+            p.get("context_package_id").and_then(|v| v.as_str()),
+            p.get("last_event_id").and_then(|v| v.as_str()),
+        )?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+struct GetLatestCheckpoint {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for GetLatestCheckpoint {
+    fn name(&self) -> &str {
+        "continuum_latest_checkpoint"
+    }
+    fn description(&self) -> &str {
+        "Get latest session checkpoint for resume."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"],"additionalProperties":false})
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.latest_checkpoint(field(&p, "session_id")?)?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+struct IngestMemory {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for IngestMemory {
+    fn name(&self) -> &str {
+        "continuum_ingest_memory"
+    }
+    fn description(&self) -> &str {
+        "Normalize + idempotently ingest a memory candidate with provenance."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"workspace_id":{"type":"string"},"memory_type":{"type":"string"},"title":{"type":"string"},"content":{"type":"string"},"source_ref":{"type":"string"}},"required":["workspace_id","memory_type","title","content"],"additionalProperties":false})
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.ingest_memory(
+            field(&p, "workspace_id")?,
+            field(&p, "memory_type")?,
+            field(&p, "title")?,
+            field(&p, "content")?,
+            p.get("source_ref").and_then(|v| v.as_str()),
+        )?;
         serde_json::to_string(&v).map_err(|e| e.to_string())
     }
 }
 
-struct AckSync { api: Arc<dyn MemoryApi> }
+struct SyncOutbox {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for SyncOutbox {
+    fn name(&self) -> &str {
+        "continuum_sync_outbox"
+    }
+    fn description(&self) -> &str {
+        "List sync outbox entries for a workspace after an optional sequence number."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"workspace_id":{"type":"string"},"after_seq":{"type":"integer"},"limit":{"type":"integer"}},"required":["workspace_id"],"additionalProperties":false})
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.list_sync_outbox(
+            field(&p, "workspace_id")?,
+            p.get("after_seq").and_then(|v| v.as_i64()),
+            p.get("limit").and_then(|v| v.as_i64()),
+        )?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+
+struct AckSync {
+    api: Arc<dyn MemoryApi>,
+}
 impl McpTool for AckSync {
-    fn name(&self) -> &str { "continuum_ack_sync" }
-    fn description(&self) -> &str { "Acknowledge sync up to a sequence number for a (node, workspace) cursor (monotonic)." }
-    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"node_id":{"type":"string"},"workspace_id":{"type":"string"},"sequence_number":{"type":"integer"}},"required":["node_id","workspace_id","sequence_number"],"additionalProperties":false}) }
+    fn name(&self) -> &str {
+        "continuum_ack_sync"
+    }
+    fn description(&self) -> &str {
+        "Acknowledge sync up to a sequence number for a (node, workspace) cursor (monotonic)."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"node_id":{"type":"string"},"workspace_id":{"type":"string"},"sequence_number":{"type":"integer"}},"required":["node_id","workspace_id","sequence_number"],"additionalProperties":false})
+    }
     fn call(&self, input: &str) -> Result<String, String> {
         let p = parse_input(input)?;
         let sequence_number = p
             .get("sequence_number")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| "missing required field: sequence_number".to_string())?;
-        let v = self.api.ack_sync(field(&p, "node_id")?, field(&p, "workspace_id")?, sequence_number)?;
+        let v = self.api.ack_sync(
+            field(&p, "node_id")?,
+            field(&p, "workspace_id")?,
+            sequence_number,
+        )?;
         serde_json::to_string(&v).map_err(|e| e.to_string())
     }
 }
@@ -466,7 +592,12 @@ impl McpTool for CompileContext {
             .and_then(|v| v.as_i64())
             .ok_or_else(|| "missing required field: token_budget".to_string())?;
         let compiler_version = params.get("compiler_version").and_then(|v| v.as_str());
-        let result = self.api.compile_context(workspace_id, task_description, token_budget, compiler_version)?;
+        let result = self.api.compile_context(
+            workspace_id,
+            task_description,
+            token_budget,
+            compiler_version,
+        )?;
         serde_json::to_string(&result).map_err(|e| format!("serialize context: {e}"))
     }
 }
@@ -642,22 +773,45 @@ mod tests {
             Ok(self.workspaces.lock().unwrap().values().cloned().collect())
         }
 
-        fn merge_memory(&self, source_memory_id: &str, target_memory_id: &str) -> Result<Memory, String> {
-            self.calls.lock().unwrap().push(format!("merge_memory {source_memory_id} {target_memory_id}"));
+        fn merge_memory(
+            &self,
+            source_memory_id: &str,
+            target_memory_id: &str,
+        ) -> Result<Memory, String> {
+            self.calls.lock().unwrap().push(format!(
+                "merge_memory {source_memory_id} {target_memory_id}"
+            ));
             let mut memories = self.memories.lock().unwrap();
-            let target_ws = memories.get(target_memory_id).ok_or_else(|| "memory not found".to_string())?.workspace_id.clone();
-            let source = memories.remove(source_memory_id).ok_or_else(|| "memory not found".to_string())?;
+            let target_ws = memories
+                .get(target_memory_id)
+                .ok_or_else(|| "memory not found".to_string())?
+                .workspace_id
+                .clone();
+            let source = memories
+                .remove(source_memory_id)
+                .ok_or_else(|| "memory not found".to_string())?;
             if source.workspace_id != target_ws {
                 return Err("memories must be in same workspace".to_string());
             }
             Ok(memories.get(target_memory_id).cloned().unwrap())
         }
 
-        fn merge_workspace(&self, source_workspace_id: &str, target_workspace_id: &str) -> Result<Workspace, String> {
-            self.calls.lock().unwrap().push(format!("merge_workspace {source_workspace_id} {target_workspace_id}"));
+        fn merge_workspace(
+            &self,
+            source_workspace_id: &str,
+            target_workspace_id: &str,
+        ) -> Result<Workspace, String> {
+            self.calls.lock().unwrap().push(format!(
+                "merge_workspace {source_workspace_id} {target_workspace_id}"
+            ));
             let mut workspaces = self.workspaces.lock().unwrap();
-            workspaces.remove(source_workspace_id).ok_or_else(|| "workspace not found".to_string())?;
-            workspaces.get(target_workspace_id).cloned().ok_or_else(|| "workspace not found".to_string())
+            workspaces
+                .remove(source_workspace_id)
+                .ok_or_else(|| "workspace not found".to_string())?;
+            workspaces
+                .get(target_workspace_id)
+                .cloned()
+                .ok_or_else(|| "workspace not found".to_string())
         }
 
         fn compile_context(
@@ -677,25 +831,122 @@ mod tests {
             }))
         }
 
-        fn create_relation(&self, workspace_id: &str, source_memory_id: &str, target_memory_id: &str, relation_type: &str, confidence: Option<f64>) -> Result<crate::memory_api::Relation, String> {
-            self.calls.lock().unwrap().push(format!("create_relation {relation_type}"));
-            Ok(crate::memory_api::Relation { id: Uuid::now_v7().to_string(), workspace_id: workspace_id.to_string(), source_memory_id: source_memory_id.to_string(), target_memory_id: target_memory_id.to_string(), relation_type: relation_type.to_string(), confidence })
+        fn create_relation(
+            &self,
+            workspace_id: &str,
+            source_memory_id: &str,
+            target_memory_id: &str,
+            relation_type: &str,
+            confidence: Option<f64>,
+        ) -> Result<crate::memory_api::Relation, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("create_relation {relation_type}"));
+            Ok(crate::memory_api::Relation {
+                id: Uuid::now_v7().to_string(),
+                workspace_id: workspace_id.to_string(),
+                source_memory_id: source_memory_id.to_string(),
+                target_memory_id: target_memory_id.to_string(),
+                relation_type: relation_type.to_string(),
+                confidence,
+            })
         }
-        fn list_relations(&self, workspace_id: &str) -> Result<Vec<crate::memory_api::Relation>, String> {
-            self.calls.lock().unwrap().push(format!("list_relations {workspace_id}"));
+        fn list_relations(
+            &self,
+            workspace_id: &str,
+        ) -> Result<Vec<crate::memory_api::Relation>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("list_relations {workspace_id}"));
             Ok(vec![])
         }
         fn delete_relation(&self, relation_id: &str) -> Result<bool, String> {
-            self.calls.lock().unwrap().push(format!("delete_relation {relation_id}"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("delete_relation {relation_id}"));
             Ok(true)
         }
-        fn start_session(&self, workspace_id: &str, objective: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("start_session {workspace_id}")); Ok(json!({"id":"s1","workspace_id":workspace_id,"objective":objective})) }
-        fn end_session(&self, session_id: &str) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("end_session {session_id}")); Ok(json!({"id":session_id,"status":"ended"})) }
-        fn create_checkpoint(&self, session_id: &str, summary: &str, _context_package_id: Option<&str>, _last_event_id: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("create_checkpoint {session_id}")); Ok(json!({"id":"cp1","session_id":session_id,"summary":summary})) }
-        fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("latest_checkpoint {session_id}")); Ok(json!({"id":"cp1","session_id":session_id})) }
-        fn ingest_memory(&self, workspace_id: &str, _memory_type: &str, title: &str, _content: &str, _source_ref: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("ingest {workspace_id}")); Ok(json!({"memory":{"id":"m1","title":title},"idempotent":false,"source_event_id":"e1"})) }
-        fn list_sync_outbox(&self, workspace_id: &str, after_seq: Option<i64>, limit: Option<i64>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("sync_outbox {workspace_id} {after_seq:?} {limit:?}")); Ok(json!([{"sequence_number":1,"event_type":"memory.created"}])) }
-        fn ack_sync(&self, node_id: &str, workspace_id: &str, sequence_number: i64) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("ack_sync {node_id} {workspace_id} {sequence_number}")); Ok(json!({"node_id":node_id,"workspace_id":workspace_id,"last_acknowledged_sequence":sequence_number})) }
+        fn start_session(
+            &self,
+            workspace_id: &str,
+            objective: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("start_session {workspace_id}"));
+            Ok(json!({"id":"s1","workspace_id":workspace_id,"objective":objective}))
+        }
+        fn end_session(&self, session_id: &str) -> Result<serde_json::Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("end_session {session_id}"));
+            Ok(json!({"id":session_id,"status":"ended"}))
+        }
+        fn create_checkpoint(
+            &self,
+            session_id: &str,
+            summary: &str,
+            _context_package_id: Option<&str>,
+            _last_event_id: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("create_checkpoint {session_id}"));
+            Ok(json!({"id":"cp1","session_id":session_id,"summary":summary}))
+        }
+        fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("latest_checkpoint {session_id}"));
+            Ok(json!({"id":"cp1","session_id":session_id}))
+        }
+        fn ingest_memory(
+            &self,
+            workspace_id: &str,
+            _memory_type: &str,
+            title: &str,
+            _content: &str,
+            _source_ref: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("ingest {workspace_id}"));
+            Ok(
+                json!({"memory":{"id":"m1","title":title},"idempotent":false,"source_event_id":"e1"}),
+            )
+        }
+        fn list_sync_outbox(
+            &self,
+            workspace_id: &str,
+            after_seq: Option<i64>,
+            limit: Option<i64>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!(
+                "sync_outbox {workspace_id} {after_seq:?} {limit:?}"
+            ));
+            Ok(json!([{"sequence_number":1,"event_type":"memory.created"}]))
+        }
+        fn ack_sync(
+            &self,
+            node_id: &str,
+            workspace_id: &str,
+            sequence_number: i64,
+        ) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!(
+                "ack_sync {node_id} {workspace_id} {sequence_number}"
+            ));
+            Ok(
+                json!({"node_id":node_id,"workspace_id":workspace_id,"last_acknowledged_sequence":sequence_number}),
+            )
+        }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -966,7 +1217,9 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("sequence_number"), "err: {err}");
         let calls = api.calls.lock().unwrap();
-        assert!(calls.iter().any(|c| c == "sync_outbox ws1 Some(0) Some(10)"));
+        assert!(calls
+            .iter()
+            .any(|c| c == "sync_outbox ws1 Some(0) Some(10)"));
         assert!(calls.iter().any(|c| c == "ack_sync n1 ws1 5"));
     }
 
