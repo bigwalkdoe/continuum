@@ -39,7 +39,12 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(CompileContext { api: api.clone() }),
         Box::new(CreateRelation { api: api.clone() }),
         Box::new(ListRelations { api: api.clone() }),
-        Box::new(DeleteRelation { api }),
+        Box::new(DeleteRelation { api: api.clone() }),
+        Box::new(StartSession { api: api.clone() }),
+        Box::new(EndSession { api: api.clone() }),
+        Box::new(CreateCheckpoint { api: api.clone() }),
+        Box::new(GetLatestCheckpoint { api: api.clone() }),
+        Box::new(IngestMemory { api }),
     ]
 }
 
@@ -363,6 +368,42 @@ impl McpTool for DeleteRelation {
     }
 }
 
+struct StartSession { api: Arc<dyn MemoryApi> }
+impl McpTool for StartSession {
+    fn name(&self) -> &str { "continuum_start_session" }
+    fn description(&self) -> &str { "Start a workspace session." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"objective":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.start_session(field(&p,"workspace_id")?, p.get("objective").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
+}
+struct EndSession { api: Arc<dyn MemoryApi> }
+impl McpTool for EndSession {
+    fn name(&self) -> &str { "continuum_end_session" }
+    fn description(&self) -> &str { "End a session." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.end_session(field(&p,"session_id")?)?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
+}
+struct CreateCheckpoint { api: Arc<dyn MemoryApi> }
+impl McpTool for CreateCheckpoint {
+    fn name(&self) -> &str { "continuum_create_checkpoint" }
+    fn description(&self) -> &str { "Create a session checkpoint (resume state)." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"session_id":{"type":"string"},"summary":{"type":"string"},"context_package_id":{"type":"string"},"last_event_id":{"type":"string"}},"required":["session_id","summary"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.create_checkpoint(field(&p,"session_id")?, field(&p,"summary")?, p.get("context_package_id").and_then(|v|v.as_str()), p.get("last_event_id").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
+}
+struct GetLatestCheckpoint { api: Arc<dyn MemoryApi> }
+impl McpTool for GetLatestCheckpoint {
+    fn name(&self) -> &str { "continuum_latest_checkpoint" }
+    fn description(&self) -> &str { "Get latest session checkpoint for resume." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"session_id":{"type":"string"}},"required":["session_id"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.latest_checkpoint(field(&p,"session_id")?)?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
+}
+struct IngestMemory { api: Arc<dyn MemoryApi> }
+impl McpTool for IngestMemory {
+    fn name(&self) -> &str { "continuum_ingest_memory" }
+    fn description(&self) -> &str { "Normalize + idempotently ingest a memory candidate with provenance." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"memory_type":{"type":"string"},"title":{"type":"string"},"content":{"type":"string"},"source_ref":{"type":"string"}},"required":["workspace_id","memory_type","title","content"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.ingest_memory(field(&p,"workspace_id")?, field(&p,"memory_type")?, field(&p,"title")?, field(&p,"content")?, p.get("source_ref").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
+}
+
 struct CompileContext {
     api: Arc<dyn MemoryApi>,
 }
@@ -618,6 +659,11 @@ mod tests {
             self.calls.lock().unwrap().push(format!("delete_relation {relation_id}"));
             Ok(true)
         }
+        fn start_session(&self, workspace_id: &str, objective: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("start_session {workspace_id}")); Ok(json!({"id":"s1","workspace_id":workspace_id,"objective":objective})) }
+        fn end_session(&self, session_id: &str) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("end_session {session_id}")); Ok(json!({"id":session_id,"status":"ended"})) }
+        fn create_checkpoint(&self, session_id: &str, summary: &str, _context_package_id: Option<&str>, _last_event_id: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("create_checkpoint {session_id}")); Ok(json!({"id":"cp1","session_id":session_id,"summary":summary})) }
+        fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("latest_checkpoint {session_id}")); Ok(json!({"id":"cp1","session_id":session_id})) }
+        fn ingest_memory(&self, workspace_id: &str, _memory_type: &str, title: &str, _content: &str, _source_ref: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("ingest {workspace_id}")); Ok(json!({"memory":{"id":"m1","title":title},"idempotent":false,"source_event_id":"e1"})) }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -633,7 +679,7 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 20);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
@@ -649,6 +695,11 @@ mod tests {
         assert!(names.contains(&"continuum_create_relation"));
         assert!(names.contains(&"continuum_list_relations"));
         assert!(names.contains(&"continuum_delete_relation"));
+        assert!(names.contains(&"continuum_start_session"));
+        assert!(names.contains(&"continuum_end_session"));
+        assert!(names.contains(&"continuum_create_checkpoint"));
+        assert!(names.contains(&"continuum_latest_checkpoint"));
+        assert!(names.contains(&"continuum_ingest_memory"));
     }
 
     #[test]
@@ -879,7 +930,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 20);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

@@ -66,6 +66,11 @@ pub trait MemoryApi: Send + Sync {
     fn create_relation(&self, workspace_id: &str, source_memory_id: &str, target_memory_id: &str, relation_type: &str, confidence: Option<f64>) -> Result<Relation, String>;
     fn list_relations(&self, workspace_id: &str) -> Result<Vec<Relation>, String>;
     fn delete_relation(&self, relation_id: &str) -> Result<bool, String>;
+    fn start_session(&self, workspace_id: &str, objective: Option<&str>) -> Result<serde_json::Value, String>;
+    fn end_session(&self, session_id: &str) -> Result<serde_json::Value, String>;
+    fn create_checkpoint(&self, session_id: &str, summary: &str, context_package_id: Option<&str>, last_event_id: Option<&str>) -> Result<serde_json::Value, String>;
+    fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String>;
+    fn ingest_memory(&self, workspace_id: &str, memory_type: &str, title: &str, content: &str, source_ref: Option<&str>) -> Result<serde_json::Value, String>;
 }
 
 /// HTTP-backed implementation of [`MemoryApi`].
@@ -268,6 +273,35 @@ impl MemoryApi for HttpMemoryApi {
         let mut body = resp.into_body();
         let text = body.read_to_string().map_err(|e| format!("read body: {e}"))?;
         Err(format!("admin API error {status}: {text}"))
+    }
+
+    fn start_session(&self, workspace_id: &str, objective: Option<&str>) -> Result<serde_json::Value, String> {
+        let mut payload = serde_json::json!({"workspace_id": workspace_id});
+        if let Some(o) = objective { payload["objective"] = serde_json::json!(o); }
+        let body = self.request("POST", "/sessions", Some(&payload))?;
+        serde_json::from_str(&body).map_err(|e| format!("parse session: {e}"))
+    }
+    fn end_session(&self, session_id: &str) -> Result<serde_json::Value, String> {
+        let body = self.request("POST", &format!("/sessions/{session_id}/end"), None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse session: {e}"))
+    }
+    fn create_checkpoint(&self, session_id: &str, summary: &str, context_package_id: Option<&str>, last_event_id: Option<&str>) -> Result<serde_json::Value, String> {
+        let mut project_state = serde_json::json!({});
+        if let Some(e) = last_event_id { project_state["last_event_id"] = serde_json::json!(e); }
+        let mut payload = serde_json::json!({"summary": summary, "project_state": project_state, "task_state": {"next_actions": ["resume"]}});
+        if let Some(cp) = context_package_id { payload["context_package_id"] = serde_json::json!(cp); }
+        let body = self.request("POST", &format!("/sessions/{session_id}/checkpoints"), Some(&payload))?;
+        serde_json::from_str(&body).map_err(|e| format!("parse checkpoint: {e}"))
+    }
+    fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String> {
+        let body = self.request("GET", &format!("/sessions/{session_id}/checkpoints/latest"), None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse checkpoint: {e}"))
+    }
+    fn ingest_memory(&self, workspace_id: &str, memory_type: &str, title: &str, content: &str, source_ref: Option<&str>) -> Result<serde_json::Value, String> {
+        let mut payload = serde_json::json!({"workspace_id": workspace_id, "memory_type": memory_type, "title": title, "content": content});
+        if let Some(s) = source_ref { payload["source_ref"] = serde_json::json!(s); }
+        let body = self.request("POST", "/ingest", Some(&payload))?;
+        serde_json::from_str(&body).map_err(|e| format!("parse ingest: {e}"))
     }
 }
 
