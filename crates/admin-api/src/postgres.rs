@@ -175,7 +175,7 @@ impl AdminStore for PostgresStore {
         row: WorkspaceRow,
     ) -> StoreResult<WorkspaceRow> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let (id, organization_id, name, scope, created_at) =
+        let result =
             sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
                 "INSERT INTO workspaces (id, organization_id, name, scope, created_at) \
                  VALUES ($1, $2, $3, $4, $5) RETURNING id, organization_id, name, scope, created_at",
@@ -186,15 +186,27 @@ impl AdminStore for PostgresStore {
             .bind(&row.scope)
             .bind(row.created_at)
             .fetch_one(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(WorkspaceRow {
-            id,
-            organization_id,
-            name,
-            scope,
-            created_at,
-        })
+            .await;
+        match result {
+            Ok((id, organization_id, name, scope, created_at)) => {
+                tx.commit().await?;
+                Ok(WorkspaceRow {
+                    id,
+                    organization_id,
+                    name,
+                    scope,
+                    created_at,
+                })
+            }
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                tx.commit().await?;
+                Err(StoreError::Conflict("duplicate workspace"))
+            }
+            Err(error) => {
+                tx.commit().await?;
+                Err(error.into())
+            }
+        }
     }
 
     async fn list_workspaces(&self, principal: &Principal) -> StoreResult<Vec<WorkspaceRow>> {
@@ -447,6 +459,10 @@ impl AdminStore for PostgresStore {
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
                 tx.commit().await?;
                 Err(memory_fk_violation(db.constraint(), &memory))
+            }
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                tx.commit().await?;
+                Err(StoreError::Conflict("duplicate memory"))
             }
             Err(error) => {
                 tx.commit().await?;
@@ -854,7 +870,21 @@ mod tests {
 
     async fn test_store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
         let guard = DB_LOCK.lock().await;
-        let url = std::env::var("DATABASE_URL").ok()?;
+        // Prefer an explicit test DB URL to avoid accidental writes to shared/dev DBs.
+        let url = match std::env::var("CONTINUUM_TEST_DATABASE_URL") {
+            Ok(url) => url,
+            Err(_) => {
+                let url = std::env::var("DATABASE_URL").ok()?;
+                if std::env::var("CONTINUUM_ALLOW_SHARED_DB_TESTS").ok().as_deref() != Some("1") {
+                    eprintln!(
+                        "skipping: refusing to run DB integration tests against DATABASE_URL; \
+                         set CONTINUUM_TEST_DATABASE_URL or CONTINUUM_ALLOW_SHARED_DB_TESTS=1"
+                    );
+                    return None;
+                }
+                url
+            }
+        };
         let store = PostgresStore::connect(&url).await.expect("connect");
         Some((store, guard))
     }
@@ -882,9 +912,11 @@ mod tests {
     }
 
     async fn a_workspace(store: &PostgresStore, principal: &Principal) -> WorkspaceRow {
+        let id = WorkspaceId::now_v7();
         let row = WorkspaceRow {
-            id: WorkspaceId::now_v7(),
-            name: "ws1".into(),
+            id,
+            // Unique name prevents test-noise collisions/pollution in shared DBs.
+            name: format!("test-ws-{}", id),
             organization_id: None,
             scope: "personal".into(),
             created_at: Utc::now(),
@@ -978,6 +1010,8 @@ mod tests {
             "content".into(),
         );
         memory.authority = "admin_api".into();
+        // Mark test rows so shared-DB audit/cleanup can identify them deterministically.
+        memory.metadata = serde_json::json!({"is_test": true, "source": "continuum-admin-api-postgres-test"}).to_string();
         memory
     }
 
