@@ -1312,6 +1312,59 @@ impl AdminStore for PostgresStore {
         tx.commit().await?;
         Ok(rows.into_iter().map(|r| crate::store::VerificationRunRow { id:r.0, memory_id:r.1, verifier_type:r.2, result:r.3, score:r.4, explanation:r.5, evidence_ids:r.6, created_at:r.7 }).collect())
     }
+
+    async fn insert_session(&self, principal: &Principal, row: crate::store::SessionRow) -> StoreResult<crate::store::SessionRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let r = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "INSERT INTO sessions (id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             RETURNING id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at"
+        ).bind(row.id).bind(row.workspace_id).bind(row.project_id).bind(row.agent_id).bind(&row.external_session_id).bind(&row.status).bind(&row.objective).bind(row.started_at).bind(row.ended_at)
+        .fetch_one(&mut *tx).await?;
+        record_audit(&mut tx, r.1, "api_token", Some(&principal.token_index().to_string()), "session.start", "session", Some(r.0), "success", serde_json::json!({})).await?;
+        tx.commit().await?;
+        Ok(crate::store::SessionRow { id:r.0, workspace_id:r.1, project_id:r.2, agent_id:r.3, external_session_id:r.4, status:r.5, objective:r.6, started_at:r.7, ended_at:r.8 })
+    }
+    async fn end_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<crate::store::SessionRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let r = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "UPDATE sessions SET ended_at = now(), status='ended' WHERE id=$1 RETURNING id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at"
+        ).bind(session_id).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound("session"))?;
+        record_audit(&mut tx, r.1, "api_token", Some(&principal.token_index().to_string()), "session.end", "session", Some(r.0), "success", serde_json::json!({})).await?;
+        tx.commit().await?;
+        Ok(crate::store::SessionRow { id:r.0, workspace_id:r.1, project_id:r.2, agent_id:r.3, external_session_id:r.4, status:r.5, objective:r.6, started_at:r.7, ended_at:r.8 })
+    }
+    async fn get_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<crate::store::SessionRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let r = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "SELECT id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at FROM sessions WHERE id=$1"
+        ).bind(session_id).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(r.map(|r| crate::store::SessionRow { id:r.0, workspace_id:r.1, project_id:r.2, agent_id:r.3, external_session_id:r.4, status:r.5, objective:r.6, started_at:r.7, ended_at:r.8 }))
+    }
+    async fn insert_checkpoint(&self, principal: &Principal, row: crate::store::CheckpointRow) -> StoreResult<crate::store::CheckpointRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let next_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence_number),0)+1 FROM checkpoints WHERE session_id=$1").bind(row.session_id).fetch_one(&mut *tx).await?;
+        let r = sqlx::query_as::<_, (Uuid, Uuid, i64, String, String, Option<String>, Option<i64>, String, DateTime<Utc>)>(
+            "INSERT INTO checkpoints (id, session_id, sequence_number, project_state, task_state, summary, source_event_cursor, checksum, created_at)
+             VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9) RETURNING id, session_id, sequence_number, project_state::text, task_state::text, summary, source_event_cursor, checksum, created_at"
+        ).bind(row.id).bind(row.session_id).bind(next_seq).bind(&row.project_state).bind(&row.task_state).bind(&row.summary).bind(row.source_event_cursor).bind(&row.checksum).bind(row.created_at)
+        .fetch_one(&mut *tx).await?;
+        let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1").bind(r.1).fetch_optional(&mut *tx).await?;
+        if let Some(ws) = ws {
+            record_audit(&mut tx, ws, "api_token", Some(&principal.token_index().to_string()), "checkpoint.create", "checkpoint", Some(r.0), "success", serde_json::json!({"session_id": r.1.to_string()})).await?;
+        }
+        tx.commit().await?;
+        Ok(crate::store::CheckpointRow { id:r.0, session_id:r.1, sequence_number:r.2, project_state:r.3, task_state:r.4, summary:r.5, source_event_cursor:r.6, checksum:r.7, created_at:r.8 })
+    }
+    async fn latest_checkpoint(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<crate::store::CheckpointRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let r = sqlx::query_as::<_, (Uuid, Uuid, i64, String, String, Option<String>, Option<i64>, String, DateTime<Utc>)>(
+            "SELECT id, session_id, sequence_number, project_state::text, task_state::text, summary, source_event_cursor, checksum, created_at FROM checkpoints WHERE session_id=$1 ORDER BY sequence_number DESC LIMIT 1"
+        ).bind(session_id).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(r.map(|r| crate::store::CheckpointRow { id:r.0, session_id:r.1, sequence_number:r.2, project_state:r.3, task_state:r.4, summary:r.5, source_event_cursor:r.6, checksum:r.7, created_at:r.8 }))
+    }
 }
 
 /// Parses a stored relation type, surfacing corrupt text as a store error.
