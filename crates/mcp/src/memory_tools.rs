@@ -22,7 +22,7 @@ fn parse_input(input: &str) -> Result<Value, String> {
     serde_json::from_str(input).map_err(|e| format!("invalid JSON input: {e}"))
 }
 
-/// Builds the five memory tools, each backed by `api`.
+/// Builds the memory tools, each backed by `api`.
 pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
     vec![
         Box::new(CreateWorkspace { api: api.clone() }),
@@ -33,6 +33,8 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(GetMemory { api: api.clone() }),
         Box::new(ListMemories { api: api.clone() }),
         Box::new(ListWorkspaces { api: api.clone() }),
+        Box::new(MergeMemory { api: api.clone() }),
+        Box::new(MergeWorkspace { api }),
     ]
 }
 
@@ -257,6 +259,66 @@ impl McpTool for ListWorkspaces {
     }
 }
 
+struct MergeMemory {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for MergeMemory {
+    fn name(&self) -> &str {
+        "continuum_merge_memory"
+    }
+    fn description(&self) -> &str {
+        "Merge a source memory into a target memory (same workspace)."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "source_memory_id": { "type": "string" },
+                "target_memory_id": { "type": "string" }
+            },
+            "required": ["source_memory_id", "target_memory_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let source = field(&params, "source_memory_id")?;
+        let target = field(&params, "target_memory_id")?;
+        let memory = self.api.merge_memory(source, target)?;
+        serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+struct MergeWorkspace {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for MergeWorkspace {
+    fn name(&self) -> &str {
+        "continuum_merge_workspace"
+    }
+    fn description(&self) -> &str {
+        "Merge a source workspace into a target workspace."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "source_workspace_id": { "type": "string" },
+                "target_workspace_id": { "type": "string" }
+            },
+            "required": ["source_workspace_id", "target_workspace_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let source = field(&params, "source_workspace_id")?;
+        let target = field(&params, "target_workspace_id")?;
+        let workspace = self.api.merge_workspace(source, target)?;
+        serde_json::to_string(&workspace).map_err(|e| format!("serialize workspace: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::memory_api::{Memory, MemoryApi, Workspace};
@@ -402,6 +464,24 @@ mod tests {
                 .push("list_workspaces".to_string());
             Ok(self.workspaces.lock().unwrap().values().cloned().collect())
         }
+
+        fn merge_memory(&self, source_memory_id: &str, target_memory_id: &str) -> Result<Memory, String> {
+            self.calls.lock().unwrap().push(format!("merge_memory {source_memory_id} {target_memory_id}"));
+            let mut memories = self.memories.lock().unwrap();
+            let target_ws = memories.get(target_memory_id).ok_or_else(|| "memory not found".to_string())?.workspace_id.clone();
+            let source = memories.remove(source_memory_id).ok_or_else(|| "memory not found".to_string())?;
+            if source.workspace_id != target_ws {
+                return Err("memories must be in same workspace".to_string());
+            }
+            Ok(memories.get(target_memory_id).cloned().unwrap())
+        }
+
+        fn merge_workspace(&self, source_workspace_id: &str, target_workspace_id: &str) -> Result<Workspace, String> {
+            self.calls.lock().unwrap().push(format!("merge_workspace {source_workspace_id} {target_workspace_id}"));
+            let mut workspaces = self.workspaces.lock().unwrap();
+            workspaces.remove(source_workspace_id).ok_or_else(|| "workspace not found".to_string())?;
+            workspaces.get(target_workspace_id).cloned().ok_or_else(|| "workspace not found".to_string())
+        }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -417,7 +497,7 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 10);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
@@ -426,6 +506,8 @@ mod tests {
         assert!(names.contains(&"continuum_get_memory"));
         assert!(names.contains(&"continuum_list_memories"));
         assert!(names.contains(&"continuum_list_workspaces"));
+        assert!(names.contains(&"continuum_merge_memory"));
+        assert!(names.contains(&"continuum_merge_workspace"));
     }
 
     #[test]
@@ -656,7 +738,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

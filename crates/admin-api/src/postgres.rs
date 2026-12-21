@@ -772,6 +772,221 @@ impl AdminStore for PostgresStore {
         tx.commit().await?;
         result
     }
+
+    async fn merge_memory(
+        &self,
+        principal: &Principal,
+        source_id: MemoryId,
+        target_id: MemoryId,
+    ) -> StoreResult<Memory> {
+        if source_id == target_id {
+            return self
+                .get_memory(principal, target_id)
+                .await?
+                .ok_or(StoreError::NotFound("memory"));
+        }
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT id, workspace_id FROM memories WHERE id = $1 OR id = $2",
+        )
+        .bind(source_id)
+        .bind(target_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let source_ws = rows
+            .iter()
+            .find(|(id, _)| *id == source_id)
+            .map(|(_, ws)| *ws)
+            .ok_or(StoreError::NotFound("memory"))?;
+        let target_ws = rows
+            .iter()
+            .find(|(id, _)| *id == target_id)
+            .map(|(_, ws)| *ws)
+            .ok_or(StoreError::NotFound("memory"))?;
+        if source_ws != target_ws {
+            return Err(StoreError::Conflict("memories must be in same workspace"));
+        }
+
+        // Move relations (drop duplicates/self-links).
+        sqlx::query("UPDATE memory_relations SET source_memory_id = $1 WHERE source_memory_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE memory_relations SET target_memory_id = $1 WHERE target_memory_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM memory_relations WHERE source_memory_id = target_memory_id")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM memory_relations a USING memory_relations b \
+             WHERE a.id > b.id AND a.workspace_id=b.workspace_id \
+               AND a.source_memory_id=b.source_memory_id \
+               AND a.target_memory_id=b.target_memory_id \
+               AND a.relation_type=b.relation_type",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE memory_evidence SET memory_id = $1 WHERE memory_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE memory_versions SET memory_id = $1 WHERE memory_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE verification_runs SET memory_id = $1 WHERE memory_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE context_items SET memory_id = $1 WHERE memory_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM context_items a USING context_items b \
+             WHERE a.ctid > b.ctid AND a.context_id=b.context_id AND a.memory_id=b.memory_id",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE memories SET supersedes_id = $1 WHERE supersedes_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1"
+        ))
+        .bind(target_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let memory = memory_from_row(&row)?;
+        tx.commit().await?;
+        Ok(memory)
+    }
+
+    async fn merge_workspace(
+        &self,
+        principal: &Principal,
+        source_id: WorkspaceId,
+        target_id: WorkspaceId,
+    ) -> StoreResult<WorkspaceRow> {
+        if source_id == target_id {
+            let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
+                "SELECT id, organization_id, name, scope, created_at FROM workspaces WHERE id = $1",
+            )
+            .bind(target_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return row
+                .map(|(id, organization_id, name, scope, created_at)| WorkspaceRow {
+                    id,
+                    organization_id,
+                    name,
+                    scope,
+                    created_at,
+                })
+                .ok_or(StoreError::NotFound("workspace"));
+        }
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workspaces WHERE id = $1 OR id = $2",
+        )
+        .bind(source_id)
+        .bind(target_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count != 2 {
+            return Err(StoreError::NotFound("workspace"));
+        }
+
+        // Re-point workspace-scoped references.
+        sqlx::query("UPDATE projects SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE agents SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE memory_events SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE memories SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE memory_evidence SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE memory_relations SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE sessions SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE context_packages SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE sync_cursors SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE audit_logs SET workspace_id = $1 WHERE workspace_id = $2")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM workspaces WHERE id = $1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
+            "SELECT id, organization_id, name, scope, created_at FROM workspaces WHERE id = $1",
+        )
+        .bind(target_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(WorkspaceRow {
+            id: row.0,
+            organization_id: row.1,
+            name: row.2,
+            scope: row.3,
+            created_at: row.4,
+        })
+    }
 }
 
 /// Parses a stored relation type, surfacing corrupt text as a store error.
