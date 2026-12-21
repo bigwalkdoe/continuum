@@ -6,6 +6,7 @@
 //!   cargo run --bin continuum -- --host 0.0.0.0 --port 8080 --allow-remote
 
 use clap::Parser;
+mod sync_consumer;
 use std::net::{IpAddr, SocketAddr};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -101,13 +102,23 @@ async fn main() -> anyhow::Result<()> {
 
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("DATABASE_URL is required (PostgreSQL connection string)"))?;
-    let store = continuum_admin_api::PostgresStore::connect(&database_url).await?;
+    let store =
+        std::sync::Arc::new(continuum_admin_api::PostgresStore::connect(&database_url).await?);
     let auth = std::sync::Arc::new(
         continuum_admin_api::auth::AuthConfig::from_env()
             .map_err(|error| anyhow::anyhow!("{error}"))?,
     );
-    let state = continuum_admin_api::AppState::with_auth(std::sync::Arc::new(store), auth);
+    let state = continuum_admin_api::AppState::with_auth(store.clone(), auth);
     let app = continuum_admin_api::AdminApiServer::router(state);
+
+    if let Some(config) = sync_consumer::SyncConfig::from_env() {
+        tracing::info!(remote_url = %config.remote_url, "sync consumer enabled");
+        let consumer_store: std::sync::Arc<dyn continuum_admin_api::store::AdminStore> =
+            store.clone();
+        tokio::spawn(sync_consumer::run(consumer_store, config));
+    } else {
+        tracing::info!("sync consumer disabled (local-only)");
+    }
 
     tracing::info!("Continuum admin API listening on http://{}", addr);
 
