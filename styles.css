@@ -34,6 +34,7 @@ html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   scroll-padding-top: 84px;
+  scroll-padding-top: calc(84px + env(safe-area-inset-top, 0px));
 }
 
 body {
@@ -159,6 +160,10 @@ h3 {
   align-items: center;
   gap: 24px;
   padding: 18px var(--gutter);
+  padding-top: max(18px, env(safe-area-inset-top, 0px));
+  padding-right: max(var(--gutter), env(safe-area-inset-right, 0px));
+  padding-bottom: 18px;
+  padding-left: max(var(--gutter), env(safe-area-inset-left, 0px));
   border-bottom: 1px solid rgba(236, 233, 226, 0.07);
   background: rgba(11, 12, 15, 0.84);
   backdrop-filter: blur(16px);
@@ -231,7 +236,9 @@ h3 {
 .final-cta,
 .site-footer {
   padding-left: var(--gutter);
+  padding-left: max(var(--gutter), env(safe-area-inset-left, 0px));
   padding-right: var(--gutter);
+  padding-right: max(var(--gutter), env(safe-area-inset-right, 0px));
 }
 
 .hero,
@@ -862,6 +869,7 @@ h3 {
   margin-inline: auto;
   padding-top: 40px;
   padding-bottom: 48px;
+  padding-bottom: max(48px, env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--line);
 }
 
@@ -950,7 +958,9 @@ h3 {
     position: absolute;
     top: calc(100% + 12px);
     left: var(--gutter);
+    left: max(var(--gutter), env(safe-area-inset-left, 0px));
     right: var(--gutter);
+    right: max(var(--gutter), env(safe-area-inset-right, 0px));
     display: none;
     flex-direction: column;
     align-items: stretch;
