@@ -38,6 +38,8 @@ services:
       HOST: 0.0.0.0
       PORT: 8080
       CONTINUUM_ALLOW_REMOTE: "1"
+      # Required: the API fails closed without at least one scoped token.
+      CONTINUUM_API_TOKENS: ${CONTINUUM_API_TOKENS:?set CONTINUUM_API_TOKENS to a JSON array of bearer tokens}
     ports:
       - "18081:8080"
 

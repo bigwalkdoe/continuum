@@ -1,0 +1,392 @@
+//! Authentication and tenant scopes for the admin API.
+//!
+//! Operators configure bearer tokens, each allowed to access a set of
+//! organizations and/or workspaces. The middleware validates the `Authorization`
+//! header and attaches a [`Principal`]; handlers and (in a later layer) the
+//! store enforce that scope. Tokens are runtime configuration and are never
+//! committed.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+
+use continuum_core::{OrganizationId, WorkspaceId};
+use serde::Deserialize;
+
+use axum::{
+    body::Body,
+    extract::State as ExtractState,
+    http::{header, Method, Request, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+use crate::store::WorkspaceRow;
+
+/// A configured bearer token and the tenants it may access.
+#[derive(Debug, Clone)]
+struct AuthToken {
+    token: String,
+    organization_ids: HashSet<OrganizationId>,
+    workspace_ids: HashSet<WorkspaceId>,
+    all_organizations: bool,
+    all_workspaces: bool,
+    manage_orgs: bool,
+}
+
+/// Organizations and workspaces granted to a token at runtime (for example,
+/// the tenant it just created).
+#[derive(Debug, Default)]
+struct TenantGrants {
+    organizations: HashSet<OrganizationId>,
+    workspaces: HashSet<WorkspaceId>,
+}
+
+/// The parsed token configuration.
+#[derive(Debug)]
+pub struct AuthConfig {
+    tokens: Vec<AuthToken>,
+    /// Runtime grants for each token, so bootstrap does not require a restart.
+    grants: RwLock<HashMap<usize, TenantGrants>>,
+}
+
+#[derive(Deserialize)]
+struct RawToken {
+    token: String,
+    #[serde(default)]
+    organization_ids: Vec<String>,
+    #[serde(default)]
+    workspace_ids: Vec<String>,
+    #[serde(default)]
+    manage_orgs: bool,
+}
+
+impl AuthConfig {
+    /// Loads the configuration from `CONTINUUM_API_TOKENS`.
+    ///
+    /// The server fails closed when this errors: without a non-empty
+    /// configuration no request can authenticate.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var("CONTINUUM_API_TOKENS").map_err(|_| {
+            "CONTINUUM_API_TOKENS is required; provide a JSON array of tokens and scopes"
+                .to_string()
+        })?;
+        Self::parse_str(&raw)
+    }
+
+    /// Parses a JSON array of token/scope entries.
+    ///
+    /// Each entry is `{"token": "...", "organization_ids": ["uuid|*"],
+    /// "workspace_ids": ["uuid|*"], "manage_orgs": bool}`. An empty list,
+    /// duplicate tokens, and malformed IDs are errors.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let raw_tokens: Vec<RawToken> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid token configuration JSON: {e}"))?;
+        if raw_tokens.is_empty() {
+            return Err("token configuration must contain at least one token".to_string());
+        }
+
+        let mut tokens = Vec::with_capacity(raw_tokens.len());
+        let mut seen = HashSet::new();
+        for (index, raw) in raw_tokens.into_iter().enumerate() {
+            if raw.token.is_empty() {
+                return Err(format!("token {index} has an empty token"));
+            }
+            if !seen.insert(raw.token.clone()) {
+                return Err("token configuration contains a duplicate token".to_string());
+            }
+            let (organization_ids, all_organizations) =
+                parse_scope(&raw.organization_ids).map_err(|e| format!("token {index}: {e}"))?;
+            let (workspace_ids, all_workspaces) =
+                parse_scope(&raw.workspace_ids).map_err(|e| format!("token {index}: {e}"))?;
+            tokens.push(AuthToken {
+                token: raw.token,
+                organization_ids,
+                workspace_ids,
+                all_organizations,
+                all_workspaces,
+                manage_orgs: raw.manage_orgs,
+            });
+        }
+
+        Ok(Self {
+            tokens,
+            grants: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// An empty configuration: no token authenticates (deny all).
+    pub fn empty() -> Self {
+        Self {
+            tokens: Vec::new(),
+            grants: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Looks up the principal for a bearer token (without the scheme).
+    pub fn principal(&self, bearer: &str) -> Option<Principal> {
+        let index = self
+            .tokens
+            .iter()
+            .position(|token| constant_time_eq(token.token.as_bytes(), bearer.as_bytes()))?;
+        let token = &self.tokens[index];
+
+        let mut organization_ids = token.organization_ids.clone();
+        let mut workspace_ids = token.workspace_ids.clone();
+        if let Ok(grants) = self.grants.read() {
+            if let Some(granted) = grants.get(&index) {
+                organization_ids.extend(granted.organizations.iter().copied());
+                workspace_ids.extend(granted.workspaces.iter().copied());
+            }
+        }
+
+        Some(Principal {
+            organization_ids,
+            workspace_ids,
+            all_organizations: token.all_organizations,
+            all_workspaces: token.all_workspaces,
+            manage_orgs: token.manage_orgs,
+            token_index: index,
+        })
+    }
+
+    /// Grants an organization to the token that created it, so bootstrap does
+    /// not require editing the configuration and restarting.
+    pub fn grant_org(&self, token_index: usize, organization: OrganizationId) {
+        let mut grants = self
+            .grants
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        grants
+            .entry(token_index)
+            .or_default()
+            .organizations
+            .insert(organization);
+    }
+
+    /// Grants a workspace to the token that created it, including personal
+    /// workspaces that have no organization to inherit access through.
+    pub fn grant_workspace(&self, token_index: usize, workspace: WorkspaceId) {
+        let mut grants = self
+            .grants
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        grants
+            .entry(token_index)
+            .or_default()
+            .workspaces
+            .insert(workspace);
+    }
+}
+
+fn parse_scope(raw: &[String]) -> Result<(HashSet<OrganizationId>, bool), String> {
+    let mut ids = HashSet::new();
+    let mut all = false;
+    for value in raw {
+        if value == "*" {
+            all = true;
+            continue;
+        }
+        let parsed = uuid::Uuid::parse_str(value)
+            .map_err(|e| format!("invalid tenant id {value:?}: {e}"))?;
+        ids.insert(parsed);
+    }
+    Ok((ids, all))
+}
+
+/// A caller authenticated by a configured token, with its tenant scope.
+#[derive(Clone, Debug)]
+pub struct Principal {
+    organization_ids: HashSet<OrganizationId>,
+    workspace_ids: HashSet<WorkspaceId>,
+    all_organizations: bool,
+    all_workspaces: bool,
+    manage_orgs: bool,
+    token_index: usize,
+}
+
+impl Principal {
+    pub fn allows_org(&self, organization: OrganizationId) -> bool {
+        self.all_organizations || self.organization_ids.contains(&organization)
+    }
+
+    pub fn allows_workspace(&self, workspace: WorkspaceId) -> bool {
+        self.all_workspaces || self.workspace_ids.contains(&workspace)
+    }
+
+    pub fn can_manage_orgs(&self) -> bool {
+        self.manage_orgs
+    }
+
+    pub fn token_index(&self) -> usize {
+        self.token_index
+    }
+}
+
+/// A workspace is accessible when its ID or its organization is allowed.
+pub fn workspace_accessible(principal: &Principal, workspace: &WorkspaceRow) -> bool {
+    principal.allows_workspace(workspace.id)
+        || workspace
+            .organization_id
+            .is_some_and(|organization| principal.allows_org(organization))
+}
+
+/// The IDs of every workspace the principal can access.
+pub fn accessible_workspace_ids(
+    principal: &Principal,
+    workspaces: &[WorkspaceRow],
+) -> HashSet<WorkspaceId> {
+    workspaces
+        .iter()
+        .filter(|workspace| workspace_accessible(principal, workspace))
+        .map(|workspace| workspace.id)
+        .collect()
+}
+
+/// Compares two slices in constant time with respect to their contents.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        difference |= x ^ y;
+    }
+    difference == 0
+}
+
+/// Rejects requests without a valid bearer token; exempts `GET /health`.
+///
+/// The principal is inserted into request extensions for handlers to scope
+/// their work with.
+pub async fn auth_middleware(
+    ExtractState(config): ExtractState<Arc<AuthConfig>>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.method() == Method::GET && request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+
+    let authenticated = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+        .and_then(|token| config.principal(token));
+
+    match authenticated {
+        Some(principal) => {
+            request.extensions_mut().insert(principal);
+            next.run(request).await
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN_A: &str = "token-a";
+    const TOKEN_B: &str = "token-b";
+    const ORG_1: &str = "11111111-1111-4111-8111-111111111111";
+    const ORG_2: &str = "22222222-2222-4222-8222-222222222222";
+    const WS_1: &str = "33333333-3333-4333-8333-333333333333";
+    const WS_2: &str = "44444444-4444-4444-8444-444444444444";
+
+    fn config() -> AuthConfig {
+        let raw = format!(
+            r#"[
+                {{"token":"{TOKEN_A}","organization_ids":["{ORG_1}"],"workspace_ids":[],"manage_orgs":false}},
+                {{"token":"{TOKEN_B}","organization_ids":[],"workspace_ids":["*"],"manage_orgs":true}}
+            ]"#
+        );
+        AuthConfig::parse_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn auth_config_parses_tokens() {
+        let config = config();
+        assert!(config.principal(TOKEN_A).is_some());
+        assert!(config.principal(TOKEN_B).is_some());
+        assert!(config.principal("unknown").is_none());
+    }
+
+    #[test]
+    fn auth_config_rejects_invalid_json() {
+        assert!(AuthConfig::parse_str("{not json").is_err());
+        assert!(AuthConfig::parse_str("[]").is_err());
+    }
+
+    #[test]
+    fn auth_config_rejects_duplicate_tokens() {
+        let raw = r#"[{"token":"same","organization_ids":[],"workspace_ids":[]},
+              {"token":"same","organization_ids":[],"workspace_ids":[]}]"#;
+        assert!(AuthConfig::parse_str(raw).is_err());
+    }
+
+    #[test]
+    fn auth_config_rejects_bad_ids() {
+        let raw = r#"[{"token":"t","organization_ids":["not-a-uuid"],"workspace_ids":[]}]"#;
+        assert!(AuthConfig::parse_str(raw).is_err());
+    }
+
+    #[test]
+    fn principal_lookup_and_scopes() {
+        let config = config();
+        let a = config.principal(TOKEN_A).unwrap();
+        assert!(a.allows_org(ORG_1.parse().unwrap()));
+        assert!(!a.allows_org(ORG_2.parse().unwrap()));
+        assert!(!a.can_manage_orgs());
+
+        let b = config.principal(TOKEN_B).unwrap();
+        assert!(b.allows_workspace(WS_1.parse().unwrap()));
+        assert!(b.allows_workspace(WS_2.parse().unwrap()));
+        assert!(b.can_manage_orgs());
+    }
+
+    #[test]
+    fn granted_organization_is_visible_on_next_lookup() {
+        let config = config();
+        let mut principal = config.principal(TOKEN_A).unwrap();
+        assert!(!principal.allows_org(ORG_2.parse().unwrap()));
+
+        config.grant_org(principal.token_index(), ORG_2.parse().unwrap());
+        principal = config.principal(TOKEN_A).unwrap();
+        assert!(principal.allows_org(ORG_2.parse().unwrap()));
+    }
+
+    #[test]
+    fn workspace_accessibility_via_organization() {
+        let config = config();
+        let principal = config.principal(TOKEN_A).unwrap();
+        let workspace = WorkspaceRow {
+            id: WS_1.parse().unwrap(),
+            name: "ws".into(),
+            organization_id: Some(ORG_1.parse().unwrap()),
+            scope: "personal".into(),
+            created_at: chrono::Utc::now(),
+        };
+        assert!(workspace_accessible(&principal, &workspace));
+
+        let foreign = WorkspaceRow {
+            organization_id: Some(ORG_2.parse().unwrap()),
+            ..workspace
+        };
+        assert!(!workspace_accessible(&principal, &foreign));
+    }
+
+    #[test]
+    fn constant_time_eq_basic() {
+        assert!(constant_time_eq(b"same", b"same"));
+        assert!(!constant_time_eq(b"same", b"differ"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+}

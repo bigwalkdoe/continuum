@@ -5,11 +5,12 @@
 //! in-memory implementation is a test double, and PostgreSQL is the
 //! production backend.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
     extract::rejection::JsonRejection,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::Json,
     routing::{get, post},
@@ -19,12 +20,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage};
-use continuum_core::{MemoryId, RelationType};
+use continuum_core::{MemoryId, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
 use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
 use uuid::Uuid;
 
+pub mod auth;
 pub mod postgres;
 pub mod store;
 
@@ -39,17 +41,26 @@ use store::{
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<dyn AdminStore>,
+    pub auth: Arc<auth::AuthConfig>,
 }
 
 impl AppState {
-    /// State backed by the in-memory test double.
+    /// State backed by the in-memory test double and no tokens (deny all).
     pub fn in_memory() -> Self {
-        Self::from_store(Arc::new(store::InMemoryStore::new()))
+        Self::with_auth(
+            Arc::new(store::InMemoryStore::new()),
+            Arc::new(auth::AuthConfig::empty()),
+        )
     }
 
-    /// State backed by `store` (the PostgreSQL store in production).
+    /// State with the given store and token configuration.
+    pub fn with_auth(store: Arc<dyn AdminStore>, auth: Arc<auth::AuthConfig>) -> Self {
+        Self { store, auth }
+    }
+
+    /// State backed by `store` with no tokens (deny all).
     pub fn from_store(store: Arc<dyn AdminStore>) -> Self {
-        Self { store }
+        Self::with_auth(store, Arc::new(auth::AuthConfig::empty()))
     }
 }
 
@@ -83,6 +94,7 @@ impl AdminApiServer {
 
     /// Build the axum router with all admin routes.
     pub fn router(state: AppState) -> Router {
+        let auth = state.auth.clone();
         Router::new()
             .route("/health", get(health))
             // Organizations
@@ -111,6 +123,10 @@ impl AdminApiServer {
             .route("/relations", get(list_relations).post(create_relation))
             .route("/graph/contradictions", get(graph_contradictions))
             .route("/graph/cycles", get(graph_cycles))
+            .layer(axum::middleware::from_fn_with_state(
+                auth,
+                auth::auth_middleware,
+            ))
             .with_state(state)
     }
 }
@@ -324,13 +340,16 @@ async fn health() -> Json<HealthResponse> {
 
 async fn list_organizations(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<OrganizationResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let mut out: Vec<OrganizationResponse> = state
+    let organizations = state
         .store
         .list_organizations()
         .await
-        .map_err(store_error)?
+        .map_err(store_error)?;
+    let mut out: Vec<OrganizationResponse> = organizations
         .iter()
+        .filter(|organization| principal.allows_org(organization.id))
         .map(|o| OrganizationResponse {
             id: o.id.to_string(),
             name: o.name.clone(),
@@ -343,8 +362,12 @@ async fn list_organizations(
 
 async fn create_organization(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateOrganizationRequest>,
 ) -> Result<Json<OrganizationResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if !principal.can_manage_orgs() {
+        return Err(forbidden("manage_orgs required"));
+    }
     let row = OrganizationRow {
         id: Uuid::now_v7(),
         name: payload.name,
@@ -355,6 +378,8 @@ async fn create_organization(
         .insert_organization(row)
         .await
         .map_err(store_error)?;
+    // Bootstrap: the creating token can immediately use the new organization.
+    state.auth.grant_org(principal.token_index(), row.id);
     Ok(Json(OrganizationResponse {
         id: row.id.to_string(),
         name: row.name,
@@ -364,13 +389,12 @@ async fn create_organization(
 
 async fn list_workspaces(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<WorkspaceResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let mut out: Vec<WorkspaceResponse> = state
-        .store
-        .list_workspaces()
-        .await
-        .map_err(store_error)?
+    let workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+    let mut out: Vec<WorkspaceResponse> = workspaces
         .iter()
+        .filter(|workspace| auth::workspace_accessible(&principal, workspace))
         .map(|w| WorkspaceResponse {
             id: w.id.to_string(),
             name: w.name.clone(),
@@ -385,6 +409,7 @@ async fn list_workspaces(
 
 async fn create_workspace(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateWorkspaceRequest>,
 ) -> Result<Json<WorkspaceResponse>, (StatusCode, Json<ErrorResponse>)> {
     let org_id = match payload.organization_id.as_deref() {
@@ -405,12 +430,18 @@ async fn create_workspace(
             .await
             .map_err(store_error)?
         {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "organization not found".to_string(),
-                }),
-            ));
+            return Err(bad_request("organization not found"));
+        }
+        let organizations = state
+            .store
+            .list_organizations()
+            .await
+            .map_err(store_error)?;
+        if !organizations
+            .iter()
+            .any(|organization| organization.id == org_id && principal.allows_org(org_id))
+        {
+            return Err(forbidden("organization not accessible"));
         }
     }
     let row = WorkspaceRow {
@@ -425,6 +456,9 @@ async fn create_workspace(
         .insert_workspace(row)
         .await
         .map_err(store_error)?;
+    // The creator can always see the workspace it just made (personal
+    // workspaces have no organization to inherit access through).
+    state.auth.grant_workspace(principal.token_index(), row.id);
     Ok(Json(WorkspaceResponse {
         id: row.id.to_string(),
         name: row.name,
@@ -436,13 +470,14 @@ async fn create_workspace(
 
 async fn list_projects(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<ProjectResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let mut out: Vec<ProjectResponse> = state
-        .store
-        .list_projects()
-        .await
-        .map_err(store_error)?
+    let workspaces = workspaces_by_id(&state).await?;
+    let allowed = accessible_workspace_ids(&principal, &workspaces);
+    let projects = state.store.list_projects().await.map_err(store_error)?;
+    let mut out: Vec<ProjectResponse> = projects
         .iter()
+        .filter(|project| allowed.contains(&project.workspace_id))
         .map(|p| ProjectResponse {
             id: p.id.to_string(),
             workspace_id: p.workspace_id.to_string(),
@@ -457,6 +492,7 @@ async fn list_projects(
 
 async fn create_project(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateProjectRequest>,
 ) -> Result<Json<ProjectResponse>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = match Uuid::parse_str(&payload.workspace_id) {
@@ -470,19 +506,8 @@ async fn create_project(
             ))
         }
     };
-    if !state
-        .store
-        .workspace_exists(workspace_id)
-        .await
-        .map_err(store_error)?
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "workspace not found".to_string(),
-            }),
-        ));
-    }
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
 
     let row = ProjectRow {
         id: Uuid::now_v7(),
@@ -503,13 +528,14 @@ async fn create_project(
 
 async fn list_agents(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<AgentResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let mut out: Vec<AgentResponse> = state
-        .store
-        .list_agents()
-        .await
-        .map_err(store_error)?
+    let workspaces = workspaces_by_id(&state).await?;
+    let allowed = accessible_workspace_ids(&principal, &workspaces);
+    let agents = state.store.list_agents().await.map_err(store_error)?;
+    let mut out: Vec<AgentResponse> = agents
         .iter()
+        .filter(|agent| allowed.contains(&agent.workspace_id))
         .map(|a| AgentResponse {
             id: a.id.to_string(),
             workspace_id: a.workspace_id.to_string(),
@@ -524,6 +550,7 @@ async fn list_agents(
 
 async fn create_agent(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateAgentRequest>,
 ) -> Result<Json<AgentResponse>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = match Uuid::parse_str(&payload.workspace_id) {
@@ -537,19 +564,8 @@ async fn create_agent(
             ))
         }
     };
-    if !state
-        .store
-        .workspace_exists(workspace_id)
-        .await
-        .map_err(store_error)?
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "workspace not found".to_string(),
-            }),
-        ));
-    }
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
 
     let row = AgentRow {
         id: Uuid::now_v7(),
@@ -606,13 +622,14 @@ async fn create_device(
 
 async fn list_memories(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<MemoryResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let mut out: Vec<MemoryResponse> = state
-        .store
-        .list_memories()
-        .await
-        .map_err(store_error)?
+    let workspaces = workspaces_by_id(&state).await?;
+    let allowed = accessible_workspace_ids(&principal, &workspaces);
+    let memories = state.store.list_memories().await.map_err(store_error)?;
+    let mut out: Vec<MemoryResponse> = memories
         .iter()
+        .filter(|memory| allowed.contains(&memory.workspace_id))
         .map(memory_response)
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -621,6 +638,7 @@ async fn list_memories(
 
 async fn create_memory(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateMemoryRequest>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = match Uuid::parse_str(&payload.workspace_id) {
@@ -634,6 +652,8 @@ async fn create_memory(
             ))
         }
     };
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
     let project_id = payload
         .project_id
         .as_deref()
@@ -659,6 +679,7 @@ async fn create_memory(
 
 async fn get_memory(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = match Uuid::parse_str(&id) {
@@ -672,24 +693,13 @@ async fn get_memory(
             ))
         }
     };
-    let memory = state
-        .store
-        .get_memory(memory_id)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: "memory not found".to_string(),
-                }),
-            )
-        })?;
+    let memory = accessible_memory(&state, &principal, memory_id).await?;
     Ok(Json(memory_response(&memory)))
 }
 
 async fn accept_memory(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = match Uuid::parse_str(&id) {
@@ -703,6 +713,8 @@ async fn accept_memory(
             ))
         }
     };
+    // Ownership is checked before the transition so foreign memories 404.
+    accessible_memory(&state, &principal, memory_id).await?;
     let memory = state
         .store
         .transition_memory(memory_id, MemoryTransition::Accept)
@@ -713,6 +725,7 @@ async fn accept_memory(
 
 async fn verify_memory(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Path(id): Path<String>,
     body: Result<Json<VerifyMemoryRequest>, JsonRejection>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -742,6 +755,8 @@ async fn verify_memory(
             ))
         }
     };
+    // Ownership is checked before the transition so foreign memories 404.
+    accessible_memory(&state, &principal, memory_id).await?;
     let memory = state
         .store
         .transition_memory(memory_id, MemoryTransition::Verify(verified))
@@ -752,6 +767,7 @@ async fn verify_memory(
 
 async fn activate_memory(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = match Uuid::parse_str(&id) {
@@ -765,6 +781,8 @@ async fn activate_memory(
             ))
         }
     };
+    // Ownership is checked before the transition so foreign memories 404.
+    accessible_memory(&state, &principal, memory_id).await?;
     let memory = state
         .store
         .transition_memory(memory_id, MemoryTransition::Activate)
@@ -775,6 +793,7 @@ async fn activate_memory(
 
 async fn compile_context(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CompileContextRequest>,
 ) -> Result<Json<CompileContextResponse>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id =
@@ -785,14 +804,8 @@ async fn compile_context(
     if payload.token_budget > i32::MAX as i64 {
         return Err(bad_request("token_budget too large"));
     }
-    if !state
-        .store
-        .workspace_exists(workspace_id)
-        .await
-        .map_err(store_error)?
-    {
-        return Err(bad_request("workspace not found"));
-    }
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
     let policy_version = payload.policy_version.unwrap_or_else(|| "v1".to_string());
     let compiler_version = payload
         .compiler_version
@@ -842,6 +855,7 @@ async fn compile_context(
 
 async fn get_context(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<CompileContextResponse>, (StatusCode, Json<ErrorResponse>)> {
     let context_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid context id"))?;
@@ -858,31 +872,20 @@ async fn get_context(
                 }),
             )
         })?;
+    let workspaces = workspaces_by_id(&state).await?;
+    match workspaces.get(&package.workspace_id) {
+        Some(workspace) if auth::workspace_accessible(&principal, workspace) => {}
+        _ => return Err(context_not_found()),
+    }
     Ok(Json(CompileContextResponse {
         package: package_response(&package),
         items: items.iter().map(item_response).collect(),
     }))
 }
 
-/// Ensures `workspace_id` names an existing workspace.
-async fn validate_workspace(
-    state: &AppState,
-    workspace_id: Uuid,
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if state
-        .store
-        .workspace_exists(workspace_id)
-        .await
-        .map_err(store_error)?
-    {
-        Ok(())
-    } else {
-        Err(bad_request("workspace not found"))
-    }
-}
-
 async fn create_relation(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateRelationRequest>,
 ) -> Result<Json<RelationResponse>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id =
@@ -898,7 +901,8 @@ async fn create_relation(
             return Err(bad_request("confidence must be between 0 and 1"));
         }
     }
-    validate_workspace(&state, workspace_id).await?;
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
     for memory_id in [source_memory_id, target_memory_id] {
         let memory = state
             .store
@@ -928,21 +932,34 @@ async fn create_relation(
 
 async fn list_relations(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Query(query): Query<ListRelationsQuery>,
 ) -> Result<Json<Vec<RelationResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let workspace_id = match query.workspace_id.as_deref() {
-        None => None,
+    let relations = match query.workspace_id.as_deref() {
+        None => {
+            let workspaces = workspaces_by_id(&state).await?;
+            let allowed = accessible_workspace_ids(&principal, &workspaces);
+            let relations = state
+                .store
+                .list_relations(None)
+                .await
+                .map_err(store_error)?;
+            relations
+                .into_iter()
+                .filter(|relation| allowed.contains(&relation.workspace_id))
+                .collect::<Vec<_>>()
+        }
         Some(text) => {
             let id = Uuid::parse_str(text).map_err(|_| bad_request("invalid workspace_id"))?;
-            validate_workspace(&state, id).await?;
-            Some(id)
+            let workspaces = workspaces_by_id(&state).await?;
+            workspace_permission(&principal, &workspaces, id)?;
+            state
+                .store
+                .list_relations(Some(id))
+                .await
+                .map_err(store_error)?
         }
     };
-    let relations = state
-        .store
-        .list_relations(workspace_id)
-        .await
-        .map_err(store_error)?;
     Ok(Json(relations.iter().map(relation_response).collect()))
 }
 
@@ -976,10 +993,12 @@ fn required_workspace_id(
 
 async fn graph_contradictions(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Query(query): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<ContradictionResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = required_workspace_id(&query)?;
-    validate_workspace(&state, workspace_id).await?;
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
     let graph = load_graph(&state, workspace_id).await?;
     let memories = state
         .store
@@ -1001,10 +1020,12 @@ async fn graph_contradictions(
 
 async fn graph_cycles(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Query(query): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<CycleResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = required_workspace_id(&query)?;
-    validate_workspace(&state, workspace_id).await?;
+    let workspaces = workspaces_by_id(&state).await?;
+    workspace_permission(&principal, &workspaces, workspace_id)?;
     let graph = load_graph(&state, workspace_id).await?;
     let cycles = graph.detect_cycles();
     Ok(Json(
@@ -1057,6 +1078,90 @@ fn bad_request(message: &str) -> (StatusCode, Json<ErrorResponse>) {
             error: message.to_string(),
         }),
     )
+}
+
+/// Loads every workspace keyed by ID so handlers can resolve ownership.
+async fn workspaces_by_id(
+    state: &AppState,
+) -> Result<HashMap<WorkspaceId, WorkspaceRow>, (StatusCode, Json<ErrorResponse>)> {
+    let workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+    Ok(workspaces
+        .into_iter()
+        .map(|workspace| (workspace.id, workspace))
+        .collect())
+}
+
+/// Returns `403` when the workspace exists but is outside the principal's
+/// scope; a nonexistent workspace keeps its `400` contract.
+fn workspace_permission(
+    principal: &auth::Principal,
+    workspaces: &HashMap<WorkspaceId, WorkspaceRow>,
+    workspace_id: WorkspaceId,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    match workspaces.get(&workspace_id) {
+        Some(workspace) if auth::workspace_accessible(principal, workspace) => Ok(()),
+        Some(_) => Err(forbidden("workspace not accessible")),
+        None => Err(bad_request("workspace not found")),
+    }
+}
+
+fn forbidden(message: &str) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorResponse {
+            error: message.to_string(),
+        }),
+    )
+}
+
+fn memory_not_found() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: "memory not found".to_string(),
+        }),
+    )
+}
+
+fn context_not_found() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: "context package not found".to_string(),
+        }),
+    )
+}
+
+/// Loads a memory only when its workspace is accessible; missing and
+/// out-of-scope memories are both `404` so existence is not leaked.
+async fn accessible_memory(
+    state: &AppState,
+    principal: &auth::Principal,
+    id: MemoryId,
+) -> Result<Memory, (StatusCode, Json<ErrorResponse>)> {
+    let memory = state
+        .store
+        .get_memory(id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(memory_not_found)?;
+    let workspaces = workspaces_by_id(state).await?;
+    match workspaces.get(&memory.workspace_id) {
+        Some(workspace) if auth::workspace_accessible(principal, workspace) => Ok(memory),
+        _ => Err(memory_not_found()),
+    }
+}
+
+/// The workspace IDs the principal may access.
+fn accessible_workspace_ids(
+    principal: &auth::Principal,
+    workspaces: &HashMap<WorkspaceId, WorkspaceRow>,
+) -> HashSet<WorkspaceId> {
+    workspaces
+        .iter()
+        .filter(|(_, workspace)| auth::workspace_accessible(principal, workspace))
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// The one memory-to-response conversion every memory handler shares.
@@ -1123,8 +1228,186 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    const TEST_TOKEN: &str = "test-token";
+
+    fn test_auth_config() -> auth::AuthConfig {
+        auth::AuthConfig::parse_str(&format!(
+        r#"[{{"token":"{TEST_TOKEN}","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}}]"#
+    ))
+    .unwrap()
+    }
+
+    fn test_state() -> AppState {
+        AppState::with_auth(
+            Arc::new(store::InMemoryStore::new()),
+            Arc::new(test_auth_config()),
+        )
+    }
+
+    fn authed(mut req: Request<Body>) -> Request<Body> {
+        req.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {TEST_TOKEN}")).unwrap(),
+        );
+        req
+    }
+
     async fn build_router() -> Router {
-        AdminApiServer::router(AppState::default())
+        AdminApiServer::router(test_state())
+    }
+
+    const ORG_TOKEN: &str = "org-token";
+    const WS_TOKEN: &str = "ws-token";
+    const MGR_TOKEN: &str = "mgr-token";
+    const WILDCARD_TOKEN: &str = "wild-token";
+    const FIXTURE_ORG_A: &str = "11111111-1111-4111-8111-111111111111";
+    const FIXTURE_ORG_B: &str = "22222222-2222-4222-8222-222222222222";
+    const FIXTURE_WS_A: &str = "33333333-3333-4333-8333-333333333333";
+    const FIXTURE_WS_B: &str = "44444444-4444-4444-8444-444444444444";
+
+    fn scoped_state() -> AppState {
+        let auth = auth::AuthConfig::parse_str(&format!(
+            r#"[
+                {{"token":"{ORG_TOKEN}","organization_ids":["{FIXTURE_ORG_A}"],"workspace_ids":[],"manage_orgs":false}},
+                {{"token":"{WS_TOKEN}","organization_ids":[],"workspace_ids":["{FIXTURE_WS_A}"],"manage_orgs":false}},
+                {{"token":"{MGR_TOKEN}","organization_ids":[],"workspace_ids":[],"manage_orgs":true}},
+                {{"token":"{WILDCARD_TOKEN}","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}}
+            ]"#
+        ))
+        .unwrap();
+        AppState::with_auth(Arc::new(store::InMemoryStore::new()), Arc::new(auth))
+    }
+
+    fn authed_as(mut req: Request<Body>, token: &str) -> Request<Body> {
+        req.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        req
+    }
+
+    async fn json_request(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Body::from(body.unwrap_or("").to_string()))
+            .unwrap();
+        let req = match token {
+            Some(token) => authed_as(req, token),
+            None => req,
+        };
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn seed_tenants(state: &AppState) -> (String, String, String, String) {
+        let org_a = Uuid::parse_str(FIXTURE_ORG_A).unwrap();
+        let org_b = Uuid::parse_str(FIXTURE_ORG_B).unwrap();
+        let ws_a = Uuid::parse_str(FIXTURE_WS_A).unwrap();
+        let ws_b = Uuid::parse_str(FIXTURE_WS_B).unwrap();
+        state
+            .store
+            .insert_organization(OrganizationRow {
+                id: org_a,
+                name: "org-a".into(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_organization(OrganizationRow {
+                id: org_b,
+                name: "org-b".into(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_workspace(WorkspaceRow {
+                id: ws_a,
+                name: "ws-a".into(),
+                organization_id: Some(org_a),
+                scope: "personal".into(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_workspace(WorkspaceRow {
+                id: ws_b,
+                name: "ws-b".into(),
+                organization_id: Some(org_b),
+                scope: "personal".into(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        (
+            org_a.to_string(),
+            org_b.to_string(),
+            ws_a.to_string(),
+            ws_b.to_string(),
+        )
+    }
+
+    async fn seed_project(state: &AppState, workspace_id: Uuid, name: &str) -> ProjectRow {
+        let row = ProjectRow {
+            id: Uuid::now_v7(),
+            workspace_id,
+            name: name.into(),
+            external_ref: None,
+            created_at: Utc::now(),
+        };
+        state.store.insert_project(row.clone()).await.unwrap();
+        row
+    }
+
+    async fn seed_agent(state: &AppState, workspace_id: Uuid, name: &str) -> AgentRow {
+        let row = AgentRow {
+            id: Uuid::now_v7(),
+            workspace_id,
+            name: name.into(),
+            adapter: "test".into(),
+            created_at: Utc::now(),
+        };
+        state.store.insert_agent(row.clone()).await.unwrap();
+        row
+    }
+
+    async fn seed_relation(
+        state: &AppState,
+        workspace_id: Uuid,
+        source: MemoryId,
+        target: MemoryId,
+    ) -> MemoryRelation {
+        let relation = MemoryRelation {
+            id: Uuid::now_v7(),
+            workspace_id,
+            source_memory_id: source,
+            target_memory_id: target,
+            relation_type: RelationType::Supports,
+            confidence: None,
+        };
+        state.store.insert_relation(relation.clone()).await.unwrap();
+        relation
     }
 
     /// Creates a workspace through the API and returns its id.
@@ -1135,7 +1418,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"ws1"}"#))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1173,7 +1456,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1191,7 +1474,7 @@ mod tests {
                 r#"{{"name":"{name}","workspace_id":"{workspace_id}"}}"#
             )))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1220,7 +1503,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1230,7 +1513,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_context_compile_and_read_back() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
         let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
@@ -1257,7 +1540,7 @@ mod tests {
             .uri(format!("/context/{context_id}"))
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
+        let resp = router.oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1270,7 +1553,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_context_excludes_ineligible_memories() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
         let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
@@ -1299,7 +1582,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_context_respects_budget() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
         let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
@@ -1321,7 +1604,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_context_oversized_memory_yields_empty_package() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
         let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
@@ -1384,7 +1667,7 @@ mod tests {
             .uri(format!("/context/{}", Uuid::now_v7()))
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
+        let resp = router.oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1400,7 +1683,7 @@ mod tests {
             .uri("/health")
             .body(Body::empty())
             .unwrap();
-        let response = router.oneshot(request).await.unwrap();
+        let response = router.oneshot(authed(request)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1411,7 +1694,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_and_list_organization() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
 
         // create
@@ -1421,7 +1704,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"Acme"}"#))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1434,7 +1717,7 @@ mod tests {
             .uri("/organizations")
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
+        let resp = router.oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1447,7 +1730,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_workspace_requires_valid_organization() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
 
         // create an organization first
@@ -1457,7 +1740,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"Acme"}"#))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1474,7 +1757,7 @@ mod tests {
                 "not-a-uuid"
             )))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // valid org id -> 200
@@ -1487,13 +1770,13 @@ mod tests {
                 org_id
             )))
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
+        let resp = router.oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn test_memory_lifecycle_via_api() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
 
@@ -1508,7 +1791,7 @@ mod tests {
                 )
             )
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1523,7 +1806,7 @@ mod tests {
             .uri(format!("/memories/{}/accept", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1537,7 +1820,7 @@ mod tests {
             .uri(format!("/memories/{}/verify", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1552,7 +1835,7 @@ mod tests {
             .uri(format!("/memories/{}/activate", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
+        let resp = router.oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1563,7 +1846,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_rejects_project_from_another_workspace() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_a = create_workspace_id(&router).await;
         let workspace_b = create_workspace_id(&router).await;
@@ -1584,7 +1867,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_workspaces_and_projects() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
 
         // create workspace
@@ -1594,7 +1877,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"ws1"}"#))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1611,7 +1894,7 @@ mod tests {
                 ws_id
             )))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         // list projects
@@ -1619,7 +1902,7 @@ mod tests {
             .uri("/projects")
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
+        let resp = router.oneshot(authed(req)).await.unwrap();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1631,13 +1914,13 @@ mod tests {
     async fn test_unknown_route_404() {
         let router = build_router().await;
         let request = Request::builder().uri("/nope").body(Body::empty()).unwrap();
-        let response = router.oneshot(request).await.unwrap();
+        let response = router.oneshot(authed(request)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn test_memory_verify_false() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
 
@@ -1649,7 +1932,7 @@ mod tests {
                 r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
             )))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1663,7 +1946,7 @@ mod tests {
             .uri(format!("/memories/{}/accept", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let req = Request::builder()
@@ -1672,7 +1955,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"verified":false}"#))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1684,7 +1967,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_verify_defaults_true_when_body_empty() {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
 
@@ -1696,7 +1979,7 @@ mod tests {
                 r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"t","content":"c"}}"#
             )))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1709,7 +1992,7 @@ mod tests {
             .uri(format!("/memories/{}/accept", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let req = Request::builder()
@@ -1717,7 +2000,7 @@ mod tests {
             .uri(format!("/memories/{}/verify", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1738,7 +2021,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body))
             .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1748,7 +2031,7 @@ mod tests {
 
     async fn get_json(router: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
         let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1757,7 +2040,7 @@ mod tests {
     }
 
     async fn relation_fixture() -> (AppState, Router, String, Memory, Memory) {
-        let state = AppState::default();
+        let state = test_state();
         let router = AdminApiServer::router(state.clone());
         let workspace_id = create_workspace_id(&router).await;
         let ws = Uuid::parse_str(&workspace_id).unwrap();
@@ -1939,5 +2222,652 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "uri: {uri}");
             assert_eq!(body["error"], "workspace not found", "uri: {uri}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Authentication middleware
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_admin_routes_require_bearer_token() {
+        let router = build_router().await;
+        let cases = [
+            ("GET", "/organizations", None),
+            ("GET", "/projects", None),
+            ("GET", "/memories", None),
+            ("POST", "/workspaces", Some(r#"{"name":"ws"}"#)),
+            (
+                "POST",
+                "/memories",
+                Some(
+                    r#"{"workspace_id":"00000000-0000-0000-0000-000000000000","memory_type":"fact","title":"t","content":"c"}"#,
+                ),
+            ),
+            (
+                "POST",
+                "/relations",
+                Some(
+                    r#"{"workspace_id":"00000000-0000-0000-0000-000000000000","source_memory_id":"00000000-0000-0000-0000-000000000000","target_memory_id":"00000000-0000-0000-0000-000000000000","relation_type":"SUPPORTS"}"#,
+                ),
+            ),
+        ];
+        for (method, uri, body) in cases {
+            let (status, body) = json_request(&router, method, uri, None, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            assert_eq!(body["error"], "unauthorized", "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_rejects_invalid_or_malformed_tokens() {
+        let router = build_router().await;
+        for header in [
+            "Bearer wrong-token",
+            "Basic dXNlcjpwYXNz",
+            "Bearer",
+            "bearer test-token",
+            "",
+        ] {
+            let req = Request::builder()
+                .uri("/organizations")
+                .header(axum::http::header::AUTHORIZATION, header)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "header: {header:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_health_is_public() {
+        let router = build_router().await;
+        let req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // -----------------------------------------------------------------------
+    // Organization and workspace authorization
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_org_list_is_filtered_by_scope() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        seed_tenants(&state).await;
+
+        let (status, body) =
+            json_request(&router, "GET", "/organizations", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|organization| organization["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![FIXTURE_ORG_A]);
+
+        let (_, body) =
+            json_request(&router, "GET", "/organizations", Some(WILDCARD_TOKEN), None).await;
+        let ids: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|organization| organization["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&FIXTURE_ORG_A));
+        assert!(ids.contains(&FIXTURE_ORG_B));
+    }
+
+    #[tokio::test]
+    async fn test_create_org_requires_manage_orgs_and_grants_on_success() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/organizations",
+            Some(ORG_TOKEN),
+            Some(r#"{"name":"nope"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "manage_orgs required");
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/organizations",
+            Some(MGR_TOKEN),
+            Some(r#"{"name":"bootstrap"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_org = body["id"].as_str().unwrap();
+
+        // The creating token can immediately see and use the new organization.
+        let (status, body) =
+            json_request(&router, "GET", "/organizations", Some(MGR_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|organization| organization["id"] == new_org));
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/workspaces",
+            Some(MGR_TOKEN),
+            Some(format!(r#"{{"name":"ws","organization_id":"{new_org}"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_create_workspace_scope_checks() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (org_a, org_b, _ws_a, _ws_b) = seed_tenants(&state).await;
+
+        // Foreign existing organization -> 403.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/workspaces",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"x","organization_id":"{org_b}"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "organization not accessible");
+
+        // Nonexistent organization -> 400.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/workspaces",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"x","organization_id":"{}"}}"#, Uuid::now_v7()).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Own organization -> 200 and the creator sees the new workspace.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/workspaces",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"own","organization_id":"{org_a}"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_ws = body["id"].as_str().unwrap();
+        let (_, list) = json_request(&router, "GET", "/workspaces", Some(ORG_TOKEN), None).await;
+        assert!(list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|workspace| workspace["id"] == new_ws));
+    }
+
+    #[tokio::test]
+    async fn test_workspace_list_is_filtered_by_scope() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, _ws_b) = seed_tenants(&state).await;
+
+        let (status, body) =
+            json_request(&router, "GET", "/workspaces", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|workspace| workspace["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![ws_a.as_str()]);
+
+        // A workspace-only token sees its direct workspace, not the sibling.
+        let (status, body) =
+            json_request(&router, "GET", "/workspaces", Some(WS_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|workspace| workspace["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![ws_a.as_str()]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Project, agent, and device authorization
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_project_and_agent_lists_are_filtered_by_workspace() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+        let ws_a_uuid = Uuid::parse_str(&ws_a).unwrap();
+        let ws_b_uuid = Uuid::parse_str(&ws_b).unwrap();
+
+        seed_project(&state, ws_a_uuid, "p-a").await;
+        seed_project(&state, ws_b_uuid, "p-b").await;
+        seed_agent(&state, ws_a_uuid, "a-a").await;
+        seed_agent(&state, ws_b_uuid, "a-b").await;
+
+        let (status, body) = json_request(&router, "GET", "/projects", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|project| project["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["p-a"]);
+
+        let (status, body) = json_request(&router, "GET", "/agents", Some(WS_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| agent["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a-a"]);
+    }
+
+    #[tokio::test]
+    async fn test_create_project_and_agent_enforce_workspace_scope() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/projects",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"x","workspace_id":"{ws_b}"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/projects",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"x","workspace_id":"{}"}}"#, Uuid::now_v7()).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/projects",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"own","workspace_id":"{ws_a}"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let project_id = body["id"].as_str().unwrap();
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/agents",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"x","workspace_id":"{ws_b}","adapter":"test"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/agents",
+            Some(ORG_TOKEN),
+            Some(format!(r#"{{"name":"own","workspace_id":"{ws_a}","adapter":"test"}}"#).as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = json_request(&router, "GET", "/projects", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|project| project["id"] == project_id));
+    }
+
+    #[tokio::test]
+    async fn test_devices_are_authenticated_but_not_tenant_scoped() {
+        // Devices are infrastructure registry entries without an owning
+        // tenant; they remain authenticated but globally listable.
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+
+        let (status, _) = json_request(&router, "GET", "/devices", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/devices",
+            Some(ORG_TOKEN),
+            Some(r#"{"node_id":"node-1"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = json_request(&router, "GET", "/devices", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // -----------------------------------------------------------------------
+    // Memory authorization
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_memory_list_and_reads_are_filtered_by_workspace() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+        let ws_a_uuid = Uuid::parse_str(&ws_a).unwrap();
+        let ws_b_uuid = Uuid::parse_str(&ws_b).unwrap();
+
+        let memory_a = store_active_memory(&state, ws_a_uuid, "a", "ca").await;
+        let memory_b = store_active_memory(&state, ws_b_uuid, "b", "cb").await;
+
+        let (status, body) = json_request(&router, "GET", "/memories", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|memory| memory["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![memory_a.id.to_string()]);
+
+        // Reads of foreign memories are 404 (no existence leak).
+        let (status, body) = json_request(
+            &router,
+            "GET",
+            &format!("/memories/{}", memory_b.id),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "memory not found");
+
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            &format!("/memories/{}", memory_b.id),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_memory_transitions_check_ownership() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, _ws_a, ws_b) = seed_tenants(&state).await;
+        let ws_b_uuid = Uuid::parse_str(&ws_b).unwrap();
+
+        let candidate = Memory::new_candidate(
+            Uuid::now_v7(),
+            ws_b_uuid,
+            None,
+            "fact".into(),
+            "b".into(),
+            "cb".into(),
+        );
+        state.store.insert_memory(candidate.clone()).await.unwrap();
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/accept", candidate.id),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "memory not found");
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/accept", candidate.id),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lifecycle_status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn test_create_memory_enforces_workspace_scope() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(ORG_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{ws_b}","memory_type":"fact","title":"t","content":"c"}}"#
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(ORG_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{ws_a}","memory_type":"fact","title":"t","content":"c"}}"#
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let memory_id = body["id"].as_str().unwrap();
+
+        // The scoped token can drive its own memory lifecycle.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{memory_id}/accept"),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // -----------------------------------------------------------------------
+    // Context, relations, and graph authorization
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_context_scope_enforcement() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+
+        // Compile in the foreign workspace with the wildcard token, then try
+        // to read it as the scoped token.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/context",
+            Some(WILDCARD_TOKEN),
+            Some(
+                format!(r#"{{"workspace_id":"{ws_b}","task_description":"t","token_budget":100}}"#)
+                    .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let context_id = body["package"]["id"].as_str().unwrap();
+
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/context",
+            Some(ORG_TOKEN),
+            Some(
+                format!(r#"{{"workspace_id":"{ws_b}","task_description":"t","token_budget":100}}"#)
+                    .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, body) = json_request(
+            &router,
+            "GET",
+            &format!("/context/{context_id}"),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "context package not found");
+
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            &format!("/context/{context_id}"),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Compiling in the allowed workspace still works.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/context",
+            Some(ORG_TOKEN),
+            Some(
+                format!(r#"{{"workspace_id":"{ws_a}","task_description":"t","token_budget":100}}"#)
+                    .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_relation_and_graph_scope_enforcement() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+        let ws_a_uuid = Uuid::parse_str(&ws_a).unwrap();
+        let ws_b_uuid = Uuid::parse_str(&ws_b).unwrap();
+
+        let source_a = store_active_memory(&state, ws_a_uuid, "a", "ca").await;
+        let target_a = store_active_memory(&state, ws_a_uuid, "a2", "ca2").await;
+        let source_b = store_active_memory(&state, ws_b_uuid, "b", "cb").await;
+        let target_b = store_active_memory(&state, ws_b_uuid, "b2", "cb2").await;
+        let relation_a = seed_relation(&state, ws_a_uuid, source_a.id, target_a.id).await;
+        seed_relation(&state, ws_b_uuid, source_b.id, target_b.id).await;
+
+        // An unfiltered list only shows the allowed workspace.
+        let (status, body) =
+            json_request(&router, "GET", "/relations", Some(ORG_TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|relation| relation["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![relation_a.id.to_string()]);
+
+        // An explicit foreign workspace filter is 403.
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            &format!("/relations?workspace_id={ws_b}"),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Creating a relation in a foreign workspace is 403.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/relations",
+            Some(ORG_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{ws_b}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"SUPPORTS"}}"#,
+                    source_b.id, target_b.id
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Graph endpoints are scoped the same way.
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            &format!("/graph/cycles?workspace_id={ws_b}"),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, body) = json_request(
+            &router,
+            "GET",
+            &format!("/graph/cycles?workspace_id={ws_a}"),
+            Some(ORG_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.as_array().unwrap().is_empty());
     }
 }
