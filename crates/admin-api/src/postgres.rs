@@ -1762,7 +1762,18 @@ impl AdminStore for PostgresStore {
         Ok(rows
             .into_iter()
             .map(
-                |(id, event_id, ws, seq, event_type, sync_status, attempts, created_at, payload, locked_at)| {
+                |(
+                    id,
+                    event_id,
+                    ws,
+                    seq,
+                    event_type,
+                    sync_status,
+                    attempts,
+                    created_at,
+                    payload,
+                    locked_at,
+                )| {
                     crate::store::SyncOutboxRow {
                         id,
                         event_id,
@@ -1811,6 +1822,138 @@ impl AdminStore for PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(new_seq)
+    }
+
+    async fn claim_sync_outbox(
+        &self,
+        principal: &Principal,
+        _node_id: Uuid,
+        workspace_id: Option<Uuid>,
+        limit: i64,
+        _claim_ttl_secs: i64,
+    ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Lock and mark candidate rows so concurrent consumers skip them.
+        let claimed_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT so.id FROM sync_outbox so
+             JOIN memory_events e ON e.id = so.event_id
+             WHERE so.sync_status = 'pending'
+               AND ($1::uuid IS NULL OR so.workspace_id = $1)
+             ORDER BY so.sequence_number ASC
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(workspace_id)
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&mut *tx)
+        .await?;
+        if !claimed_ids.is_empty() {
+            sqlx::query(
+                "UPDATE sync_outbox
+                 SET sync_status = 'sending', locked_at = now()
+                 WHERE id = ANY($1)",
+            )
+            .bind(&claimed_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let rows = if claimed_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
+                "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, so.sync_status, so.attempts::bigint, so.created_at, so.payload, so.locked_at
+                 FROM sync_outbox so
+                 JOIN memory_events e ON e.id = so.event_id
+                 WHERE so.id = ANY($1)
+                 ORDER BY so.sequence_number ASC",
+            )
+            .bind(&claimed_ids)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(
+                |(id, event_id, ws, seq, event_type, sync_status, attempts, created_at, payload, locked_at)| {
+                    crate::store::SyncOutboxRow {
+                        id,
+                        event_id,
+                        workspace_id: ws,
+                        sequence_number: seq,
+                        event_type,
+                        sync_status,
+                        attempts,
+                        created_at,
+                        payload,
+                        locked_at,
+                    }
+                },
+            )
+            .collect()
+        };
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn complete_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+    ) -> StoreResult<u64> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let removed: u64 = if event_ids.is_empty() {
+            0
+        } else {
+            let r = sqlx::query("DELETE FROM sync_outbox WHERE event_id = ANY($1)")
+                .bind(event_ids)
+                .execute(&mut *tx)
+                .await?;
+            r.rows_affected()
+        };
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    async fn fail_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+    ) -> StoreResult<u64> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let failed: u64 = if event_ids.is_empty() {
+            0
+        } else {
+            let r = sqlx::query(
+                "UPDATE sync_outbox
+                 SET sync_status = 'pending', locked_at = NULL, attempts = attempts + 1
+                 WHERE event_id = ANY($1)",
+            )
+            .bind(event_ids)
+            .execute(&mut *tx)
+            .await?;
+            r.rows_affected()
+        };
+        tx.commit().await?;
+        Ok(failed)
+    }
+
+    async fn reclaim_stale_sync_outbox(
+        &self,
+        principal: &Principal,
+        older_than_secs: i64,
+    ) -> StoreResult<u64> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let reclaimed: u64 = sqlx::query(
+            "UPDATE sync_outbox
+             SET sync_status = 'pending', locked_at = NULL
+             WHERE sync_status = 'sending'
+               AND locked_at IS NOT NULL
+               AND locked_at < now() - ($1::bigint * interval '1 second')",
+        )
+        .bind(older_than_secs)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(reclaimed)
     }
 }
 
@@ -3006,5 +3149,175 @@ mod tests {
             "events must carry the outbox sequence numbers"
         );
         assert_eq!(cursor, 5);
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_claim_complete_fail_reclaim() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let node = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+
+        // Seed two outbox rows directly (Task 3 routes creation through record_memory_event).
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let mut event_ids = Vec::new();
+        for seq in 100..=101 {
+            let eid = Uuid::now_v7();
+            event_ids.push(eid);
+            sqlx::query(
+                "INSERT INTO memory_events (id, workspace_id, sequence_number, event_type, source_type, source_ref, payload, payload_hash, occurred_at, recorded_at, schema_version)
+                 VALUES ($1,$2,$3,'memory.created','admin_api',NULL,'{}'::jsonb,'',now(),now(),1)",
+            )
+            .bind(eid)
+            .bind(ws.id)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+                 VALUES ($1,$2,$3,$4,$5,'pending',0)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(eid)
+            .bind(node)
+            .bind(ws.id)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        // Claim: all pending rows become `sending` with a lock timestamp.
+        let claimed = store
+            .claim_sync_outbox(&principal, node, Some(ws.id), 10, 300)
+            .await
+            .unwrap();
+        assert_eq!(
+            claimed.len(),
+            3,
+            "expected the workspace row plus two seeded rows"
+        );
+        assert!(
+            claimed
+                .iter()
+                .all(|r| r.sync_status == "sending" && r.locked_at.is_some()),
+            "claimed rows must be sending with locked_at set"
+        );
+
+        // Complete the first row: it is deleted.
+        let removed = store
+            .complete_sync_outbox(&principal, &[claimed[0].event_id])
+            .await
+            .unwrap();
+        assert_eq!(removed, 1, "completed row must be removed");
+
+        // Fail the second row: it returns to `pending` with attempts incremented.
+        let failed = store
+            .fail_sync_outbox(&principal, &[claimed[1].event_id])
+            .await
+            .unwrap();
+        assert_eq!(failed, 1, "failed row must be returned to pending");
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_outbox WHERE workspace_id=$1")
+                .bind(ws.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let attempts: i32 = sqlx::query_scalar(
+            "SELECT attempts FROM sync_outbox WHERE workspace_id=$1 AND event_id=$2",
+        )
+        .bind(ws.id)
+        .bind(claimed[1].event_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+
+        assert_eq!(remaining, 2, "two outbox rows remain after completing one");
+        assert_eq!(attempts, 1, "failed row increments attempts");
+
+        // Reclaim: seed a stale `sending` row, then reclaim returns it to `pending`.
+        let stale_eid = Uuid::now_v7();
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_events (id, workspace_id, sequence_number, event_type, source_type, source_ref, payload, payload_hash, occurred_at, recorded_at, schema_version)
+             VALUES ($1,$2,3,'memory.created','admin_api',NULL,'{}'::jsonb,'',now(),now(),1)",
+        )
+        .bind(stale_eid)
+        .bind(ws.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts, locked_at)
+             VALUES ($1,$2,$3,$4,5,'sending',0,'2020-01-01T00:00:00Z')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(stale_eid)
+        .bind(node)
+        .bind(ws.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let reclaimed = store
+            .reclaim_stale_sync_outbox(&principal, 300)
+            .await
+            .unwrap();
+        assert_eq!(
+            reclaimed, 1,
+            "stale sending row must be reclaimed to pending"
+        );
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT sync_status FROM sync_outbox WHERE event_id=$1")
+                .bind(stale_eid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+
+        assert_eq!(status, "pending", "reclaimed row returns to pending");
     }
 }

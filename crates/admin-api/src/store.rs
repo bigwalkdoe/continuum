@@ -201,6 +201,36 @@ pub trait AdminStore: Send + Sync {
         workspace_id: WorkspaceId,
         sequence: i64,
     ) -> StoreResult<i64>;
+    /// Claim up to `limit` pending outbox rows (optionally for one workspace),
+    /// marking them `sending` with a lock timestamp so concurrent consumers
+    /// skip them (`FOR UPDATE SKIP LOCKED` in Postgres). Returns the rows to
+    /// ship. Rows already `sending` are never re-claimed until the lock TTL
+    /// expires.
+    async fn claim_sync_outbox(
+        &self,
+        principal: &Principal,
+        node_id: Uuid,
+        workspace_id: Option<WorkspaceId>,
+        limit: i64,
+        claim_ttl_secs: i64,
+    ) -> StoreResult<Vec<SyncOutboxRow>>;
+    /// Delete shipped outbox rows by event id. Returns the number removed.
+    async fn complete_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+    ) -> StoreResult<u64>;
+    /// Return a claimed row to `pending` with `attempts` incremented, for
+    /// retry on the next poll cycle.
+    async fn fail_sync_outbox(&self, principal: &Principal, event_ids: &[Uuid])
+        -> StoreResult<u64>;
+    /// Return `sending` rows whose lock is older than `older_than_secs` back
+    /// to `pending` (reclaim after a consumer crash).
+    async fn reclaim_stale_sync_outbox(
+        &self,
+        principal: &Principal,
+        older_than_secs: i64,
+    ) -> StoreResult<u64>;
 }
 
 #[derive(Clone, Debug)]
@@ -941,6 +971,95 @@ impl AdminStore for InMemoryStore {
             *entry = sequence;
         }
         Ok(*entry)
+    }
+
+    async fn claim_sync_outbox(
+        &self,
+        _principal: &Principal,
+        _node_id: Uuid,
+        workspace_id: Option<WorkspaceId>,
+        limit: i64,
+        _claim_ttl_secs: i64,
+    ) -> StoreResult<Vec<SyncOutboxRow>> {
+        let accessible = match workspace_id {
+            Some(id) => {
+                let state = self.inner.read().await;
+                state
+                    .workspaces
+                    .get(&id)
+                    .is_some_and(|workspace| auth::workspace_accessible(_principal, workspace))
+            }
+            None => true,
+        };
+        if !accessible {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now();
+        let mut state = self.inner.write().await;
+        let mut claimed: Vec<SyncOutboxRow> = state
+            .sync_outbox
+            .values()
+            .filter(|r| r.sync_status == "pending")
+            .filter(|r| workspace_id.map(|w| r.workspace_id == w).unwrap_or(true))
+            .cloned()
+            .collect();
+        claimed.sort_by_key(|r| r.sequence_number);
+        claimed.truncate(limit.clamp(1, 1000) as usize);
+        for row in &claimed {
+            let entry = state.sync_outbox.get_mut(&row.id).unwrap();
+            entry.sync_status = "sending".to_string();
+            entry.locked_at = Some(now);
+        }
+        Ok(claimed)
+    }
+
+    async fn complete_sync_outbox(
+        &self,
+        _principal: &Principal,
+        event_ids: &[Uuid],
+    ) -> StoreResult<u64> {
+        let mut state = self.inner.write().await;
+        let removed: u64 = event_ids
+            .iter()
+            .filter(|id| state.sync_outbox.remove(id).is_some())
+            .count() as u64;
+        Ok(removed)
+    }
+
+    async fn fail_sync_outbox(
+        &self,
+        _principal: &Principal,
+        event_ids: &[Uuid],
+    ) -> StoreResult<u64> {
+        let mut state = self.inner.write().await;
+        let mut failed: u64 = 0;
+        for id in event_ids {
+            if let Some(row) = state.sync_outbox.get_mut(id) {
+                row.sync_status = "pending".to_string();
+                row.locked_at = None;
+                row.attempts += 1;
+                failed += 1;
+            }
+        }
+        Ok(failed)
+    }
+
+    async fn reclaim_stale_sync_outbox(
+        &self,
+        _principal: &Principal,
+        older_than_secs: i64,
+    ) -> StoreResult<u64> {
+        let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs);
+        let mut state = self.inner.write().await;
+        let mut reclaimed: u64 = 0;
+        for row in state.sync_outbox.values_mut() {
+            if row.sync_status == "sending" && row.locked_at.is_some_and(|locked| locked < cutoff) {
+                row.sync_status = "pending".to_string();
+                row.locked_at = None;
+                reclaimed += 1;
+            }
+        }
+        Ok(reclaimed)
     }
 
     async fn merge_memory(
