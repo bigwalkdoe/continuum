@@ -46,6 +46,13 @@ pub trait MemoryApi: Send + Sync {
     fn list_workspaces(&self) -> Result<Vec<Workspace>, String>;
     fn merge_memory(&self, source_memory_id: &str, target_memory_id: &str) -> Result<Memory, String>;
     fn merge_workspace(&self, source_workspace_id: &str, target_workspace_id: &str) -> Result<Workspace, String>;
+    fn compile_context(
+        &self,
+        workspace_id: &str,
+        task_description: &str,
+        token_budget: i64,
+        compiler_version: Option<&str>,
+    ) -> Result<serde_json::Value, String>;
 }
 
 /// HTTP-backed implementation of [`MemoryApi`].
@@ -204,6 +211,25 @@ impl MemoryApi for HttpMemoryApi {
             Some(&payload),
         )?;
         serde_json::from_str(&body).map_err(|e| format!("parse workspace: {e}"))
+    }
+
+    fn compile_context(
+        &self,
+        workspace_id: &str,
+        task_description: &str,
+        token_budget: i64,
+        compiler_version: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let mut payload = serde_json::json!({
+            "workspace_id": workspace_id,
+            "task_description": task_description,
+            "token_budget": token_budget
+        });
+        if let Some(v) = compiler_version {
+            payload["compiler_version"] = serde_json::json!(v);
+        }
+        let body = self.request("POST", "/context", Some(&payload))?;
+        serde_json::from_str(&body).map_err(|e| format!("parse context: {e}"))
     }
 }
 

@@ -34,8 +34,9 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(ListMemories { api: api.clone() }),
         Box::new(ListWorkspaces { api: api.clone() }),
         Box::new(MergeMemory { api: api.clone() }),
-        Box::new(MergeWorkspace { api }),
+        Box::new(MergeWorkspace { api: api.clone() }),
         Box::new(PremiumStatus),
+        Box::new(CompileContext { api }),
     ]
 }
 
@@ -320,6 +321,43 @@ impl McpTool for MergeWorkspace {
     }
 }
 
+struct CompileContext {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for CompileContext {
+    fn name(&self) -> &str {
+        "continuum_compile_context"
+    }
+    fn description(&self) -> &str {
+        "Compile a task-aware context package for a workspace (supports compiler_version, e.g. premium-v1)."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "workspace_id": { "type": "string" },
+                "task_description": { "type": "string" },
+                "token_budget": { "type": "integer" },
+                "compiler_version": { "type": "string" }
+            },
+            "required": ["workspace_id", "task_description", "token_budget"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let workspace_id = field(&params, "workspace_id")?;
+        let task_description = field(&params, "task_description")?;
+        let token_budget = params
+            .get("token_budget")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "missing required field: token_budget".to_string())?;
+        let compiler_version = params.get("compiler_version").and_then(|v| v.as_str());
+        let result = self.api.compile_context(workspace_id, task_description, token_budget, compiler_version)?;
+        serde_json::to_string(&result).map_err(|e| format!("serialize context: {e}"))
+    }
+}
+
 struct PremiumStatus;
 impl McpTool for PremiumStatus {
     fn name(&self) -> &str {
@@ -508,6 +546,23 @@ mod tests {
             workspaces.remove(source_workspace_id).ok_or_else(|| "workspace not found".to_string())?;
             workspaces.get(target_workspace_id).cloned().ok_or_else(|| "workspace not found".to_string())
         }
+
+        fn compile_context(
+            &self,
+            workspace_id: &str,
+            task_description: &str,
+            token_budget: i64,
+            compiler_version: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!(
+                "compile_context {} {} {} {:?}",
+                workspace_id, task_description, token_budget, compiler_version
+            ));
+            Ok(json!({
+                "package": {"workspace_id": workspace_id},
+                "items": []
+            }))
+        }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -523,7 +578,7 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
@@ -535,6 +590,7 @@ mod tests {
         assert!(names.contains(&"continuum_merge_memory"));
         assert!(names.contains(&"continuum_merge_workspace"));
         assert!(names.contains(&"continuum_premium_status"));
+        assert!(names.contains(&"continuum_compile_context"));
     }
 
     #[test]
@@ -765,7 +821,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();
