@@ -116,6 +116,7 @@ impl AdminApiServer {
             .route("/memories/:id", get(get_memory))
             .route("/memories/:id/accept", post(accept_memory))
             .route("/memories/:id/verify", post(verify_memory))
+            .route("/memories/:id/verify-premium", post(verify_memory_premium))
             .route("/memories/:id/activate", post(activate_memory))
             .route("/memories/:id/merge", post(merge_memory))
             // Context compiler
@@ -125,6 +126,8 @@ impl AdminApiServer {
             .route("/relations", get(list_relations).post(create_relation))
             .route("/graph/contradictions", get(graph_contradictions))
             .route("/graph/cycles", get(graph_cycles))
+            // Premium
+            .route("/premium/status", get(premium_status))
             .layer(axum::middleware::from_fn_with_state(
                 auth,
                 auth::auth_middleware,
@@ -141,6 +144,20 @@ impl AdminApiServer {
 struct HealthResponse {
     status: String,
     service: String,
+}
+
+#[derive(Serialize)]
+struct PremiumStatusResponse {
+    premium_available: bool,
+    capabilities: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PremiumVerifyResponse {
+    memory: MemoryResponse,
+    premium_available: bool,
+    verification_score: Option<f64>,
+    premium_verified: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -347,6 +364,17 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_string(),
         service: "continuum-admin-api".to_string(),
+    })
+}
+
+async fn premium_status() -> Json<PremiumStatusResponse> {
+    Json(PremiumStatusResponse {
+        premium_available: continuum_premium::is_premium_available(),
+        capabilities: vec![
+            "enhanced_verify".to_string(),
+            "task_context_compilation".to_string(),
+            "feature_gate".to_string(),
+        ],
     })
 }
 
@@ -694,6 +722,46 @@ async fn create_device(
     }))
 }
 
+async fn verify_memory_premium(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+    body: Result<Json<VerifyMemoryRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<PremiumVerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    let verified = match body {
+        Ok(Json(request)) => request.verified,
+        Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(_)) => true,
+        Err(axum::extract::rejection::JsonRejection::JsonSyntaxError(rejection))
+            if rejection.body_text().is_empty() =>
+        {
+            true
+        }
+        Err(_) => true,
+    };
+    accessible_memory(&state, &principal, memory_id).await?;
+    let memory = state
+        .store
+        .transition_memory(&principal, memory_id, MemoryTransition::Verify(verified))
+        .await
+        .map_err(store_error)?;
+
+    let (verification_score, premium_verified) = if continuum_premium::is_premium_available() {
+        let result = continuum_premium::enhanced_verify(memory.id, &[], "admin_api")
+            .map_err(|_| bad_request("premium verification failed"))?;
+        (Some(result.score.value()), Some(result.score.is_verified()))
+    } else {
+        (None, None)
+    };
+
+    Ok(Json(PremiumVerifyResponse {
+        memory: memory_response(&memory),
+        premium_available: continuum_premium::is_premium_available(),
+        verification_score,
+        premium_verified,
+    }))
+}
+
 async fn merge_memory(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
@@ -926,31 +994,62 @@ async fn compile_context(
         .list_memories_in_workspace(&principal, workspace_id)
         .await
         .map_err(store_error)?;
-    let result = SimpleRetrievalEngine.search(
-        &payload.task_description,
-        workspace_id,
-        payload.token_budget,
-        &memories,
-    );
-    let ranked: Vec<(MemoryId, i64, Option<f64>, String)> = result
-        .items
-        .iter()
-        .map(|item| {
-            (
-                item.memory_id,
-                item.rank,
-                Some(item.relevance_score),
-                item.inclusion_reason.clone(),
-            )
-        })
-        .collect();
+    let (ranked, total_token_count, compiler_version): (
+        Vec<(MemoryId, i64, Option<f64>, String)>,
+        i64,
+        String,
+    ) = if compiler_version == "premium-v1" && continuum_premium::is_premium_available() {
+        let keywords: Vec<&str> = payload
+            .task_description
+            .split_whitespace()
+            .filter(|w| w.len() > 2)
+            .collect();
+        let (selected, token_count) = continuum_premium::compile_task_context(
+            &keywords,
+            &memories,
+            payload.token_budget as usize,
+        );
+        let ranked = selected
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    m.id,
+                    (i as i64) + 1,
+                    Some(1.0),
+                    "premium keyword relevance".to_string(),
+                )
+            })
+            .collect();
+        (ranked, token_count as i64, "premium-v1".to_string())
+    } else {
+        let result = SimpleRetrievalEngine.search(
+            &payload.task_description,
+            workspace_id,
+            payload.token_budget,
+            &memories,
+        );
+        let ranked = result
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.memory_id,
+                    item.rank,
+                    Some(item.relevance_score),
+                    item.inclusion_reason.clone(),
+                )
+            })
+            .collect();
+        (ranked, result.total_token_count, compiler_version)
+    };
     let (package, items) = assemble_context_package(
         workspace_id,
         &payload.task_description,
         &policy_version,
         &compiler_version,
         payload.token_budget,
-        result.total_token_count,
+        total_token_count,
         &ranked,
     );
     let (package, items) = state

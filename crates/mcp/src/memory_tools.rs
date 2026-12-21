@@ -35,6 +35,7 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(ListWorkspaces { api: api.clone() }),
         Box::new(MergeMemory { api: api.clone() }),
         Box::new(MergeWorkspace { api }),
+        Box::new(PremiumStatus),
     ]
 }
 
@@ -319,6 +320,31 @@ impl McpTool for MergeWorkspace {
     }
 }
 
+struct PremiumStatus;
+impl McpTool for PremiumStatus {
+    fn name(&self) -> &str {
+        "continuum_premium_status"
+    }
+    fn description(&self) -> &str {
+        "Report whether Continuum premium capabilities are available."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let _params = parse_input(input)?;
+        let out = json!({
+            "premium_available": continuum_premium::is_premium_available(),
+            "capabilities": ["enhanced_verify", "task_context_compilation", "feature_gate"]
+        });
+        serde_json::to_string(&out).map_err(|e| format!("serialize: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::memory_api::{Memory, MemoryApi, Workspace};
@@ -497,7 +523,7 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
@@ -508,6 +534,7 @@ mod tests {
         assert!(names.contains(&"continuum_list_workspaces"));
         assert!(names.contains(&"continuum_merge_memory"));
         assert!(names.contains(&"continuum_merge_workspace"));
+        assert!(names.contains(&"continuum_premium_status"));
     }
 
     #[test]
@@ -738,7 +765,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();
