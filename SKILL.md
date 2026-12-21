@@ -25,14 +25,15 @@ git clone https://github.com/bigwalkdoe/continuum.git && cd continuum
 cargo build --workspace
 docker compose up -d --wait postgres
 export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
+export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080   # admin API
 # in the MCP client config:
 # {"mcpServers": {"continuum": {"command": "cargo", "args": ["run", "-p", "continuum-mcp"],
-#  "env": {"CONTINUUM_API_URL": "http://127.0.0.1:8080"}}}}
+#  "env": {"CONTINUUM_API_URL": "http://127.0.0.1:8080", "CONTINUUM_API_TOKEN": "dev-token"}}}}
 ```
 
 - Needs Rust 1.100+, PostgreSQL 18+ (schema in `db/schema.sql`), or Docker Compose (`docker compose up -d --wait`, API on `:18081`, Postgres on `:15532`).
-- The admin API binds loopback by default and refuses non-loopback addresses unless `--allow-remote` / `CONTINUUM_ALLOW_REMOTE=1` is passed - that exposes an unauthenticated API (see issue #6), so keep it on loopback or a trusted network. Full auth/RLS is a separate follow-on. Hostnames are not supported — pass a numeric IP address (also with the override).
+- The admin API requires `CONTINUUM_API_TOKENS` (a JSON array of scoped bearer tokens) and refuses to start when it is unset or empty. Every route except `GET /health` requires `Authorization: Bearer <token>`; tokens are scoped to organizations/workspaces, and `manage_orgs` allows creating organizations. Keep the API on loopback or a trusted network; `--allow-remote` / `CONTINUUM_ALLOW_REMOTE=1` is still an explicit opt-in and logs a warning. Hostnames are not supported — pass a numeric IP address (also with the override).
 - Status: alpha.
 
 ## The optimal loop
@@ -67,12 +68,12 @@ cargo run --bin continuum -- --host 127.0.0.1 --port 8080   # admin API
 
 ## Troubleshooting
 
-- **MCP tools fail to connect** - the admin API is not running or `CONTINUUM_API_URL` points elsewhere; start it and curl `/health`.
+- **MCP tools fail to connect or return 401** - the admin API is not running, `CONTINUUM_API_URL` points elsewhere, or `CONTINUUM_API_TOKEN` is missing/mismatched; start it and check `/health` and the token configuration.
 - **Database errors** - PostgreSQL 18+ is missing or the schema was not loaded (`psql -d continuum -f db/schema.sql`).
 - **Lifecycle call refused** - the memory is not in the required previous state (e.g. verifying before accepting).
 - **Unknown workspace** - create one first and reuse the returned id.
 
 ## For other agents
 
-- **Generic stdio MCP**: command `cargo`, args `["run", "-p", "continuum-mcp"]`, env `CONTINUUM_API_URL`.
-- **Admin automation**: use the Axum admin API directly for organizations, workspaces, projects, agents, devices and memories.
+- **Generic stdio MCP**: command `cargo`, args `["run", "-p", "continuum-mcp"]`, env `CONTINUUM_API_URL` and `CONTINUUM_API_TOKEN`.
+- **Admin automation**: use the Axum admin API directly for organizations, workspaces, projects, agents, devices and memories; every request except `GET /health` needs `Authorization: Bearer <token>` from `CONTINUUM_API_TOKENS`.
