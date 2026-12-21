@@ -157,8 +157,23 @@ async fn record_memory_event(
     source_type: &str,
     source_ref: Option<&str>,
     payload: serde_json::Value,
-) -> StoreResult<Uuid> {
-    let event_id = Uuid::now_v7();
+    event_id: Option<Uuid>,
+    enqueue_outbox: bool,
+) -> StoreResult<(Uuid, bool)> {
+    // Idempotent receive path: when the caller supplies an event id and it
+    // already exists, redelivery is a no-op. When it is None a fresh event is
+    // always created (local writes never dedupe on content).
+    if let Some(id) = event_id {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_events WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?;
+        if exists {
+            return Ok((id, false));
+        }
+    }
+    let event_id = event_id.unwrap_or_else(Uuid::now_v7);
 
     // Serialize sequence assignment per workspace so concurrent writers cannot
     // collide on (node, workspace, sequence).
@@ -180,9 +195,11 @@ async fn record_memory_event(
         payload_str.hash(&mut hasher);
         format!("{:016x}", hasher.finish())
     };
-    sqlx::query(
+    let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_hash, occurred_at, recorded_at, schema_version)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10, now(), now(), 1)",
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10, now(), now(), 1)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id",
     )
     .bind(event_id)
     .bind(workspace_id)
@@ -194,24 +211,32 @@ async fn record_memory_event(
     .bind(sequence)
     .bind(payload_str)
     .bind(payload_hash)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
-    // Enqueue the event for replication in the same transaction so the outbox
-    // entry is durable together with the event it describes.
-    sqlx::query(
-        "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
-         VALUES ($1,$2,$3,$4,$5,'pending',0)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(event_id)
-    .bind(local_sync_node())
-    .bind(workspace_id)
-    .bind(sequence)
-    .execute(&mut **tx)
-    .await?;
+    let Some(inserted) = inserted else {
+        // A concurrent transaction inserted the same event id between the
+        // existence check and the insert; treat it as a duplicate.
+        return Ok((event_id, false));
+    };
 
-    Ok(event_id)
+    if enqueue_outbox {
+        // Enqueue the event for replication in the same transaction so the
+        // outbox entry is durable together with the event it describes.
+        sqlx::query(
+            "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+             VALUES ($1,$2,$3,$4,$5,'pending',0)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(inserted)
+        .bind(local_sync_node())
+        .bind(workspace_id)
+        .bind(sequence)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok((inserted, true))
 }
 
 async fn record_memory_version(
@@ -321,7 +346,7 @@ impl AdminStore for PostgresStore {
             .await;
         match result {
             Ok((id, organization_id, name, scope, created_at)) => {
-                let event_id = record_memory_event(
+                let (event_id, _inserted) = record_memory_event(
                     &mut tx,
                     id,
                     None,
@@ -330,6 +355,8 @@ impl AdminStore for PostgresStore {
                     "admin_api",
                     Some(&id.to_string()),
                     serde_json::json!({"workspace_id": id.to_string(), "name": name, "scope": scope}),
+                    None,
+                    true,
                 )
                 .await?;
                 record_audit(
@@ -417,7 +444,7 @@ impl AdminStore for PostgresStore {
         .bind(row.created_at)
         .fetch_one(&mut *tx)
         .await?;
-        let event_id = record_memory_event(
+        let (event_id, _inserted) = record_memory_event(
             &mut tx,
             workspace_id,
             Some(id),
@@ -426,6 +453,8 @@ impl AdminStore for PostgresStore {
             "admin_api",
             Some(&id.to_string()),
             serde_json::json!({"project_id": id.to_string(), "name": name}),
+            None,
+            true,
         )
         .await?;
         record_audit(
@@ -497,7 +526,7 @@ impl AdminStore for PostgresStore {
             .bind(row.created_at)
             .fetch_one(&mut *tx)
             .await?;
-        let event_id = record_memory_event(
+        let (event_id, _inserted) = record_memory_event(
             &mut tx,
             workspace_id,
             None,
@@ -506,6 +535,8 @@ impl AdminStore for PostgresStore {
             "admin_api",
             Some(&id.to_string()),
             serde_json::json!({"agent_id": id.to_string(), "name": name, "adapter": adapter}),
+            None,
+            true,
         )
         .await?;
         record_audit(
@@ -652,7 +683,7 @@ impl AdminStore for PostgresStore {
         .await;
         match result {
             Ok(_) => {
-                let event_id = record_memory_event(
+                let (event_id, _inserted) = record_memory_event(
                     &mut tx,
                     memory.workspace_id,
                     memory.project_id,
@@ -668,6 +699,8 @@ impl AdminStore for PostgresStore {
                         "lifecycle_status": memory.lifecycle_status.as_str(),
                         "verification_status": memory.verification_status.as_str(),
                     }),
+                    None,
+                    true,
                 )
                 .await?;
                 sqlx::query("UPDATE memories SET source_event_id = $2 WHERE id = $1")
@@ -792,7 +825,7 @@ impl AdminStore for PostgresStore {
             MemoryTransition::Verify(false) => ("memory.reject", "memory.rejected"),
             MemoryTransition::Activate => ("memory.activate", "memory.activated"),
         };
-        let event_id = record_memory_event(
+        let (event_id, _inserted) = record_memory_event(
             &mut tx,
             memory.workspace_id,
             memory.project_id,
@@ -805,6 +838,8 @@ impl AdminStore for PostgresStore {
                 "lifecycle_status": memory.lifecycle_status.as_str(),
                 "verification_status": memory.verification_status.as_str(),
             }),
+            None,
+            true,
         )
         .await?;
         record_memory_version(&mut tx, memory.id, &memory.content, "admin_api", action).await?;
@@ -861,7 +896,7 @@ impl AdminStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
-        let event_id = record_memory_event(&mut tx, package.workspace_id, None, None, "context.compiled", "admin_api", Some(&package.id.to_string()), serde_json::json!({"context_package_id": package.id.to_string(), "item_count": items.len(), "compiler_version": package.compiler_version})).await?;
+        let (event_id, _inserted) = record_memory_event(&mut tx, package.workspace_id, None, None, "context.compiled", "admin_api", Some(&package.id.to_string()), serde_json::json!({"context_package_id": package.id.to_string(), "item_count": items.len(), "compiler_version": package.compiler_version}), None, true).await?;
         record_audit(
             &mut tx,
             package.workspace_id,
@@ -997,7 +1032,7 @@ impl AdminStore for PostgresStore {
                 relation_type,
                 confidence,
             )) => {
-                let event_id = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type})).await?;
+                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type}), None, true).await?;
                 record_audit(
                     &mut tx,
                     workspace_id,
@@ -1223,7 +1258,7 @@ impl AdminStore for PostgresStore {
         .fetch_one(&mut *tx)
         .await?;
         let memory = memory_from_row(&row)?;
-        let event_id = record_memory_event(
+        let (event_id, _inserted) = record_memory_event(
             &mut tx,
             memory.workspace_id,
             memory.project_id,
@@ -1232,6 +1267,8 @@ impl AdminStore for PostgresStore {
             "admin_api",
             Some(&target_id.to_string()),
             serde_json::json!({"source_memory_id": source_id.to_string().to_string(), "target_memory_id": target_id.to_string().to_string()}),
+            None,
+            true,
         )
         .await?;
         record_audit(
@@ -1397,7 +1434,7 @@ impl AdminStore for PostgresStore {
         .bind(target_id)
         .fetch_one(&mut *tx)
         .await?;
-        let event_id = record_memory_event(
+        let (event_id, _inserted) = record_memory_event(
             &mut tx,
             target_id,
             None,
@@ -1406,6 +1443,8 @@ impl AdminStore for PostgresStore {
             "admin_api",
             Some(&target_id.to_string()),
             serde_json::json!({"source_workspace_id": source_id.to_string(), "target_workspace_id": target_id.to_string()}),
+            None,
+            true,
         )
         .await?;
         record_audit(
@@ -3290,6 +3329,16 @@ mod tests {
         .execute(&mut *tx)
         .await
         .unwrap();
+        // Isolate from `sending` rows left by earlier runs in the shared test
+        // DB; keep the seeded stale row so the reclaim count is exact.
+        sqlx::query(
+            "UPDATE sync_outbox SET sync_status = 'pending', locked_at = NULL
+             WHERE sync_status = 'sending' AND event_id <> $1",
+        )
+        .bind(stale_eid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
 
         let reclaimed = store
@@ -3319,5 +3368,113 @@ mod tests {
         tx.rollback().await.unwrap();
 
         assert_eq!(status, "pending", "reclaimed row returns to pending");
+    }
+
+    #[tokio::test]
+    async fn postgres_record_memory_event_idempotent() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let eid = Uuid::now_v7();
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        let (id, inserted) = record_memory_event(
+            &mut tx,
+            ws.id,
+            None,
+            None,
+            "memory.created",
+            "admin_api",
+            None,
+            serde_json::json!({"probe": 1}),
+            Some(eid),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, eid);
+        assert!(inserted, "first insert should succeed");
+
+        let (id2, inserted2) = record_memory_event(
+            &mut tx,
+            ws.id,
+            None,
+            None,
+            "memory.created",
+            "admin_api",
+            None,
+            serde_json::json!({"probe": 1}),
+            Some(eid),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id2, eid);
+        assert!(!inserted2, "duplicate event_id must not insert");
+
+        let outbox_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_outbox WHERE event_id=$1")
+                .bind(eid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox_count, 0,
+            "non-enqueued duplicates must not create outbox rows"
+        );
+
+        // A fresh generated id with outbox enqueue succeeds and gets the next sequence.
+        let (new_id, inserted3) = record_memory_event(
+            &mut tx,
+            ws.id,
+            None,
+            None,
+            "memory.created",
+            "admin_api",
+            None,
+            serde_json::json!({"probe": 2}),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(new_id, eid);
+        assert!(inserted3);
+
+        let outbox_count2: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_outbox WHERE event_id=$1")
+                .bind(new_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(outbox_count2, 1, "enqueued event gets one outbox row");
+
+        let seq: i64 = sqlx::query_scalar("SELECT sequence_number FROM memory_events WHERE id=$1")
+            .bind(new_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let max_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_number), 0) FROM memory_events WHERE workspace_id=$1",
+        )
+        .bind(ws.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(seq, max_seq, "receiver assigns its own next sequence");
+
+        tx.rollback().await.unwrap();
     }
 }
