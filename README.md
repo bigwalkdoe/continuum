@@ -78,7 +78,7 @@ docker compose up -d --wait postgres
 Then run the admin API against it:
 
 ```bash
-export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
+export DATABASE_URL=postgres://continuum_app:continuum_app@localhost:15532/continuum
 export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
@@ -97,7 +97,7 @@ docker compose up -d --wait
 
 The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs. Export `CONTINUUM_API_TOKENS` (a JSON array of scoped bearer tokens) before `docker compose up`; the API refuses to start without it.
 
-The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migration in `db/migrations/` (for example `psql "$DATABASE_URL" -f db/migrations/001_project_workspace_composite_fk.sql`), or recreate the volume with `docker compose down -v` (this deletes local data).
+The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migrations in `db/migrations/` in order (for example `psql "$DATABASE_URL" -f db/migrations/002_app_role_and_rls.sql`), or recreate the volume with `docker compose down -v` (this deletes local data). The API connects as the restricted `continuum_app` role (NOBYPASSRLS) so PostgreSQL RLS enforces tenant scope; `schema.sql` and the migration create this role for local dev.
 
 ## Usage
 

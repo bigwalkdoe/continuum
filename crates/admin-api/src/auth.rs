@@ -222,6 +222,52 @@ impl Principal {
     pub fn token_index(&self) -> usize {
         self.token_index
     }
+
+    /// Returns a principal with wildcard access to all tenants, for use in tests.
+    #[allow(dead_code)]
+    pub(crate) fn wildcard_principal() -> Self {
+        Self {
+            organization_ids: HashSet::new(),
+            workspace_ids: HashSet::new(),
+            all_organizations: true,
+            all_workspaces: true,
+            manage_orgs: false,
+            token_index: 0,
+        }
+    }
+
+    /// Returns a scoped principal for tests.
+    #[allow(dead_code)]
+    pub(crate) fn scoped(
+        organization_ids: HashSet<OrganizationId>,
+        workspace_ids: HashSet<WorkspaceId>,
+    ) -> Self {
+        Self {
+            organization_ids,
+            workspace_ids,
+            all_organizations: false,
+            all_workspaces: false,
+            manage_orgs: false,
+            token_index: 0,
+        }
+    }
+
+    /// Tenant scope components exposed for PostgreSQL GUC configuration.
+    pub fn organization_ids(&self) -> &HashSet<OrganizationId> {
+        &self.organization_ids
+    }
+
+    pub fn workspace_ids(&self) -> &HashSet<WorkspaceId> {
+        &self.workspace_ids
+    }
+
+    pub fn all_organizations(&self) -> bool {
+        self.all_organizations
+    }
+
+    pub fn all_workspaces(&self) -> bool {
+        self.all_workspaces
+    }
 }
 
 /// A workspace is accessible when its ID or its organization is allowed.
