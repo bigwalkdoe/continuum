@@ -108,7 +108,7 @@ impl McpServer {
         let id = request.get("id");
 
         let result = match method {
-            "initialize" => self.handle_initialize(),
+            "initialize" => self.handle_initialize(request),
             "notifications/initialized" => return None,
             "tools/list" => self.handle_tools_list(),
             "tools/call" => self.handle_tools_call(request),
@@ -128,8 +128,15 @@ impl McpServer {
         })
     }
 
-    fn handle_initialize(&self) -> serde_json::Value {
+    fn handle_initialize(&self, request: &serde_json::Value) -> serde_json::Value {
+        let protocol_version = request
+            .get("params")
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("2025-06-18");
+
         serde_json::json!({
+            "protocolVersion": protocol_version,
             "capabilities": {
                 "tools": {}
             },
@@ -362,16 +369,27 @@ mod tests {
     fn test_server_initialize() {
         let server = McpServer::default();
         let request: serde_json::Value =
-            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#)
                 .unwrap();
         let response = server.handle_request(&request).unwrap();
         assert_eq!(response.get("id").unwrap(), &serde_json::json!(1));
+        assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(
             response["result"]["capabilities"]["tools"],
             serde_json::json!({})
         );
         assert_eq!(response["result"]["serverInfo"]["name"], "continuum");
         assert_eq!(response["result"]["serverInfo"]["version"], "0.1.0");
+    }
+
+    #[test]
+    fn test_server_initialize_defaults_protocol_version() {
+        let server = McpServer::default();
+        let request: serde_json::Value =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+                .unwrap();
+        let response = server.handle_request(&request).unwrap();
+        assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
     }
 
     #[test]
