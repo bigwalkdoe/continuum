@@ -79,12 +79,15 @@ Then run the admin API against it:
 
 ```bash
 export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
+export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
 
 `DATABASE_URL` is required - the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
 
-The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a non-loopback address (`0.0.0.0`, `::`, or any other interface) unless you pass `--allow-remote` or set `CONTINUUM_ALLOW_REMOTE=1`. The override logs a warning because it exposes an API that has no authentication yet (see issue #6). Full authentication, authorization, and row-level security are a separate follow-on; until then, keep the API on loopback or behind a trusted network. Bind addresses must be numeric IP literals; hostnames (such as `localhost`) are not supported, even with the override.
+Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|"...], "workspace_ids": ["uuid|"...], "manage_orgs": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
+
+The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a non-loopback address (`0.0.0.0`, `::`, or any other interface) unless you pass `--allow-remote` or set `CONTINUUM_ALLOW_REMOTE=1`. The override logs a warning; non-loopback exposure is still only as safe as the token scopes you configure, so keep the API on loopback or behind a trusted network. Bind addresses must be numeric IP literals; hostnames (such as `localhost`) are not supported, even with the override.
 
 Or start PostgreSQL and the admin API together with Docker Compose:
 
@@ -92,13 +95,19 @@ Or start PostgreSQL and the admin API together with Docker Compose:
 docker compose up -d --wait
 ```
 
-The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs.
+The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs. Export `CONTINUUM_API_TOKENS` (a JSON array of scoped bearer tokens) before `docker compose up`; the API refuses to start without it.
 
 The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migration in `db/migrations/` (for example `psql "$DATABASE_URL" -f db/migrations/001_project_workspace_composite_fk.sql`), or recreate the volume with `docker compose down -v` (this deletes local data).
 
 ## Usage
 
-Check API health:
+For the examples below, export the token from the quick start:
+
+```bash
+export TOKEN=dev-token
+```
+
+Check API health (`/health` is the only unauthenticated route):
 
 ```bash
 curl http://127.0.0.1:8080/health
@@ -109,6 +118,7 @@ Create a workspace and capture the id it returns:
 ```bash
 WORKSPACE=$(curl -s -X POST http://127.0.0.1:8080/workspaces \
   -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
   -d '{"name":"ws1"}' | jq -r .id)
 echo "$WORKSPACE"
 ```
@@ -118,11 +128,12 @@ Create a memory and advance it through the lifecycle:
 ```bash
 MEMORY=$(curl -s -X POST http://127.0.0.1:8080/memories \
   -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"workspace_id\":\"$WORKSPACE\",\"memory_type\":\"fact\",\"title\":\"title\",\"content\":\"content\"}" | jq -r .id)
 
-curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/accept"
-curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/verify"
-curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/activate"
+curl -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/memories/$MEMORY/accept"
+curl -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/memories/$MEMORY/verify"
+curl -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/memories/$MEMORY/activate"
 ```
 
 Compile a task-specific context package (ranked, budgeted, persisted) and read it back:
@@ -130,9 +141,10 @@ Compile a task-specific context package (ranked, budgeted, persisted) and read i
 ```bash
 curl -X POST http://127.0.0.1:8080/context \
   -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"workspace_id\":\"$WORKSPACE\",\"task_description\":\"summarize the auth design\",\"token_budget\":2000}"
 
-curl http://127.0.0.1:8080/context/<CONTEXT_ID>
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/context/<CONTEXT_ID>
 ```
 
 Only active or verified memories are eligible; items are ranked by relevance with a token budget enforced.
@@ -142,11 +154,12 @@ Link memories and run graph analysis:
 ```bash
 curl -X POST http://127.0.0.1:8080/relations \
   -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"workspace_id\":\"$WORKSPACE\",\"source_memory_id\":\"$MEMORY\",\"target_memory_id\":\"<OTHER_MEMORY>\",\"relation_type\":\"CONTRADICTS\",\"confidence\":0.8}"
 
-curl "http://127.0.0.1:8080/relations?workspace_id=$WORKSPACE"
-curl "http://127.0.0.1:8080/graph/contradictions?workspace_id=$WORKSPACE"
-curl "http://127.0.0.1:8080/graph/cycles?workspace_id=$WORKSPACE"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/relations?workspace_id=$WORKSPACE"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/graph/contradictions?workspace_id=$WORKSPACE"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/graph/cycles?workspace_id=$WORKSPACE"
 ```
 
 Relation types: `DEPENDS_ON`, `SUPERSEDES`, `CONTRADICTS`, `SUPPORTS`, `DERIVED_FROM`, `BELONGS_TO`, `IMPLEMENTED_BY`, `BLOCKED_BY`, `RELATED_TO`.
@@ -170,7 +183,7 @@ cargo run --bin continuum -- --host 127.0.0.1 --port 8080
     "continuum": {
       "command": "cargo",
       "args": ["run", "-p", "continuum-mcp"],
-      "env": { "CONTINUUM_API_URL": "http://127.0.0.1:8080" }
+      "env": { "CONTINUUM_API_URL": "http://127.0.0.1:8080", "CONTINUUM_API_TOKEN": "dev-token" }
     }
   }
 }

@@ -50,23 +50,46 @@ pub trait MemoryApi: Send + Sync {
 pub struct HttpMemoryApi {
     agent: Agent,
     base_url: String,
+    /// Optional bearer token sent as `Authorization: Bearer <token>`.
+    token: Option<String>,
 }
 
 impl HttpMemoryApi {
-    /// Creates a client for `base_url`. A trailing slash is stripped.
+    /// Creates a client for `base_url` with no bearer token. A trailing
+    /// slash is stripped.
     pub fn new(base_url: String) -> Self {
+        Self::with_token(base_url, None)
+    }
+
+    /// Creates a client that sends `Authorization: Bearer <token>` when a
+    /// token is configured.
+    pub fn with_token(base_url: String, token: Option<String>) -> Self {
         let agent = Agent::new_with_config(Config::builder().http_status_as_error(false).build());
         Self {
             agent,
             base_url: trim_trailing_slash(&base_url),
+            token,
         }
     }
 
-    /// Reads `CONTINUUM_API_URL`, defaulting to `http://127.0.0.1:8080`.
+    /// Reads `CONTINUUM_API_URL` (default `http://127.0.0.1:8080`) and
+    /// `CONTINUUM_API_TOKEN`.
     pub fn from_env() -> Self {
         let base_url = std::env::var("CONTINUUM_API_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-        Self::new(base_url)
+        let token = std::env::var("CONTINUUM_API_TOKEN").ok();
+        Self::with_token(base_url, token)
+    }
+
+    /// Attaches `Authorization: Bearer <token>` when a token is configured.
+    fn with_authorization<B>(
+        request: ureq::RequestBuilder<B>,
+        header: &Option<String>,
+    ) -> ureq::RequestBuilder<B> {
+        match header {
+            Some(value) => request.header("Authorization", value.as_str()),
+            None => request,
+        }
     }
 
     /// Issues one HTTP request and returns the body as a string. Non-2xx
@@ -78,10 +101,14 @@ impl HttpMemoryApi {
         body: Option<&serde_json::Value>,
     ) -> Result<String, String> {
         let url = format!("{}{}", self.base_url, path);
+        let header = self.token.as_ref().map(|token| format!("Bearer {token}"));
         let response = match (method, body) {
-            ("GET", None) => self.agent.get(url).call(),
-            ("POST", None) => self.agent.post(url).send_json(serde_json::json!({})),
-            ("POST", Some(payload)) => self.agent.post(url).send_json(payload),
+            ("GET", None) => Self::with_authorization(self.agent.get(url), &header).call(),
+            ("POST", None) => Self::with_authorization(self.agent.post(url), &header)
+                .send_json(serde_json::json!({})),
+            ("POST", Some(payload)) => {
+                Self::with_authorization(self.agent.post(url), &header).send_json(payload)
+            }
             ("GET", Some(_)) => return Err("GET requests do not support a body".to_string()),
             (other, _) => return Err(format!("unsupported HTTP method: {other}")),
         }
@@ -278,5 +305,39 @@ mod tests {
                 || err.contains("request failed"),
             "err: {err}"
         );
+    }
+
+    #[test]
+    fn http_api_sends_bearer_token() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let read = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-token"),
+                "request: {request}"
+            );
+            assert!(request.contains("GET /workspaces"), "request: {request}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]",
+                )
+                .unwrap();
+        });
+
+        let api = HttpMemoryApi::with_token(
+            format!("http://127.0.0.1:{port}"),
+            Some("test-token".into()),
+        );
+        let workspaces = api.list_workspaces().unwrap();
+        assert!(workspaces.is_empty());
+        server.join().unwrap();
     }
 }
