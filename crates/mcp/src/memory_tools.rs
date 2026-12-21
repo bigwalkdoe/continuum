@@ -653,6 +653,7 @@ mod tests {
 
         let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "continuum");
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
