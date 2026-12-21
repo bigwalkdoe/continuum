@@ -36,7 +36,10 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(MergeMemory { api: api.clone() }),
         Box::new(MergeWorkspace { api: api.clone() }),
         Box::new(PremiumStatus),
-        Box::new(CompileContext { api }),
+        Box::new(CompileContext { api: api.clone() }),
+        Box::new(CreateRelation { api: api.clone() }),
+        Box::new(ListRelations { api: api.clone() }),
+        Box::new(DeleteRelation { api }),
     ]
 }
 
@@ -321,6 +324,45 @@ impl McpTool for MergeWorkspace {
     }
 }
 
+struct CreateRelation {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for CreateRelation {
+    fn name(&self) -> &str { "continuum_create_relation" }
+    fn description(&self) -> &str { "Create (idempotent) a memory relation in a workspace." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"source_memory_id":{"type":"string"},"target_memory_id":{"type":"string"},"relation_type":{"type":"string"},"confidence":{"type":"number"}},"required":["workspace_id","source_memory_id","target_memory_id","relation_type"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let c = p.get("confidence").and_then(|v| v.as_f64());
+        let r = self.api.create_relation(field(&p,"workspace_id")?, field(&p,"source_memory_id")?, field(&p,"target_memory_id")?, field(&p,"relation_type")?, c)?;
+        serde_json::to_string(&r).map_err(|e| format!("serialize: {e}"))
+    }
+}
+
+struct ListRelations { api: Arc<dyn MemoryApi> }
+impl McpTool for ListRelations {
+    fn name(&self) -> &str { "continuum_list_relations" }
+    fn description(&self) -> &str { "List memory relations for a workspace." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let r = self.api.list_relations(field(&p,"workspace_id")?)?;
+        serde_json::to_string(&r).map_err(|e| format!("serialize: {e}"))
+    }
+}
+
+struct DeleteRelation { api: Arc<dyn MemoryApi> }
+impl McpTool for DeleteRelation {
+    fn name(&self) -> &str { "continuum_delete_relation" }
+    fn description(&self) -> &str { "Delete a memory relation by id (idempotent)." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"relation_id":{"type":"string"}},"required":["relation_id"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let ok = self.api.delete_relation(field(&p,"relation_id")?)?;
+        Ok(json!({"deleted": ok}).to_string())
+    }
+}
+
 struct CompileContext {
     api: Arc<dyn MemoryApi>,
 }
@@ -563,6 +605,19 @@ mod tests {
                 "items": []
             }))
         }
+
+        fn create_relation(&self, workspace_id: &str, source_memory_id: &str, target_memory_id: &str, relation_type: &str, confidence: Option<f64>) -> Result<crate::memory_api::Relation, String> {
+            self.calls.lock().unwrap().push(format!("create_relation {relation_type}"));
+            Ok(crate::memory_api::Relation { id: Uuid::now_v7().to_string(), workspace_id: workspace_id.to_string(), source_memory_id: source_memory_id.to_string(), target_memory_id: target_memory_id.to_string(), relation_type: relation_type.to_string(), confidence })
+        }
+        fn list_relations(&self, workspace_id: &str) -> Result<Vec<crate::memory_api::Relation>, String> {
+            self.calls.lock().unwrap().push(format!("list_relations {workspace_id}"));
+            Ok(vec![])
+        }
+        fn delete_relation(&self, relation_id: &str) -> Result<bool, String> {
+            self.calls.lock().unwrap().push(format!("delete_relation {relation_id}"));
+            Ok(true)
+        }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -578,7 +633,7 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 15);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
@@ -591,6 +646,9 @@ mod tests {
         assert!(names.contains(&"continuum_merge_workspace"));
         assert!(names.contains(&"continuum_premium_status"));
         assert!(names.contains(&"continuum_compile_context"));
+        assert!(names.contains(&"continuum_create_relation"));
+        assert!(names.contains(&"continuum_list_relations"));
+        assert!(names.contains(&"continuum_delete_relation"));
     }
 
     #[test]
@@ -821,7 +879,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

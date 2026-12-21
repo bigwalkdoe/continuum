@@ -875,6 +875,19 @@ impl AdminStore for PostgresStore {
         relation: MemoryRelation,
     ) -> StoreResult<MemoryRelation> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Idempotent: return existing if present.
+        if let Some(r) = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(
+            "SELECT id, workspace_id, source_memory_id, target_memory_id, relation_type, confidence::float8
+             FROM memory_relations WHERE source_memory_id=$1 AND target_memory_id=$2 AND relation_type=$3 LIMIT 1"
+        )
+        .bind(relation.source_memory_id)
+        .bind(relation.target_memory_id)
+        .bind(relation.relation_type.as_str())
+        .fetch_optional(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(MemoryRelation { id:r.0, workspace_id:r.1, source_memory_id:r.2, target_memory_id:r.3, relation_type: parse_relation_type(&r.4)?, confidence:r.5 });
+        }
+
         let result = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(
             "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
                 target_memory_id, relation_type, confidence)
@@ -891,25 +904,11 @@ impl AdminStore for PostgresStore {
         .fetch_one(&mut *tx)
         .await;
         match result {
-            Ok((
-                id,
-                workspace_id,
-                source_memory_id,
-                target_memory_id,
-                relation_type,
-                confidence,
-            )) => {
+            Ok((id, workspace_id, source_memory_id, target_memory_id, relation_type, confidence)) => {
                 let event_id = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type})).await?;
                 record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "relation.create", "memory_relation", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
                 tx.commit().await?;
-                Ok(MemoryRelation {
-                    id,
-                    workspace_id,
-                    source_memory_id,
-                    target_memory_id,
-                    relation_type: parse_relation_type(&relation_type)?,
-                    confidence,
-                })
+                Ok(MemoryRelation { id, workspace_id, source_memory_id, target_memory_id, relation_type: parse_relation_type(&relation_type)?, confidence })
             }
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
                 tx.commit().await?;
@@ -919,10 +918,7 @@ impl AdminStore for PostgresStore {
                 tx.commit().await?;
                 Err(StoreError::NotFound("memory"))
             }
-            Err(error) => {
-                tx.commit().await?;
-                Err(error.into())
-            }
+            Err(error) => { tx.commit().await?; Err(error.into()) }
         }
     }
 
@@ -975,6 +971,16 @@ impl AdminStore for PostgresStore {
             .collect();
         tx.commit().await?;
         result
+    }
+
+    async fn delete_relation(&self, principal: &Principal, id: Uuid) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query_as::<_, (Uuid,)>("SELECT workspace_id FROM memory_relations WHERE id=$1").bind(id).fetch_optional(&mut *tx).await?;
+        let Some((workspace_id,)) = row else { tx.commit().await?; return Ok(false); };
+        sqlx::query("DELETE FROM memory_relations WHERE id=$1").bind(id).execute(&mut *tx).await?;
+        record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "relation.delete", "memory_relation", Some(id), "success", serde_json::json!({})).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn merge_memory(

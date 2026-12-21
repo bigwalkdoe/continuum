@@ -126,6 +126,7 @@ impl AdminApiServer {
             .route("/context/:id", get(get_context))
             // Relations and graph analysis
             .route("/relations", get(list_relations).post(create_relation))
+            .route("/relations/:id", axum::routing::delete(delete_relation))
             .route("/graph/contradictions", get(graph_contradictions))
             .route("/graph/cycles", get(graph_cycles))
             // Premium
@@ -1152,11 +1153,16 @@ async fn create_relation(
         relation_type,
         confidence: payload.confidence,
     };
-    let relation = state
-        .store
-        .insert_relation(&principal, relation)
-        .await
-        .map_err(store_error)?;
+    let relation = match state.store.insert_relation(&principal, relation.clone()).await {
+        Ok(r) => r,
+        Err(StoreError::Conflict("duplicate relation")) => {
+            // idempotent fallback
+            let rels = state.store.list_relations(&principal, Some(workspace_id)).await.map_err(store_error)?;
+            rels.into_iter().find(|r| r.source_memory_id==source_memory_id && r.target_memory_id==target_memory_id && r.relation_type==relation_type)
+                .ok_or_else(|| store_error(StoreError::Conflict("duplicate relation")))?
+        }
+        Err(e) => return Err(store_error(e)),
+    };
     Ok(Json(relation_response(&relation)))
 }
 
@@ -1191,6 +1197,16 @@ async fn list_relations(
         }
     };
     Ok(Json(relations.iter().map(relation_response).collect()))
+}
+
+async fn delete_relation(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid relation id"))?;
+    let deleted = state.store.delete_relation(&principal, id).await.map_err(store_error)?;
+    if deleted { Ok(StatusCode::NO_CONTENT) } else { Err((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "relation not found".to_string() }))) }
 }
 
 /// Loads the workspace's relations into a graph engine.
@@ -2502,17 +2518,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_relation_duplicate_is_400() {
+    async fn test_relation_duplicate_is_idempotent() {
         let (_state, router, workspace_id, source, target) = relation_fixture().await;
         let payload = format!(
             r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"RELATED_TO"}}"#,
             source.id, target.id
         );
-        let (status, _) = post_relation(&router, payload.clone()).await;
+        let (status, body1) = post_relation(&router, payload.clone()).await;
         assert_eq!(status, StatusCode::OK);
-        let (status, body) = post_relation(&router, payload).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "duplicate relation");
+        let (status, body2) = post_relation(&router, payload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body1["id"], body2["id"]);
     }
 
     #[tokio::test]
