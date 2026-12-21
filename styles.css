@@ -31,6 +31,9 @@
 
 html {
   scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scroll-padding-top: 84px;
 }
 
 body {
@@ -1012,6 +1015,7 @@ h3 {
 
   .compare-table tr {
     margin: 12px;
+    width: auto;
     padding: 6px 0;
     border: 1px solid var(--line);
     border-radius: 14px;
