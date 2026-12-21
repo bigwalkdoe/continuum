@@ -120,6 +120,22 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>>;
+
+    /// Merge `source` memory into `target` (same workspace): move references, delete source.
+    async fn merge_memory(
+        &self,
+        principal: &Principal,
+        source_id: MemoryId,
+        target_id: MemoryId,
+    ) -> StoreResult<Memory>;
+
+    /// Merge `source` workspace into `target`: re-point references, delete source.
+    async fn merge_workspace(
+        &self,
+        principal: &Principal,
+        source_id: WorkspaceId,
+        target_id: WorkspaceId,
+    ) -> StoreResult<WorkspaceRow>;
 }
 
 #[derive(Clone, Debug)]
@@ -629,6 +645,153 @@ impl AdminStore for InMemoryStore {
             }
         }
     }
+
+    async fn merge_memory(
+        &self,
+        principal: &Principal,
+        source_id: MemoryId,
+        target_id: MemoryId,
+    ) -> StoreResult<Memory> {
+        if source_id == target_id {
+            return self
+                .get_memory(principal, target_id)
+                .await?
+                .ok_or(StoreError::NotFound("memory"));
+        }
+        let mut state = self.inner.write().await;
+        let (source_ws, target_ws) = {
+            let source = state
+                .memories
+                .get(&source_id)
+                .ok_or(StoreError::NotFound("memory"))?;
+            let target = state
+                .memories
+                .get(&target_id)
+                .ok_or(StoreError::NotFound("memory"))?;
+            (source.workspace_id, target.workspace_id)
+        };
+        if source_ws != target_ws {
+            return Err(StoreError::Conflict("memories must be in same workspace"));
+        }
+        let ws_ok = state
+            .workspaces
+            .get(&target_ws)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+        if !ws_ok {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        // Move relations to target; drop duplicates/self-links.
+        let mut relations: Vec<MemoryRelation> = state.relations.values().cloned().collect();
+        for rel in &mut relations {
+            if rel.source_memory_id == source_id {
+                rel.source_memory_id = target_id;
+            }
+            if rel.target_memory_id == source_id {
+                rel.target_memory_id = target_id;
+            }
+        }
+        relations.retain(|r| r.source_memory_id != r.target_memory_id);
+        relations.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut deduped: HashMap<(MemoryId, MemoryId, String), MemoryRelation> = HashMap::new();
+        for r in relations {
+            let key = (
+                r.source_memory_id,
+                r.target_memory_id,
+                format!("{:?}", r.relation_type),
+            );
+            deduped.entry(key).or_insert(r);
+        }
+        state.relations = deduped.into_values().map(|r| (r.id, r)).collect();
+
+        // Move context items.
+        for (_cid, (_pkg, items)) in state.context_packages.iter_mut() {
+            for item in items.iter_mut() {
+                if item.memory_id == source_id {
+                    item.memory_id = target_id;
+                }
+            }
+            // dedupe by memory_id keeping first rank
+            let mut seen = HashSet::new();
+            items.retain(|i| seen.insert(i.memory_id));
+        }
+
+        state.memories.remove(&source_id);
+        let target = state
+            .memories
+            .get(&target_id)
+            .cloned()
+            .ok_or(StoreError::NotFound("memory"))?;
+        Ok(target)
+    }
+
+    async fn merge_workspace(
+        &self,
+        principal: &Principal,
+        source_id: WorkspaceId,
+        target_id: WorkspaceId,
+    ) -> StoreResult<WorkspaceRow> {
+        if source_id == target_id {
+            let state = self.inner.read().await;
+            return state
+                .workspaces
+                .get(&target_id)
+                .cloned()
+                .ok_or(StoreError::NotFound("workspace"));
+        }
+        let mut state = self.inner.write().await;
+        let (src_ok, tgt_ok) = (
+            state
+                .workspaces
+                .get(&source_id)
+                .is_some_and(|w| auth::workspace_accessible(principal, w)),
+            state
+                .workspaces
+                .get(&target_id)
+                .is_some_and(|w| auth::workspace_accessible(principal, w)),
+        );
+        if !src_ok || !tgt_ok {
+            return Err(StoreError::NotFound("workspace"));
+        }
+
+        for project in state.projects.values_mut() {
+            if project.workspace_id == source_id {
+                project.workspace_id = target_id;
+            }
+        }
+        for agent in state.agents.values_mut() {
+            if agent.workspace_id == source_id {
+                agent.workspace_id = target_id;
+            }
+        }
+        for memory in state.memories.values_mut() {
+            if memory.workspace_id == source_id {
+                memory.workspace_id = target_id;
+            }
+        }
+        for relation in state.relations.values_mut() {
+            if relation.workspace_id == source_id {
+                relation.workspace_id = target_id;
+            }
+        }
+        // Re-key context packages that belong to source workspace.
+        let mut moved = Vec::new();
+        for (id, (pkg, items)) in state.context_packages.iter() {
+            if pkg.workspace_id == source_id {
+                let mut pkg = pkg.clone();
+                pkg.workspace_id = target_id;
+                moved.push((*id, (pkg, items.clone())));
+            }
+        }
+        for (id, v) in moved {
+            state.context_packages.insert(id, v);
+        }
+        state.workspaces.remove(&source_id);
+        state
+            .workspaces
+            .get(&target_id)
+            .cloned()
+            .ok_or(StoreError::NotFound("workspace"))
+    }
 }
 
 #[cfg(test)]
@@ -897,5 +1060,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::Conflict("duplicate relation")));
+    }
+
+    #[tokio::test]
+    async fn in_memory_merge_memory_moves_relations_and_deletes_source() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let source = store.insert_memory(&principal(), candidate(workspace_id)).await.unwrap();
+        let target = store.insert_memory(&principal(), candidate(workspace_id)).await.unwrap();
+        let third = store.insert_memory(&principal(), candidate(workspace_id)).await.unwrap();
+        store
+            .insert_relation(&principal(), a_relation(workspace_id, source.id, third.id))
+            .await
+            .unwrap();
+        let merged = store.merge_memory(&principal(), source.id, target.id).await.unwrap();
+        assert_eq!(merged.id, target.id);
+        assert!(store.get_memory(&principal(), source.id).await.unwrap().is_none());
+        let rels = store.list_relations(&principal(), Some(workspace_id)).await.unwrap();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].source_memory_id, target.id);
+        assert_eq!(rels[0].target_memory_id, third.id);
+    }
+
+    #[tokio::test]
+    async fn in_memory_merge_workspace_moves_memories_and_deletes_source() {
+        let store = InMemoryStore::new();
+        let ws1 = store.insert_workspace(&principal(), WorkspaceRow { id: Uuid::now_v7(), name: "a".into(), organization_id: None, scope: "personal".into(), created_at: Utc::now() }).await.unwrap();
+        let ws2 = store.insert_workspace(&principal(), WorkspaceRow { id: Uuid::now_v7(), name: "b".into(), organization_id: None, scope: "personal".into(), created_at: Utc::now() }).await.unwrap();
+        let mem = store.insert_memory(&principal(), candidate(ws1.id)).await.unwrap();
+        let merged = store.merge_workspace(&principal(), ws1.id, ws2.id).await.unwrap();
+        assert_eq!(merged.id, ws2.id);
+        assert!(store.get_memory(&principal(), mem.id).await.unwrap().unwrap().workspace_id == ws2.id);
+        let ws1_after = store.list_workspaces(&principal()).await.unwrap().into_iter().find(|w| w.id == ws1.id);
+        assert!(ws1_after.is_none());
     }
 }

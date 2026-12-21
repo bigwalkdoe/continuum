@@ -44,6 +44,8 @@ pub trait MemoryApi: Send + Sync {
     fn get_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn list_memories(&self) -> Result<Vec<Memory>, String>;
     fn list_workspaces(&self) -> Result<Vec<Workspace>, String>;
+    fn merge_memory(&self, source_memory_id: &str, target_memory_id: &str) -> Result<Memory, String>;
+    fn merge_workspace(&self, source_workspace_id: &str, target_workspace_id: &str) -> Result<Workspace, String>;
 }
 
 /// HTTP-backed implementation of [`MemoryApi`].
@@ -182,6 +184,26 @@ impl MemoryApi for HttpMemoryApi {
     fn list_workspaces(&self) -> Result<Vec<Workspace>, String> {
         let body = self.request("GET", "/workspaces", None)?;
         serde_json::from_str(&body).map_err(|e| format!("parse workspaces: {e}"))
+    }
+
+    fn merge_memory(&self, source_memory_id: &str, target_memory_id: &str) -> Result<Memory, String> {
+        let payload = serde_json::json!({ "target_memory_id": target_memory_id });
+        let body = self.request(
+            "POST",
+            &format!("/memories/{source_memory_id}/merge"),
+            Some(&payload),
+        )?;
+        serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
+    }
+
+    fn merge_workspace(&self, source_workspace_id: &str, target_workspace_id: &str) -> Result<Workspace, String> {
+        let payload = serde_json::json!({ "target_workspace_id": target_workspace_id });
+        let body = self.request(
+            "POST",
+            &format!("/workspaces/{source_workspace_id}/merge"),
+            Some(&payload),
+        )?;
+        serde_json::from_str(&body).map_err(|e| format!("parse workspace: {e}"))
     }
 }
 

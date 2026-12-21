@@ -104,6 +104,7 @@ impl AdminApiServer {
             )
             // Workspaces
             .route("/workspaces", get(list_workspaces).post(create_workspace))
+            .route("/workspaces/:id/merge", post(merge_workspace))
             // Projects
             .route("/projects", get(list_projects).post(create_project))
             // Agents
@@ -116,6 +117,7 @@ impl AdminApiServer {
             .route("/memories/:id/accept", post(accept_memory))
             .route("/memories/:id/verify", post(verify_memory))
             .route("/memories/:id/activate", post(activate_memory))
+            .route("/memories/:id/merge", post(merge_memory))
             // Context compiler
             .route("/context", post(compile_context))
             .route("/context/:id", get(get_context))
@@ -158,6 +160,11 @@ struct CreateWorkspaceRequest {
     name: String,
     organization_id: Option<String>,
     scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MergeWorkspaceRequest {
+    target_workspace_id: String,
 }
 
 #[derive(Serialize)]
@@ -220,6 +227,11 @@ struct CreateMemoryRequest {
     memory_type: String,
     title: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct MergeMemoryRequest {
+    target_memory_id: String,
 }
 
 #[derive(Deserialize)]
@@ -440,21 +452,65 @@ async fn create_workspace(
             return Err(forbidden("organization not accessible"));
         }
     }
+    let scope = payload.scope.unwrap_or_else(|| "personal".to_string());
     let row = WorkspaceRow {
         id: Uuid::now_v7(),
-        name: payload.name,
+        name: payload.name.clone(),
         organization_id: org_id,
-        scope: payload.scope.unwrap_or_else(|| "personal".to_string()),
+        scope: scope.clone(),
         created_at: Utc::now(),
     };
-    let row = state
-        .store
-        .insert_workspace(&principal, row)
-        .await
-        .map_err(store_error)?;
+    let row = match state.store.insert_workspace(&principal, row).await {
+        Ok(row) => row,
+        Err(StoreError::Conflict("duplicate workspace")) => {
+            // Idempotent create: return the existing workspace for the same natural key.
+            let existing = state
+                .store
+                .list_workspaces(&principal)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .find(|w| w.organization_id == org_id && w.name == payload.name && w.scope == scope)
+                .ok_or_else(|| store_error(StoreError::Conflict("duplicate workspace")))?;
+            state.auth.grant_workspace(principal.token_index(), existing.id);
+            return Ok(Json(WorkspaceResponse {
+                id: existing.id.to_string(),
+                name: existing.name,
+                organization_id: existing.organization_id.map(|o| o.to_string()),
+                scope: existing.scope,
+                created_at: existing.created_at.to_rfc3339(),
+            }));
+        }
+        Err(e) => return Err(store_error(e)),
+    };
     // The creator can always see the workspace it just made (personal
     // workspaces have no organization to inherit access through).
     state.auth.grant_workspace(principal.token_index(), row.id);
+    Ok(Json(WorkspaceResponse {
+        id: row.id.to_string(),
+        name: row.name,
+        organization_id: row.organization_id.map(|o| o.to_string()),
+        scope: row.scope,
+        created_at: row.created_at.to_rfc3339(),
+    }))
+}
+
+async fn merge_workspace(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(payload): Json<MergeWorkspaceRequest>,
+) -> Result<Json<WorkspaceResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let source_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid workspace id"))?;
+    let target_id = Uuid::parse_str(&payload.target_workspace_id)
+        .map_err(|_| bad_request("invalid target_workspace_id"))?;
+    workspace_permission(&state, &principal, source_id).await?;
+    workspace_permission(&state, &principal, target_id).await?;
+    let row = state
+        .store
+        .merge_workspace(&principal, source_id, target_id)
+        .await
+        .map_err(store_error)?;
     Ok(Json(WorkspaceResponse {
         id: row.id.to_string(),
         name: row.name,
@@ -638,6 +694,25 @@ async fn create_device(
     }))
 }
 
+async fn merge_memory(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+    Json(payload): Json<MergeMemoryRequest>,
+) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let source_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    let target_id = Uuid::parse_str(&payload.target_memory_id)
+        .map_err(|_| bad_request("invalid target_memory_id"))?;
+    accessible_memory(&state, &principal, source_id).await?;
+    accessible_memory(&state, &principal, target_id).await?;
+    let memory = state
+        .store
+        .merge_memory(&principal, source_id, target_id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
+}
+
 async fn list_memories(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
@@ -690,11 +765,26 @@ async fn create_memory(
     );
     memory.authority = "admin_api".to_string();
 
-    let memory = state
-        .store
-        .insert_memory(&principal, memory)
-        .await
-        .map_err(store_error)?;
+    let memory = match state.store.insert_memory(&principal, memory.clone()).await {
+        Ok(memory) => memory,
+        Err(StoreError::Conflict("duplicate memory")) => {
+            // Idempotent create: return an existing memory matching the natural dedupe key.
+            let existing = state
+                .store
+                .list_memories_in_workspace(&principal, workspace_id)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .find(|m| {
+                    m.memory_type == memory.memory_type
+                        && m.title == memory.title
+                        && m.content == memory.content
+                })
+                .ok_or_else(|| store_error(StoreError::Conflict("duplicate memory")))?;
+            return Ok(Json(memory_response(&existing)));
+        }
+        Err(e) => return Err(store_error(e)),
+    };
     Ok(Json(memory_response(&memory)))
 }
 
