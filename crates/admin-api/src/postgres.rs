@@ -140,6 +140,13 @@ async fn record_audit(
     Ok(())
 }
 
+/// Local producer node id used to tag sync outbox entries. Must match the
+/// literal used in db/migrations/004_sync_layer.sql.
+fn local_sync_node() -> Uuid {
+    Uuid::parse_str("00000000-0000-4000-8000-000000000001")
+        .expect("valid local sync node uuid")
+}
+
 async fn record_memory_event(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: Uuid,
@@ -151,6 +158,20 @@ async fn record_memory_event(
     payload: serde_json::Value,
 ) -> StoreResult<Uuid> {
     let event_id = Uuid::now_v7();
+
+    // Serialize sequence assignment per workspace so concurrent writers cannot
+    // collide on (node, workspace, sequence).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+        .bind(workspace_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM memory_events WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
     let payload_str = payload.to_string();
     let payload_hash = {
         use std::hash::{Hash, Hasher};
@@ -160,7 +181,7 @@ async fn record_memory_event(
     };
     sqlx::query(
         "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_hash, occurred_at, recorded_at, schema_version)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8::jsonb,$9, now(), now(), 1)",
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10, now(), now(), 1)",
     )
     .bind(event_id)
     .bind(workspace_id)
@@ -169,10 +190,26 @@ async fn record_memory_event(
     .bind(event_type)
     .bind(source_type)
     .bind(source_ref)
+    .bind(sequence)
     .bind(payload_str)
     .bind(payload_hash)
     .execute(&mut **tx)
     .await?;
+
+    // Enqueue the event for replication in the same transaction so the outbox
+    // entry is durable together with the event it describes.
+    sqlx::query(
+        "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+         VALUES ($1,$2,$3,$4,$5,'pending',0)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(event_id)
+    .bind(local_sync_node())
+    .bind(workspace_id)
+    .bind(sequence)
+    .execute(&mut **tx)
+    .await?;
+
     Ok(event_id)
 }
 
@@ -1149,6 +1186,28 @@ impl AdminStore for PostgresStore {
             return Err(StoreError::NotFound("workspace"));
         }
 
+        // Preserve per-workspace sequence monotonicity for the sync layer:
+        // renumber the source's events after the target's current maximum
+        // before they join the target workspace.
+        sqlx::query(
+            "WITH target_max AS (
+                SELECT COALESCE(MAX(sequence_number), 0) AS max_seq
+                FROM memory_events WHERE workspace_id = $1
+             ), moved AS (
+                SELECT id,
+                       ROW_NUMBER() OVER (ORDER BY sequence_number NULLS LAST, recorded_at, id) AS rn
+                FROM memory_events WHERE workspace_id = $2
+             )
+             UPDATE memory_events e
+             SET sequence_number = (SELECT max_seq FROM target_max) + moved.rn
+             FROM moved
+             WHERE e.id = moved.id",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+
         // Re-point workspace-scoped references.
         sqlx::query("UPDATE projects SET workspace_id = $1 WHERE workspace_id = $2")
             .bind(target_id)
@@ -1165,6 +1224,17 @@ impl AdminStore for PostgresStore {
             .bind(source_id)
             .execute(&mut *tx)
             .await?;
+        // Carry the renumbered sequence numbers into the outbox with the events.
+        sqlx::query(
+            "UPDATE sync_outbox so
+             SET workspace_id = $1, sequence_number = e.sequence_number
+             FROM memory_events e
+             WHERE so.event_id = e.id AND e.workspace_id = $1 AND so.workspace_id = $2",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("UPDATE memories SET workspace_id = $1 WHERE workspace_id = $2")
             .bind(target_id)
             .bind(source_id)
@@ -1190,8 +1260,21 @@ impl AdminStore for PostgresStore {
             .bind(source_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE sync_cursors SET workspace_id = $1 WHERE workspace_id = $2")
-            .bind(target_id)
+        // Merge cursors, keeping the lower acknowledgement so a consumer
+        // re-reads rather than skips events (sync is at-least-once).
+        sqlx::query(
+            "INSERT INTO sync_cursors (node_id, workspace_id, last_acknowledged_sequence, updated_at)
+             SELECT node_id, $1, last_acknowledged_sequence, updated_at
+             FROM sync_cursors WHERE workspace_id = $2
+             ON CONFLICT (node_id, workspace_id) DO UPDATE
+               SET last_acknowledged_sequence = LEAST(sync_cursors.last_acknowledged_sequence, EXCLUDED.last_acknowledged_sequence),
+                   updated_at = now()",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM sync_cursors WHERE workspace_id = $2")
             .bind(source_id)
             .execute(&mut *tx)
             .await?;
@@ -1365,6 +1448,82 @@ impl AdminStore for PostgresStore {
         ).bind(session_id).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         Ok(r.map(|r| crate::store::CheckpointRow { id:r.0, session_id:r.1, sequence_number:r.2, project_state:r.3, task_state:r.4, summary:r.5, source_event_cursor:r.6, checksum:r.7, created_at:r.8 }))
+    }
+
+    async fn list_sync_outbox(
+        &self,
+        principal: &Principal,
+        workspace_id: Uuid,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, i64, DateTime<Utc>)>(
+            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, so.sync_status, so.attempts::bigint, so.created_at
+             FROM sync_outbox so
+             JOIN memory_events e ON e.id = so.event_id
+             WHERE so.workspace_id = $1
+               AND ($2::bigint IS NULL OR so.sequence_number > $2)
+             ORDER BY so.sequence_number ASC
+             LIMIT $3",
+        )
+        .bind(workspace_id)
+        .bind(after_seq)
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, event_id, ws, seq, event_type, sync_status, attempts, created_at)| {
+                    crate::store::SyncOutboxRow {
+                        id,
+                        event_id,
+                        workspace_id: ws,
+                        sequence_number: seq,
+                        event_type,
+                        sync_status,
+                        attempts,
+                        created_at,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    async fn ack_sync(
+        &self,
+        principal: &Principal,
+        node_id: Uuid,
+        workspace_id: Uuid,
+        sequence: i64,
+    ) -> StoreResult<i64> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Verify the workspace is visible under this principal's scope before
+        // touching the cursor (RLS enforces this on sync_cursors as well).
+        let visible: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let visible = visible.ok_or(StoreError::NotFound("workspace"))?;
+        let _ = visible;
+        let new_seq: i64 = sqlx::query_scalar(
+            "INSERT INTO sync_cursors (node_id, workspace_id, last_acknowledged_sequence, updated_at)
+             VALUES ($1,$2,$3,now())
+             ON CONFLICT (node_id, workspace_id) DO UPDATE
+               SET last_acknowledged_sequence = GREATEST(sync_cursors.last_acknowledged_sequence, EXCLUDED.last_acknowledged_sequence),
+                   updated_at = now()
+             RETURNING last_acknowledged_sequence",
+        )
+        .bind(node_id)
+        .bind(workspace_id)
+        .bind(sequence)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(new_seq)
     }
 }
 
@@ -2338,6 +2497,48 @@ mod tests {
         assert!(sess_audits >= 3, "session/checkpoint audit missing: {sess_audits}");
         assert!(merge_events >= 1, "merge event missing");
         assert!(merge_audits >= 1, "merge audit missing");
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_outbox_assigns_sequence_and_acks() {
+        let Some((store, _guard)) = test_store().await else { eprintln!("skipping: DATABASE_URL not set"); return; };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let _m1 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        let _m2 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+
+        // One outbox entry per emitted event (workspace.created + two
+        // memory.created), with contiguous per-workspace sequence numbers
+        // starting at 1.
+        let outbox = store.list_sync_outbox(&principal, ws.id, None, 100).await.unwrap();
+        assert_eq!(outbox.len(), 3, "expected one outbox entry per emitted event");
+        assert_eq!(outbox.iter().map(|r| r.sequence_number).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(outbox[0].event_type, "workspace.created");
+        assert_eq!(outbox[1].event_type, "memory.created");
+        assert_eq!(outbox[2].event_type, "memory.created");
+        assert!(outbox.iter().all(|r| r.sync_status == "pending" && r.attempts == 0));
+
+        // Cursor-style pagination: only entries after the requested sequence.
+        let after = store.list_sync_outbox(&principal, ws.id, Some(1), 100).await.unwrap();
+        assert_eq!(after.iter().map(|r| r.sequence_number).collect::<Vec<_>>(), vec![2, 3]);
+
+        // Acks are monotonic per (node, workspace).
+        let node = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+        assert_eq!(store.ack_sync(&principal, node, ws.id, 3).await.unwrap(), 3);
+        assert_eq!(store.ack_sync(&principal, node, ws.id, 1).await.unwrap(), 3, "stale ack must not rewind the cursor");
+        assert_eq!(store.ack_sync(&principal, node, ws.id, 5).await.unwrap(), 5);
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)").execute(&mut *tx).await.unwrap();
+        let seqs: Vec<i64> = sqlx::query_scalar("SELECT sequence_number FROM memory_events WHERE workspace_id=$1 ORDER BY sequence_number")
+            .bind(ws.id).fetch_all(&mut *tx).await.unwrap();
+        let cursor: i64 = sqlx::query_scalar("SELECT last_acknowledged_sequence FROM sync_cursors WHERE node_id=$1 AND workspace_id=$2")
+            .bind(node).bind(ws.id).fetch_one(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+
+        assert_eq!(seqs, vec![1, 2, 3], "events must carry the outbox sequence numbers");
+        assert_eq!(cursor, 5);
     }
 
 }

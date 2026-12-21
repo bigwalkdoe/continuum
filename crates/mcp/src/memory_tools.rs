@@ -44,7 +44,9 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(EndSession { api: api.clone() }),
         Box::new(CreateCheckpoint { api: api.clone() }),
         Box::new(GetLatestCheckpoint { api: api.clone() }),
-        Box::new(IngestMemory { api }),
+        Box::new(IngestMemory { api: api.clone() }),
+        Box::new(SyncOutbox { api: api.clone() }),
+        Box::new(AckSync { api }),
     ]
 }
 
@@ -404,6 +406,34 @@ impl McpTool for IngestMemory {
     fn call(&self, input: &str) -> Result<String, String> { let p=parse_input(input)?; let v=self.api.ingest_memory(field(&p,"workspace_id")?, field(&p,"memory_type")?, field(&p,"title")?, field(&p,"content")?, p.get("source_ref").and_then(|v|v.as_str()))?; serde_json::to_string(&v).map_err(|e|e.to_string()) }
 }
 
+struct SyncOutbox { api: Arc<dyn MemoryApi> }
+impl McpTool for SyncOutbox {
+    fn name(&self) -> &str { "continuum_sync_outbox" }
+    fn description(&self) -> &str { "List sync outbox entries for a workspace after an optional sequence number." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"workspace_id":{"type":"string"},"after_seq":{"type":"integer"},"limit":{"type":"integer"}},"required":["workspace_id"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.list_sync_outbox(field(&p, "workspace_id")?, p.get("after_seq").and_then(|v| v.as_i64()), p.get("limit").and_then(|v| v.as_i64()))?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+
+struct AckSync { api: Arc<dyn MemoryApi> }
+impl McpTool for AckSync {
+    fn name(&self) -> &str { "continuum_ack_sync" }
+    fn description(&self) -> &str { "Acknowledge sync up to a sequence number for a (node, workspace) cursor (monotonic)." }
+    fn input_schema(&self) -> Value { json!({"type":"object","properties":{"node_id":{"type":"string"},"workspace_id":{"type":"string"},"sequence_number":{"type":"integer"}},"required":["node_id","workspace_id","sequence_number"],"additionalProperties":false}) }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let sequence_number = p
+            .get("sequence_number")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "missing required field: sequence_number".to_string())?;
+        let v = self.api.ack_sync(field(&p, "node_id")?, field(&p, "workspace_id")?, sequence_number)?;
+        serde_json::to_string(&v).map_err(|e| e.to_string())
+    }
+}
+
 struct CompileContext {
     api: Arc<dyn MemoryApi>,
 }
@@ -664,6 +694,8 @@ mod tests {
         fn create_checkpoint(&self, session_id: &str, summary: &str, _context_package_id: Option<&str>, _last_event_id: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("create_checkpoint {session_id}")); Ok(json!({"id":"cp1","session_id":session_id,"summary":summary})) }
         fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("latest_checkpoint {session_id}")); Ok(json!({"id":"cp1","session_id":session_id})) }
         fn ingest_memory(&self, workspace_id: &str, _memory_type: &str, title: &str, _content: &str, _source_ref: Option<&str>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("ingest {workspace_id}")); Ok(json!({"memory":{"id":"m1","title":title},"idempotent":false,"source_event_id":"e1"})) }
+        fn list_sync_outbox(&self, workspace_id: &str, after_seq: Option<i64>, limit: Option<i64>) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("sync_outbox {workspace_id} {after_seq:?} {limit:?}")); Ok(json!([{"sequence_number":1,"event_type":"memory.created"}])) }
+        fn ack_sync(&self, node_id: &str, workspace_id: &str, sequence_number: i64) -> Result<serde_json::Value, String> { self.calls.lock().unwrap().push(format!("ack_sync {node_id} {workspace_id} {sequence_number}")); Ok(json!({"node_id":node_id,"workspace_id":workspace_id,"last_acknowledged_sequence":sequence_number})) }
     }
 
     fn tool_by_name<'a>(tools: &'a [Box<dyn McpTool>], name: &str) -> &'a dyn McpTool {
@@ -679,7 +711,7 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 22);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
@@ -700,6 +732,8 @@ mod tests {
         assert!(names.contains(&"continuum_create_checkpoint"));
         assert!(names.contains(&"continuum_latest_checkpoint"));
         assert!(names.contains(&"continuum_ingest_memory"));
+        assert!(names.contains(&"continuum_sync_outbox"));
+        assert!(names.contains(&"continuum_ack_sync"));
     }
 
     #[test]
@@ -912,6 +946,31 @@ mod tests {
     }
 
     #[test]
+    fn sync_tools_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let outbox = tool_by_name(&tools, "continuum_sync_outbox")
+            .call(r#"{"workspace_id":"ws1","after_seq":0,"limit":10}"#)
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&outbox).unwrap();
+        assert_eq!(rows[0]["sequence_number"], 1);
+
+        let ack = tool_by_name(&tools, "continuum_ack_sync")
+            .call(r#"{"node_id":"n1","workspace_id":"ws1","sequence_number":5}"#)
+            .unwrap();
+        let cursor: serde_json::Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(cursor["last_acknowledged_sequence"], 5);
+
+        let err = tool_by_name(&tools, "continuum_ack_sync")
+            .call(r#"{"node_id":"n1","workspace_id":"ws1"}"#)
+            .unwrap_err();
+        assert!(err.contains("sequence_number"), "err: {err}");
+        let calls = api.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c == "sync_outbox ws1 Some(0) Some(10)"));
+        assert!(calls.iter().any(|c| c == "ack_sync n1 ws1 5"));
+    }
+
+    #[test]
     fn stdio_initialize_list_and_call() {
         let api = Arc::new(FakeApi::new());
         let input_bytes = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\
@@ -930,7 +989,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 22);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

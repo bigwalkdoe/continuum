@@ -168,6 +168,25 @@ pub trait AdminStore: Send + Sync {
     async fn get_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<SessionRow>>;
     async fn insert_checkpoint(&self, principal: &Principal, row: CheckpointRow) -> StoreResult<CheckpointRow>;
     async fn latest_checkpoint(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<CheckpointRow>>;
+
+    /// List sync outbox entries for a workspace with sequence_number > after_seq,
+    /// ordered by sequence. bounded by `limit`.
+    async fn list_sync_outbox(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StoreResult<Vec<SyncOutboxRow>>;
+    /// Ack a sync cursor up to `sequence` for (node, workspace). Returns the new
+    /// last_acknowledged_sequence.
+    async fn ack_sync(
+        &self,
+        principal: &Principal,
+        node_id: Uuid,
+        workspace_id: WorkspaceId,
+        sequence: i64,
+    ) -> StoreResult<i64>;
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +212,19 @@ pub struct CheckpointRow {
     pub summary: Option<String>,
     pub source_event_cursor: Option<i64>,
     pub checksum: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A row in the sync outbox: one entry per memory event awaiting replication.
+#[derive(Clone, Debug)]
+pub struct SyncOutboxRow {
+    pub id: Uuid,
+    pub event_id: Uuid,
+    pub workspace_id: Uuid,
+    pub sequence_number: i64,
+    pub event_type: String,
+    pub sync_status: String,
+    pub attempts: i64,
     pub created_at: DateTime<Utc>,
 }
 
@@ -279,6 +311,10 @@ pub struct InMemoryState {
     pub verification_runs: HashMap<Uuid, VerificationRunRow>,
     pub sessions: HashMap<Uuid, SessionRow>,
     pub checkpoints: HashMap<Uuid, CheckpointRow>,
+    /// Sync outbox entries awaiting replication, keyed by outbox id.
+    pub sync_outbox: HashMap<Uuid, SyncOutboxRow>,
+    /// Sync cursor: (node_id, workspace_id) -> last_acknowledged_sequence.
+    pub sync_cursors: HashMap<(Uuid, WorkspaceId), i64>,
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
@@ -774,6 +810,61 @@ impl AdminStore for InMemoryStore {
         let mut rows: Vec<_> = state.checkpoints.values().filter(|c| c.session_id==session_id).cloned().collect();
         rows.sort_by_key(|c| c.sequence_number);
         Ok(rows.into_iter().last())
+    }
+
+    async fn list_sync_outbox(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        after_seq: Option<i64>,
+        limit: i64,
+    ) -> StoreResult<Vec<SyncOutboxRow>> {
+        let accessible = {
+            let state = self.inner.read().await;
+            state
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        };
+        if !accessible {
+            return Ok(Vec::new());
+        }
+        let state = self.inner.read().await;
+        let mut rows: Vec<SyncOutboxRow> = state
+            .sync_outbox
+            .values()
+            .filter(|r| r.workspace_id == workspace_id)
+            .filter(|r| after_seq.map(|a| r.sequence_number > a).unwrap_or(true))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|r| r.sequence_number);
+        rows.truncate(limit.clamp(1, 1000) as usize);
+        Ok(rows)
+    }
+
+    async fn ack_sync(
+        &self,
+        principal: &Principal,
+        node_id: Uuid,
+        workspace_id: WorkspaceId,
+        sequence: i64,
+    ) -> StoreResult<i64> {
+        let accessible = {
+            let state = self.inner.read().await;
+            state
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        };
+        if !accessible {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        let mut state = self.inner.write().await;
+        let entry = state.sync_cursors.entry((node_id, workspace_id)).or_insert(0);
+        if sequence > *entry {
+            *entry = sequence;
+        }
+        Ok(*entry)
     }
 
     async fn merge_memory(
