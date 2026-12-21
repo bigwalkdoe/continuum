@@ -180,7 +180,7 @@ POST /memories/{id}/activate</code></pre>
         <article class="card pillar">
           <p class="card-index">05</p>
           <h3>MCP JSON-RPC core &amp; admin API</h3>
-          <p>An MCP stdio server with eight memory tools covering the full lifecycle, plus an Axum admin API for workspaces, devices, and memories, persisted in PostgreSQL.</p>
+          <p>An MCP stdio server with twenty tools covering memory lifecycle, relations, sessions, checkpoints, context compilation, and idempotent ingest, plus an Axum admin API for workspaces, devices, and memories, persisted in PostgreSQL.</p>
         </article>
       </div>
     </section>
@@ -202,13 +202,13 @@ POST /memories/{id}/activate</code></pre>
             <li>Ranked retrieval and task-aware context compilation in <code>crates/retrieval</code> and <code>crates/continuity</code></li>
             <li>PostgreSQL 18 schema with workspace-scoped foreign keys and RLS policies in <code>db/schema.sql</code></li>
             <li>PostgreSQL-backed admin API: every entity persists through a store trait, lifecycle transitions are transactional</li>
-            <li>MCP stdio server with eight memory tools (create, accept, verify, activate, get, list) in <code>crates/mcp</code>, with tests</li>
+            <li>MCP stdio server with twenty tools covering memory lifecycle, relations, sessions, checkpoints, context compilation, and idempotent ingest in <code>crates/mcp</code>, with tests</li>
           </ul>
         </article>
         <article class="status-card status-next">
           <h3>In build / next</h3>
           <ul>
-            <li>Sync, audit hardening, and the production controls described in the architecture specification.</li>
+            <li>Sync and the remaining production controls described in the architecture specification.</li>
             <li>Commercial enterprise extension for weighted evidence scoring, task-aware relevance compilation, and advanced policy gating.</li>
           </ul>
         </article>
