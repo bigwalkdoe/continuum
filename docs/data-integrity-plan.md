@@ -1,7 +1,7 @@
 # Continuum Data Integrity Plan (safe order)
 
 Date: 2026-12-21  
-Status: proposed (no destructive actions executed)
+Status: implemented (audit/dry-run/backup scripts kept for rollout; NULL-org `ws1` duplicates and placeholder memories cleaned; migration `003` applied locally)
 
 ## Evidence (observed)
 

@@ -164,9 +164,53 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/graph/cycles?works
 
 Relation types: `DEPENDS_ON`, `SUPERSEDES`, `CONTRADICTS`, `SUPPORTS`, `DERIVED_FROM`, `BELONGS_TO`, `IMPLEMENTED_BY`, `BLOCKED_BY`, `RELATED_TO`.
 
+Relation create returns `graph_warnings` when the workspace graph has contradictions or cycles:
+
+```bash
+curl -X POST http://127.0.0.1:8080/relations \
+  -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"workspace_id\":\"$WORKSPACE\",\"source_memory_id\":\"$MEMORY\",\"target_memory_id\":\"<OTHER_MEMORY>\",\"relation_type\":\"RELATED_TO\"}"
+# => {"graph_warnings":{"contradictions":1,"cycles":1}, ...}
+```
+
+### Sessions and checkpoints (cross-agent continuity)
+
+Start a scoped session, write a checkpoint linked to a context package, resume from the latest checkpoint, then end the session:
+
+```bash
+SESSION=$(curl -s -X POST http://127.0.0.1:8080/sessions \
+  -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"workspace_id\":\"$WORKSPACE\",\"objective\":\"resume-auth-review\"}" | jq -r .id)
+
+curl -s -X POST "http://127.0.0.1:8080/sessions/$SESSION/checkpoints" \
+  -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"summary\":\"context compiled\",\"project_state\":{\"last_event_id\":\"<EVENT_ID>\"},\"task_state\":{\"next_actions\":[\"review context\"]},\"context_package_id\":\"<CONTEXT_ID>\"}"
+
+curl -s "http://127.0.0.1:8080/sessions/$SESSION/checkpoints/latest"
+
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/sessions/$SESSION/end"
+```
+
+### Idempotent ingest with provenance (normalization + extraction)
+
+Ingest a candidate memory; repeated identical payloads return the same memory with `idempotent:true` and the same `source_event_id`:
+
+```bash
+INGEST=$(curl -s -X POST http://127.0.0.1:8080/ingest \
+  -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"workspace_id\":\"$WORKSPACE\",\"memory_type\":\"fact\",\"title\":\"norm title\",\"content\":\"normalized content\",\"source_ref\":\"unit-test\"}")
+
+# first: idempotent=false, source_event_id=<EVENT_ID>
+# repeat same payload: same memory id, idempotent=true, same source_event_id
+```
+
 ### MCP quickstart: a verified agent flow
 
-The MCP server is a stdio JSON-RPC 2.0 program that proxies the five memory tools to the admin API. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
+The MCP server is a stdio JSON-RPC 2.0 program that proxies 20 tools to the admin API across workspaces, memories, lifecycle transitions, evidence, verification, relations, sessions, checkpoints, context compilation, and idempotent ingest. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
 
 Start the admin API, then point an MCP client at the binary:
 
@@ -189,7 +233,7 @@ cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 }
 ```
 
-Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run -p continuum-mcp`. Setup, then the five tool steps:
+Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run -p continuum-mcp`. Setup, then tool steps:
 
 ```text
 # Setup: initialize
@@ -198,7 +242,7 @@ Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run
 
 # Setup: tools/list
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces]}}
+=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces, continuum_merge_memory, continuum_merge_workspace, continuum_premium_status, continuum_compile_context, continuum_create_relation, continuum_list_relations, continuum_delete_relation, continuum_start_session, continuum_end_session, continuum_create_checkpoint, continuum_latest_checkpoint, continuum_ingest_memory]}}
 
 # 1. create workspace   (capture <WORKSPACE_ID> from the returned text)
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"continuum_create_workspace","arguments":{"name":"ws1"}}}
