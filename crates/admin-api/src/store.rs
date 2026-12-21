@@ -120,11 +120,7 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>>;
-    async fn delete_relation(
-        &self,
-        principal: &Principal,
-        id: Uuid,
-    ) -> StoreResult<bool>;
+    async fn delete_relation(&self, principal: &Principal, id: Uuid) -> StoreResult<bool>;
 
     /// Merge `source` memory into `target` (same workspace): move references, delete source.
     async fn merge_memory(
@@ -163,11 +159,28 @@ pub trait AdminStore: Send + Sync {
         memory_id: MemoryId,
     ) -> StoreResult<Vec<VerificationRunRow>>;
 
-    async fn insert_session(&self, principal: &Principal, row: SessionRow) -> StoreResult<SessionRow>;
-    async fn end_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<SessionRow>;
-    async fn get_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<SessionRow>>;
-    async fn insert_checkpoint(&self, principal: &Principal, row: CheckpointRow) -> StoreResult<CheckpointRow>;
-    async fn latest_checkpoint(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<CheckpointRow>>;
+    async fn insert_session(
+        &self,
+        principal: &Principal,
+        row: SessionRow,
+    ) -> StoreResult<SessionRow>;
+    async fn end_session(&self, principal: &Principal, session_id: Uuid)
+        -> StoreResult<SessionRow>;
+    async fn get_session(
+        &self,
+        principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<Option<SessionRow>>;
+    async fn insert_checkpoint(
+        &self,
+        principal: &Principal,
+        row: CheckpointRow,
+    ) -> StoreResult<CheckpointRow>;
+    async fn latest_checkpoint(
+        &self,
+        principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<Option<CheckpointRow>>;
 
     /// List sync outbox entries for a workspace with sequence_number > after_seq,
     /// ordered by sequence. bounded by `limit`.
@@ -710,12 +723,17 @@ impl AdminStore for InMemoryStore {
         }
         drop(state);
         let mut state = self.inner.write().await;
-        if let Some(existing) = state.relations.values().find(|existing| {
-            existing.source_memory_id == relation.source_memory_id
-                && existing.target_memory_id == relation.target_memory_id
-                && existing.relation_type == relation.relation_type
-                && existing.workspace_id == relation.workspace_id
-        }).cloned() {
+        if let Some(existing) = state
+            .relations
+            .values()
+            .find(|existing| {
+                existing.source_memory_id == relation.source_memory_id
+                    && existing.target_memory_id == relation.target_memory_id
+                    && existing.relation_type == relation.relation_type
+                    && existing.workspace_id == relation.workspace_id
+            })
+            .cloned()
+        {
             return Ok(existing);
         }
         state.relations.insert(relation.id, relation.clone());
@@ -773,41 +791,90 @@ impl AdminStore for InMemoryStore {
 
     async fn delete_relation(&self, principal: &Principal, id: Uuid) -> StoreResult<bool> {
         let mut state = self.inner.write().await;
-        let Some(rel) = state.relations.get(&id).cloned() else { return Ok(false); };
-        let ws_ok = state.workspaces.get(&rel.workspace_id).is_some_and(|w| auth::workspace_accessible(principal, w));
-        if !ws_ok { return Err(StoreError::NotFound("relation")); }
+        let Some(rel) = state.relations.get(&id).cloned() else {
+            return Ok(false);
+        };
+        let ws_ok = state
+            .workspaces
+            .get(&rel.workspace_id)
+            .is_some_and(|w| auth::workspace_accessible(principal, w));
+        if !ws_ok {
+            return Err(StoreError::NotFound("relation"));
+        }
         state.relations.remove(&id);
         Ok(true)
     }
 
-    async fn insert_session(&self, principal: &Principal, row: SessionRow) -> StoreResult<SessionRow> {
+    async fn insert_session(
+        &self,
+        principal: &Principal,
+        row: SessionRow,
+    ) -> StoreResult<SessionRow> {
         let mut state = self.inner.write().await;
-        let ws_ok = state.workspaces.get(&row.workspace_id).is_some_and(|w| auth::workspace_accessible(principal, w));
-        if !ws_ok { return Err(StoreError::NotFound("workspace")); }
+        let ws_ok = state
+            .workspaces
+            .get(&row.workspace_id)
+            .is_some_and(|w| auth::workspace_accessible(principal, w));
+        if !ws_ok {
+            return Err(StoreError::NotFound("workspace"));
+        }
         state.sessions.insert(row.id, row.clone());
         Ok(row)
     }
-    async fn end_session(&self, _principal: &Principal, session_id: Uuid) -> StoreResult<SessionRow> {
+    async fn end_session(
+        &self,
+        _principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<SessionRow> {
         let mut state = self.inner.write().await;
-        let s = state.sessions.get_mut(&session_id).ok_or(StoreError::NotFound("session"))?;
+        let s = state
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(StoreError::NotFound("session"))?;
         s.ended_at = Some(Utc::now());
         s.status = "ended".to_string();
         Ok(s.clone())
     }
-    async fn get_session(&self, _principal: &Principal, session_id: Uuid) -> StoreResult<Option<SessionRow>> {
+    async fn get_session(
+        &self,
+        _principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<Option<SessionRow>> {
         Ok(self.inner.read().await.sessions.get(&session_id).cloned())
     }
-    async fn insert_checkpoint(&self, _principal: &Principal, mut row: CheckpointRow) -> StoreResult<CheckpointRow> {
+    async fn insert_checkpoint(
+        &self,
+        _principal: &Principal,
+        mut row: CheckpointRow,
+    ) -> StoreResult<CheckpointRow> {
         let mut state = self.inner.write().await;
-        if !state.sessions.contains_key(&row.session_id) { return Err(StoreError::NotFound("session")); }
-        let next = state.checkpoints.values().filter(|c| c.session_id==row.session_id).map(|c| c.sequence_number).max().unwrap_or(0) + 1;
+        if !state.sessions.contains_key(&row.session_id) {
+            return Err(StoreError::NotFound("session"));
+        }
+        let next = state
+            .checkpoints
+            .values()
+            .filter(|c| c.session_id == row.session_id)
+            .map(|c| c.sequence_number)
+            .max()
+            .unwrap_or(0)
+            + 1;
         row.sequence_number = next;
         state.checkpoints.insert(row.id, row.clone());
         Ok(row)
     }
-    async fn latest_checkpoint(&self, _principal: &Principal, session_id: Uuid) -> StoreResult<Option<CheckpointRow>> {
+    async fn latest_checkpoint(
+        &self,
+        _principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<Option<CheckpointRow>> {
         let state = self.inner.read().await;
-        let mut rows: Vec<_> = state.checkpoints.values().filter(|c| c.session_id==session_id).cloned().collect();
+        let mut rows: Vec<_> = state
+            .checkpoints
+            .values()
+            .filter(|c| c.session_id == session_id)
+            .cloned()
+            .collect();
         rows.sort_by_key(|c| c.sequence_number);
         Ok(rows.into_iter().last())
     }
@@ -860,7 +927,10 @@ impl AdminStore for InMemoryStore {
             return Err(StoreError::NotFound("workspace"));
         }
         let mut state = self.inner.write().await;
-        let entry = state.sync_cursors.entry((node_id, workspace_id)).or_insert(0);
+        let entry = state
+            .sync_cursors
+            .entry((node_id, workspace_id))
+            .or_insert(0);
         if sequence > *entry {
             *entry = sequence;
         }
@@ -912,7 +982,7 @@ impl AdminStore for InMemoryStore {
             }
         }
         relations.retain(|r| r.source_memory_id != r.target_memory_id);
-        relations.sort_by(|a, b| a.id.cmp(&b.id));
+        relations.sort_by_key(|r| r.id);
         let mut deduped: HashMap<(MemoryId, MemoryId, String), MemoryRelation> = HashMap::new();
         for r in relations {
             let key = (
@@ -925,7 +995,7 @@ impl AdminStore for InMemoryStore {
         state.relations = deduped.into_values().map(|r| (r.id, r)).collect();
 
         // Move context items.
-        for (_cid, (_pkg, items)) in state.context_packages.iter_mut() {
+        for (_pkg, items) in state.context_packages.values_mut() {
             for item in items.iter_mut() {
                 if item.memory_id == source_id {
                     item.memory_id = target_id;
@@ -1036,7 +1106,12 @@ impl AdminStore for InMemoryStore {
         if !state.memories.contains_key(&memory_id) {
             return Err(StoreError::NotFound("memory"));
         }
-        let mut out: Vec<_> = state.evidence.values().filter(|e| e.memory_id == memory_id).cloned().collect();
+        let mut out: Vec<_> = state
+            .evidence
+            .values()
+            .filter(|e| e.memory_id == memory_id)
+            .cloned()
+            .collect();
         out.sort_by_key(|e| e.created_at);
         Ok(out)
     }
@@ -1063,7 +1138,12 @@ impl AdminStore for InMemoryStore {
         if !state.memories.contains_key(&memory_id) {
             return Err(StoreError::NotFound("memory"));
         }
-        let mut out: Vec<_> = state.verification_runs.values().filter(|e| e.memory_id == memory_id).cloned().collect();
+        let mut out: Vec<_> = state
+            .verification_runs
+            .values()
+            .filter(|e| e.memory_id == memory_id)
+            .cloned()
+            .collect();
         out.sort_by_key(|e| e.created_at);
         Ok(out)
     }
@@ -1341,17 +1421,36 @@ mod tests {
     #[tokio::test]
     async fn in_memory_merge_memory_moves_relations_and_deletes_source() {
         let (store, workspace_id) = store_with_workspace().await;
-        let source = store.insert_memory(&principal(), candidate(workspace_id)).await.unwrap();
-        let target = store.insert_memory(&principal(), candidate(workspace_id)).await.unwrap();
-        let third = store.insert_memory(&principal(), candidate(workspace_id)).await.unwrap();
+        let source = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let target = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let third = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
         store
             .insert_relation(&principal(), a_relation(workspace_id, source.id, third.id))
             .await
             .unwrap();
-        let merged = store.merge_memory(&principal(), source.id, target.id).await.unwrap();
+        let merged = store
+            .merge_memory(&principal(), source.id, target.id)
+            .await
+            .unwrap();
         assert_eq!(merged.id, target.id);
-        assert!(store.get_memory(&principal(), source.id).await.unwrap().is_none());
-        let rels = store.list_relations(&principal(), Some(workspace_id)).await.unwrap();
+        assert!(store
+            .get_memory(&principal(), source.id)
+            .await
+            .unwrap()
+            .is_none());
+        let rels = store
+            .list_relations(&principal(), Some(workspace_id))
+            .await
+            .unwrap();
         assert_eq!(rels.len(), 1);
         assert_eq!(rels[0].source_memory_id, target.id);
         assert_eq!(rels[0].target_memory_id, third.id);
@@ -1360,13 +1459,56 @@ mod tests {
     #[tokio::test]
     async fn in_memory_merge_workspace_moves_memories_and_deletes_source() {
         let store = InMemoryStore::new();
-        let ws1 = store.insert_workspace(&principal(), WorkspaceRow { id: Uuid::now_v7(), name: "a".into(), organization_id: None, scope: "personal".into(), created_at: Utc::now() }).await.unwrap();
-        let ws2 = store.insert_workspace(&principal(), WorkspaceRow { id: Uuid::now_v7(), name: "b".into(), organization_id: None, scope: "personal".into(), created_at: Utc::now() }).await.unwrap();
-        let mem = store.insert_memory(&principal(), candidate(ws1.id)).await.unwrap();
-        let merged = store.merge_workspace(&principal(), ws1.id, ws2.id).await.unwrap();
+        let ws1 = store
+            .insert_workspace(
+                &principal(),
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: "a".into(),
+                    organization_id: None,
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ws2 = store
+            .insert_workspace(
+                &principal(),
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: "b".into(),
+                    organization_id: None,
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let mem = store
+            .insert_memory(&principal(), candidate(ws1.id))
+            .await
+            .unwrap();
+        let merged = store
+            .merge_workspace(&principal(), ws1.id, ws2.id)
+            .await
+            .unwrap();
         assert_eq!(merged.id, ws2.id);
-        assert!(store.get_memory(&principal(), mem.id).await.unwrap().unwrap().workspace_id == ws2.id);
-        let ws1_after = store.list_workspaces(&principal()).await.unwrap().into_iter().find(|w| w.id == ws1.id);
+        assert!(
+            store
+                .get_memory(&principal(), mem.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .workspace_id
+                == ws2.id
+        );
+        let ws1_after = store
+            .list_workspaces(&principal())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|w| w.id == ws1.id);
         assert!(ws1_after.is_none());
     }
 }

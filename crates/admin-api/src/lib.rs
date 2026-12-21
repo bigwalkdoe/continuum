@@ -119,8 +119,14 @@ impl AdminApiServer {
             .route("/memories/:id/verify-premium", post(verify_memory_premium))
             .route("/memories/:id/activate", post(activate_memory))
             .route("/memories/:id/merge", post(merge_memory))
-            .route("/memories/:id/evidence", post(add_memory_evidence).get(list_memory_evidence))
-            .route("/memories/:id/verification-runs", get(list_verification_runs))
+            .route(
+                "/memories/:id/evidence",
+                post(add_memory_evidence).get(list_memory_evidence),
+            )
+            .route(
+                "/memories/:id/verification-runs",
+                get(list_verification_runs),
+            )
             // Context compiler
             .route("/context", post(compile_context))
             .route("/context/:id", get(get_context))
@@ -132,7 +138,10 @@ impl AdminApiServer {
             .route("/sessions/:id", get(get_session))
             .route("/sessions/:id/end", post(end_session))
             .route("/sessions/:id/checkpoints", post(create_checkpoint))
-            .route("/sessions/:id/checkpoints/latest", get(get_latest_checkpoint))
+            .route(
+                "/sessions/:id/checkpoints/latest",
+                get(get_latest_checkpoint),
+            )
             // Extraction/ingest (Phase E)
             .route("/ingest", post(ingest_memory))
             .route("/graph/contradictions", get(graph_contradictions))
@@ -518,7 +527,9 @@ async fn create_workspace(
                 .into_iter()
                 .find(|w| w.organization_id == org_id && w.name == payload.name && w.scope == scope)
                 .ok_or_else(|| store_error(StoreError::Conflict("duplicate workspace")))?;
-            state.auth.grant_workspace(principal.token_index(), existing.id);
+            state
+                .auth
+                .grant_workspace(principal.token_index(), existing.id);
             return Ok(Json(WorkspaceResponse {
                 id: existing.id.to_string(),
                 name: existing.name,
@@ -758,7 +769,11 @@ async fn verify_memory_premium(
         Err(_) => (true, false),
     };
     accessible_memory(&state, &principal, memory_id).await?;
-    let evidence = state.store.list_memory_evidence(&principal, memory_id).await.map_err(store_error)?;
+    let evidence = state
+        .store
+        .list_memory_evidence(&principal, memory_id)
+        .await
+        .map_err(store_error)?;
     if verified && !force && evidence.is_empty() {
         return Err((StatusCode::CONFLICT, Json(ErrorResponse { error: "cannot verify memory without evidence (pass force=true to mark explicitly unbacked)".to_string() })));
     }
@@ -773,16 +788,30 @@ async fn verify_memory_premium(
             .map_err(|_| bad_request("premium verification failed"))?;
         let score = result.score.value();
         let ok = result.score.is_verified();
-        let _ = state.store.insert_verification_run(&principal, crate::store::VerificationRunRow {
-            id: Uuid::now_v7(),
-            memory_id,
-            verifier_type: "premium".to_string(),
-            result: if ok { "pass".to_string() } else { "soft_fail".to_string() },
-            score: Some(score),
-            explanation: Some(if evidence.is_empty() { "unbacked (forced)".to_string() } else { "evidence-backed".to_string() }),
-            evidence_ids: evidence.iter().map(|e| e.id).collect(),
-            created_at: Utc::now(),
-        }).await;
+        let _ = state
+            .store
+            .insert_verification_run(
+                &principal,
+                crate::store::VerificationRunRow {
+                    id: Uuid::now_v7(),
+                    memory_id,
+                    verifier_type: "premium".to_string(),
+                    result: if ok {
+                        "pass".to_string()
+                    } else {
+                        "soft_fail".to_string()
+                    },
+                    score: Some(score),
+                    explanation: Some(if evidence.is_empty() {
+                        "unbacked (forced)".to_string()
+                    } else {
+                        "evidence-backed".to_string()
+                    }),
+                    evidence_ids: evidence.iter().map(|e| e.id).collect(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
         (Some(score), Some(ok))
     } else {
         (None, None)
@@ -965,7 +994,11 @@ async fn verify_memory(
     // Ownership is checked before the transition so foreign memories 404.
     accessible_memory(&state, &principal, memory_id).await?;
     if verified && !force {
-        let evidence = state.store.list_memory_evidence(&principal, memory_id).await.map_err(store_error)?;
+        let evidence = state
+            .store
+            .list_memory_evidence(&principal, memory_id)
+            .await
+            .map_err(store_error)?;
         if evidence.is_empty() {
             return Err((StatusCode::CONFLICT, Json(ErrorResponse { error: "cannot verify memory without evidence (pass force=true to mark explicitly unbacked)".to_string() })));
         }
@@ -1028,6 +1061,7 @@ async fn compile_context(
         .list_memories_in_workspace(&principal, workspace_id)
         .await
         .map_err(store_error)?;
+    #[allow(clippy::type_complexity)]
     let (ranked, total_token_count, compiler_version): (
         Vec<(MemoryId, i64, Option<f64>, String)>,
         i64,
@@ -1166,12 +1200,25 @@ async fn create_relation(
         relation_type,
         confidence: payload.confidence,
     };
-    let relation = match state.store.insert_relation(&principal, relation.clone()).await {
+    let relation = match state
+        .store
+        .insert_relation(&principal, relation.clone())
+        .await
+    {
         Ok(r) => r,
         Err(StoreError::Conflict("duplicate relation")) => {
             // idempotent fallback
-            let rels = state.store.list_relations(&principal, Some(workspace_id)).await.map_err(store_error)?;
-            rels.into_iter().find(|r| r.source_memory_id==source_memory_id && r.target_memory_id==target_memory_id && r.relation_type.as_str()==relation_type.as_str())
+            let rels = state
+                .store
+                .list_relations(&principal, Some(workspace_id))
+                .await
+                .map_err(store_error)?;
+            rels.into_iter()
+                .find(|r| {
+                    r.source_memory_id == source_memory_id
+                        && r.target_memory_id == target_memory_id
+                        && r.relation_type.as_str() == relation_type.as_str()
+                })
                 .ok_or_else(|| store_error(StoreError::Conflict("duplicate relation")))?
         }
         Err(e) => return Err(store_error(e)),
@@ -1179,7 +1226,11 @@ async fn create_relation(
     let mut resp = relation_response(&relation);
     // Wire contradiction/cycle checks into write path (inspectable warning).
     if let Ok(graph) = load_graph(&state, &principal, workspace_id).await {
-        let mems = state.store.list_memories_in_workspace(&principal, workspace_id).await.unwrap_or_default();
+        let mems = state
+            .store
+            .list_memories_in_workspace(&principal, workspace_id)
+            .await
+            .unwrap_or_default();
         let contradictions = graph.find_contradictions(&mems);
         let cycles = graph.detect_cycles();
         if !contradictions.is_empty() || !cycles.is_empty() {
@@ -1231,8 +1282,21 @@ async fn delete_relation(
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid relation id"))?;
-    let deleted = state.store.delete_relation(&principal, id).await.map_err(store_error)?;
-    if deleted { Ok(StatusCode::NO_CONTENT) } else { Err((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "relation not found".to_string() }))) }
+    let deleted = state
+        .store
+        .delete_relation(&principal, id)
+        .await
+        .map_err(store_error)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "relation not found".to_string(),
+            }),
+        ))
+    }
 }
 
 /// Loads the workspace's relations into a graph engine.
@@ -1549,17 +1613,42 @@ async fn add_memory_evidence(
         id: Uuid::now_v7(),
         memory_id,
         workspace_id: memory.workspace_id,
-        event_id: payload.event_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| bad_request("invalid event_id"))?,
+        event_id: payload
+            .event_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| bad_request("invalid event_id"))?,
         evidence_type: payload.evidence_type,
         evidence_ref: payload.evidence_ref,
         evidence_hash: None,
-        relationship: payload.relationship.unwrap_or_else(|| "supports".to_string()),
+        relationship: payload
+            .relationship
+            .unwrap_or_else(|| "supports".to_string()),
         observed_at: Some(Utc::now()),
-        metadata: payload.metadata.unwrap_or_else(|| serde_json::json!({})).to_string(),
+        metadata: payload
+            .metadata
+            .unwrap_or_else(|| serde_json::json!({}))
+            .to_string(),
         created_at: Utc::now(),
     };
-    let saved = state.store.insert_memory_evidence(&principal, row).await.map_err(store_error)?;
-    Ok((StatusCode::CREATED, Json(EvidenceResponse { id: saved.id.to_string(), memory_id: saved.memory_id.to_string(), workspace_id: saved.workspace_id.to_string(), evidence_type: saved.evidence_type, evidence_ref: saved.evidence_ref, relationship: saved.relationship, created_at: saved.created_at.to_rfc3339() })))
+    let saved = state
+        .store
+        .insert_memory_evidence(&principal, row)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(EvidenceResponse {
+            id: saved.id.to_string(),
+            memory_id: saved.memory_id.to_string(),
+            workspace_id: saved.workspace_id.to_string(),
+            evidence_type: saved.evidence_type,
+            evidence_ref: saved.evidence_ref,
+            relationship: saved.relationship,
+            created_at: saved.created_at.to_rfc3339(),
+        }),
+    ))
 }
 
 async fn list_memory_evidence(
@@ -1569,8 +1658,24 @@ async fn list_memory_evidence(
 ) -> Result<Json<Vec<EvidenceResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
     accessible_memory(&state, &principal, memory_id).await?;
-    let rows = state.store.list_memory_evidence(&principal, memory_id).await.map_err(store_error)?;
-    Ok(Json(rows.into_iter().map(|r| EvidenceResponse { id:r.id.to_string(), memory_id:r.memory_id.to_string(), workspace_id:r.workspace_id.to_string(), evidence_type:r.evidence_type, evidence_ref:r.evidence_ref, relationship:r.relationship, created_at:r.created_at.to_rfc3339() }).collect()))
+    let rows = state
+        .store
+        .list_memory_evidence(&principal, memory_id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| EvidenceResponse {
+                id: r.id.to_string(),
+                memory_id: r.memory_id.to_string(),
+                workspace_id: r.workspace_id.to_string(),
+                evidence_type: r.evidence_type,
+                evidence_ref: r.evidence_ref,
+                relationship: r.relationship,
+                created_at: r.created_at.to_rfc3339(),
+            })
+            .collect(),
+    ))
 }
 
 async fn list_verification_runs(
@@ -1580,63 +1685,252 @@ async fn list_verification_runs(
 ) -> Result<Json<Vec<VerificationRunResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
     accessible_memory(&state, &principal, memory_id).await?;
-    let rows = state.store.list_verification_runs(&principal, memory_id).await.map_err(store_error)?;
-    Ok(Json(rows.into_iter().map(|r| VerificationRunResponse { id:r.id.to_string(), memory_id:r.memory_id.to_string(), verifier_type:r.verifier_type, result:r.result, score:r.score, explanation:r.explanation, created_at:r.created_at.to_rfc3339() }).collect()))
+    let rows = state
+        .store
+        .list_verification_runs(&principal, memory_id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| VerificationRunResponse {
+                id: r.id.to_string(),
+                memory_id: r.memory_id.to_string(),
+                verifier_type: r.verifier_type,
+                result: r.result,
+                score: r.score,
+                explanation: r.explanation,
+                created_at: r.created_at.to_rfc3339(),
+            })
+            .collect(),
+    ))
 }
 
-
 #[derive(Deserialize)]
-struct StartSessionRequest { workspace_id: String, project_id: Option<String>, agent_id: Option<String>, objective: Option<String>, external_session_id: Option<String> }
+struct StartSessionRequest {
+    workspace_id: String,
+    project_id: Option<String>,
+    agent_id: Option<String>,
+    objective: Option<String>,
+    external_session_id: Option<String>,
+}
 #[derive(Serialize)]
-struct SessionResponse { id: String, workspace_id: String, project_id: Option<String>, agent_id: Option<String>, status: String, objective: Option<String>, started_at: String, ended_at: Option<String> }
-fn session_response(r: &crate::store::SessionRow) -> SessionResponse { SessionResponse { id:r.id.to_string(), workspace_id:r.workspace_id.to_string(), project_id:r.project_id.map(|x|x.to_string()), agent_id:r.agent_id.map(|x|x.to_string()), status:r.status.clone(), objective:r.objective.clone(), started_at:r.started_at.to_rfc3339(), ended_at:r.ended_at.map(|x|x.to_rfc3339()) } }
+struct SessionResponse {
+    id: String,
+    workspace_id: String,
+    project_id: Option<String>,
+    agent_id: Option<String>,
+    status: String,
+    objective: Option<String>,
+    started_at: String,
+    ended_at: Option<String>,
+}
+fn session_response(r: &crate::store::SessionRow) -> SessionResponse {
+    SessionResponse {
+        id: r.id.to_string(),
+        workspace_id: r.workspace_id.to_string(),
+        project_id: r.project_id.map(|x| x.to_string()),
+        agent_id: r.agent_id.map(|x| x.to_string()),
+        status: r.status.clone(),
+        objective: r.objective.clone(),
+        started_at: r.started_at.to_rfc3339(),
+        ended_at: r.ended_at.map(|x| x.to_rfc3339()),
+    }
+}
 
-async fn start_session(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Json(payload): Json<StartSessionRequest>) -> Result<(StatusCode, Json<SessionResponse>), (StatusCode, Json<ErrorResponse>)> {
-    let workspace_id = Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+async fn start_session(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Json(payload): Json<StartSessionRequest>,
+) -> Result<(StatusCode, Json<SessionResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
     let _workspaces = workspaces_by_id(&state, &principal).await?;
     workspace_permission(&state, &principal, workspace_id).await?;
-    let row = crate::store::SessionRow { id: Uuid::now_v7(), workspace_id, project_id: payload.project_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| bad_request("invalid project_id"))?, agent_id: payload.agent_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| bad_request("invalid agent_id"))?, external_session_id: payload.external_session_id, status: "active".to_string(), objective: payload.objective, started_at: Utc::now(), ended_at: None };
-    let saved = state.store.insert_session(&principal, row).await.map_err(store_error)?;
+    let row = crate::store::SessionRow {
+        id: Uuid::now_v7(),
+        workspace_id,
+        project_id: payload
+            .project_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| bad_request("invalid project_id"))?,
+        agent_id: payload
+            .agent_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| bad_request("invalid agent_id"))?,
+        external_session_id: payload.external_session_id,
+        status: "active".to_string(),
+        objective: payload.objective,
+        started_at: Utc::now(),
+        ended_at: None,
+    };
+    let saved = state
+        .store
+        .insert_session(&principal, row)
+        .await
+        .map_err(store_error)?;
     Ok((StatusCode::CREATED, Json(session_response(&saved))))
 }
 
-async fn end_session(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+async fn end_session(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
     let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
-    let saved = state.store.end_session(&principal, id).await.map_err(store_error)?;
+    let saved = state
+        .store
+        .end_session(&principal, id)
+        .await
+        .map_err(store_error)?;
     Ok(Json(session_response(&saved)))
 }
 
-async fn get_session(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+async fn get_session(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
     let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
-    let row = state.store.get_session(&principal, id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
+    let row = state
+        .store
+        .get_session(&principal, id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "session not found".to_string(),
+                }),
+            )
+        })?;
     Ok(Json(session_response(&row)))
 }
 
 #[derive(Deserialize)]
-struct CreateCheckpointRequest { summary: Option<String>, project_state: Option<serde_json::Value>, task_state: Option<serde_json::Value>, context_package_id: Option<String>, source_event_cursor: Option<i64> }
+struct CreateCheckpointRequest {
+    summary: Option<String>,
+    project_state: Option<serde_json::Value>,
+    task_state: Option<serde_json::Value>,
+    context_package_id: Option<String>,
+    source_event_cursor: Option<i64>,
+}
 #[derive(Serialize)]
-struct CheckpointResponse { id: String, session_id: String, sequence_number: i64, summary: Option<String>, project_state: serde_json::Value, task_state: serde_json::Value, source_event_cursor: Option<i64>, created_at: String }
-fn checkpoint_response(r: &crate::store::CheckpointRow) -> CheckpointResponse { CheckpointResponse { id:r.id.to_string(), session_id:r.session_id.to_string(), sequence_number:r.sequence_number, summary:r.summary.clone(), project_state: serde_json::from_str(&r.project_state).unwrap_or(serde_json::json!({})), task_state: serde_json::from_str(&r.task_state).unwrap_or(serde_json::json!({})), source_event_cursor:r.source_event_cursor, created_at:r.created_at.to_rfc3339() } }
+struct CheckpointResponse {
+    id: String,
+    session_id: String,
+    sequence_number: i64,
+    summary: Option<String>,
+    project_state: serde_json::Value,
+    task_state: serde_json::Value,
+    source_event_cursor: Option<i64>,
+    created_at: String,
+}
+fn checkpoint_response(r: &crate::store::CheckpointRow) -> CheckpointResponse {
+    CheckpointResponse {
+        id: r.id.to_string(),
+        session_id: r.session_id.to_string(),
+        sequence_number: r.sequence_number,
+        summary: r.summary.clone(),
+        project_state: serde_json::from_str(&r.project_state).unwrap_or(serde_json::json!({})),
+        task_state: serde_json::from_str(&r.task_state).unwrap_or(serde_json::json!({})),
+        source_event_cursor: r.source_event_cursor,
+        created_at: r.created_at.to_rfc3339(),
+    }
+}
 
-async fn create_checkpoint(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>, Json(payload): Json<CreateCheckpointRequest>) -> Result<(StatusCode, Json<CheckpointResponse>), (StatusCode, Json<ErrorResponse>)> {
+async fn create_checkpoint(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+    Json(payload): Json<CreateCheckpointRequest>,
+) -> Result<(StatusCode, Json<CheckpointResponse>), (StatusCode, Json<ErrorResponse>)> {
     let session_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
-    state.store.get_session(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
+    state
+        .store
+        .get_session(&principal, session_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "session not found".to_string(),
+                }),
+            )
+        })?;
     let project_state = payload.project_state.unwrap_or(serde_json::json!({}));
     // embed context_package_id in project_state for resume linkage
     let mut ps = project_state.clone();
-    if let Some(cp) = &payload.context_package_id { if let Some(obj)=ps.as_object_mut() { obj.insert("context_package_id".into(), serde_json::json!(cp)); } }
+    if let Some(cp) = &payload.context_package_id {
+        if let Some(obj) = ps.as_object_mut() {
+            obj.insert("context_package_id".into(), serde_json::json!(cp));
+        }
+    }
     let checksum = format!("{:016x}", {
-        use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); ps.to_string().hash(&mut h); h.finish()
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ps.to_string().hash(&mut h);
+        h.finish()
     });
-    let row = crate::store::CheckpointRow { id: Uuid::now_v7(), session_id, sequence_number: 0, project_state: ps.to_string(), task_state: payload.task_state.unwrap_or(serde_json::json!({})).to_string(), summary: payload.summary, source_event_cursor: payload.source_event_cursor, checksum, created_at: Utc::now() };
-    let saved = state.store.insert_checkpoint(&principal, row).await.map_err(store_error)?;
+    let row = crate::store::CheckpointRow {
+        id: Uuid::now_v7(),
+        session_id,
+        sequence_number: 0,
+        project_state: ps.to_string(),
+        task_state: payload
+            .task_state
+            .unwrap_or(serde_json::json!({}))
+            .to_string(),
+        summary: payload.summary,
+        source_event_cursor: payload.source_event_cursor,
+        checksum,
+        created_at: Utc::now(),
+    };
+    let saved = state
+        .store
+        .insert_checkpoint(&principal, row)
+        .await
+        .map_err(store_error)?;
     Ok((StatusCode::CREATED, Json(checkpoint_response(&saved))))
 }
 
-async fn get_latest_checkpoint(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>) -> Result<Json<CheckpointResponse>, (StatusCode, Json<ErrorResponse>)> {
+async fn get_latest_checkpoint(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<CheckpointResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
-    state.store.get_session(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
-    let row = state.store.latest_checkpoint(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"checkpoint not found".to_string()})))?;
+    state
+        .store
+        .get_session(&principal, session_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "session not found".to_string(),
+                }),
+            )
+        })?;
+    let row = state
+        .store
+        .latest_checkpoint(&principal, session_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "checkpoint not found".to_string(),
+                }),
+            )
+        })?;
     Ok(Json(checkpoint_response(&row)))
 }
 
@@ -1722,12 +2016,7 @@ async fn ack_sync(
     workspace_permission(&state, &principal, workspace_id).await?;
     let acknowledged = state
         .store
-        .ack_sync(
-            &principal,
-            node_id,
-            workspace_id,
-            payload.sequence_number,
-        )
+        .ack_sync(&principal, node_id, workspace_id, payload.sequence_number)
         .await
         .map_err(store_error)?;
     Ok(Json(SyncCursorResponse {
@@ -1738,34 +2027,80 @@ async fn ack_sync(
 }
 
 #[derive(Deserialize)]
-struct IngestRequest { workspace_id: String, memory_type: String, title: String, content: String, source_ref: Option<String>, project_id: Option<String> }
+struct IngestRequest {
+    workspace_id: String,
+    memory_type: String,
+    title: String,
+    content: String,
+    source_ref: Option<String>,
+    project_id: Option<String>,
+}
 #[derive(Serialize)]
-struct IngestResponse { memory: MemoryResponse, idempotent: bool, source_event_id: Option<String> }
+struct IngestResponse {
+    memory: MemoryResponse,
+    idempotent: bool,
+    source_event_id: Option<String>,
+}
 
-async fn ingest_memory(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Json(payload): Json<IngestRequest>) -> Result<(StatusCode, Json<IngestResponse>), (StatusCode, Json<ErrorResponse>)> {
-    let workspace_id = Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+async fn ingest_memory(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Json(payload): Json<IngestRequest>,
+) -> Result<(StatusCode, Json<IngestResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
     let _workspaces = workspaces_by_id(&state, &principal).await?;
     workspace_permission(&state, &principal, workspace_id).await?;
     let normalized_title = payload.title.trim().to_string();
     let normalized_content = payload.content.trim().to_string();
-    if normalized_title.is_empty() || normalized_content.is_empty() { return Err(bad_request("title/content required")); }
-    let project_id = match payload.project_id.as_deref() { Some(p) => Some(Uuid::parse_str(p).map_err(|_| bad_request("invalid project_id"))?), None => None };
-    let mut memory = Memory::new_candidate(Uuid::now_v7(), workspace_id, project_id, payload.memory_type.clone(), normalized_title, normalized_content);
+    if normalized_title.is_empty() || normalized_content.is_empty() {
+        return Err(bad_request("title/content required"));
+    }
+    let project_id = match payload.project_id.as_deref() {
+        Some(p) => Some(Uuid::parse_str(p).map_err(|_| bad_request("invalid project_id"))?),
+        None => None,
+    };
+    let mut memory = Memory::new_candidate(
+        Uuid::now_v7(),
+        workspace_id,
+        project_id,
+        payload.memory_type.clone(),
+        normalized_title,
+        normalized_content,
+    );
     memory.authority = "ingest_api".into();
-    memory.metadata = serde_json::json!({"source":"ingest","source_ref": payload.source_ref}).to_string();
+    memory.metadata =
+        serde_json::json!({"source":"ingest","source_ref": payload.source_ref}).to_string();
     // idempotent by natural key via existing insert_memory conflict->lookup behavior
     let saved = match state.store.insert_memory(&principal, memory.clone()).await {
         Ok(m) => (m, false),
         Err(StoreError::Conflict("duplicate memory")) => {
             // lookup existing by list + match
-            let mems = state.store.list_memories_in_workspace(&principal, workspace_id).await.map_err(store_error)?;
-            let found = mems.into_iter().find(|m| m.memory_type==memory.memory_type && m.title==memory.title && m.content==memory.content)
+            let mems = state
+                .store
+                .list_memories_in_workspace(&principal, workspace_id)
+                .await
+                .map_err(store_error)?;
+            let found = mems
+                .into_iter()
+                .find(|m| {
+                    m.memory_type == memory.memory_type
+                        && m.title == memory.title
+                        && m.content == memory.content
+                })
                 .ok_or_else(|| store_error(StoreError::Conflict("duplicate memory")))?;
             (found, true)
         }
         Err(e) => return Err(store_error(e)),
     };
-    Ok((StatusCode::OK, Json(IngestResponse { source_event_id: saved.0.source_event_id.map(|x| x.to_string()), memory: memory_response(&saved.0), idempotent: saved.1 })))
+    Ok((
+        StatusCode::OK,
+        Json(IngestResponse {
+            source_event_id: saved.0.source_event_id.map(|x| x.to_string()),
+            memory: memory_response(&saved.0),
+            idempotent: saved.1,
+        }),
+    ))
 }
 #[cfg(test)]
 mod tests {
@@ -2401,7 +2736,9 @@ mod tests {
             .method("POST")
             .uri(format!("/memories/{}/evidence", mem_id))
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"evidence_type":"manual","evidence_ref":"test"}"#))
+            .body(Body::from(
+                r#"{"evidence_type":"manual","evidence_ref":"test"}"#,
+            ))
             .unwrap();
         let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
@@ -2591,7 +2928,9 @@ mod tests {
             .method("POST")
             .uri(format!("/memories/{}/evidence", mem_id))
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"evidence_type":"manual","evidence_ref":"t"}"#))
+            .body(Body::from(
+                r#"{"evidence_type":"manual","evidence_ref":"t"}"#,
+            ))
             .unwrap();
         let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);

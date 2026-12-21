@@ -111,6 +111,7 @@ async fn begin_tenant_tx<'a>(
     Ok(tx)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: Uuid,
@@ -143,10 +144,10 @@ async fn record_audit(
 /// Local producer node id used to tag sync outbox entries. Must match the
 /// literal used in db/migrations/004_sync_layer.sql.
 fn local_sync_node() -> Uuid {
-    Uuid::parse_str("00000000-0000-4000-8000-000000000001")
-        .expect("valid local sync node uuid")
+    Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("valid local sync node uuid")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_memory_event(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: Uuid,
@@ -416,8 +417,29 @@ impl AdminStore for PostgresStore {
         .bind(row.created_at)
         .fetch_one(&mut *tx)
         .await?;
-        let event_id = record_memory_event(&mut tx, workspace_id, Some(id), None, "project.created", "admin_api", Some(&id.to_string()), serde_json::json!({"project_id": id.to_string(), "name": name})).await?;
-        record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "project.create", "project", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
+        let event_id = record_memory_event(
+            &mut tx,
+            workspace_id,
+            Some(id),
+            None,
+            "project.created",
+            "admin_api",
+            Some(&id.to_string()),
+            serde_json::json!({"project_id": id.to_string(), "name": name}),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "project.create",
+            "project",
+            Some(id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string()}),
+        )
+        .await?;
         tx.commit().await?;
         Ok(ProjectRow {
             id,
@@ -475,8 +497,29 @@ impl AdminStore for PostgresStore {
             .bind(row.created_at)
             .fetch_one(&mut *tx)
             .await?;
-        let event_id = record_memory_event(&mut tx, workspace_id, None, Some(id), "agent.created", "admin_api", Some(&id.to_string()), serde_json::json!({"agent_id": id.to_string(), "name": name, "adapter": adapter})).await?;
-        record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "agent.create", "agent", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
+        let event_id = record_memory_event(
+            &mut tx,
+            workspace_id,
+            None,
+            Some(id),
+            "agent.created",
+            "admin_api",
+            Some(&id.to_string()),
+            serde_json::json!({"agent_id": id.to_string(), "name": name, "adapter": adapter}),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "agent.create",
+            "agent",
+            Some(id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string()}),
+        )
+        .await?;
         tx.commit().await?;
         Ok(AgentRow {
             id,
@@ -632,14 +675,8 @@ impl AdminStore for PostgresStore {
                     .bind(event_id)
                     .execute(&mut *tx)
                     .await?;
-                record_memory_version(
-                    &mut tx,
-                    memory.id,
-                    &memory.content,
-                    "admin_api",
-                    "create",
-                )
-                .await?;
+                record_memory_version(&mut tx, memory.id, &memory.content, "admin_api", "create")
+                    .await?;
                 record_audit(
                     &mut tx,
                     memory.workspace_id,
@@ -825,7 +862,18 @@ impl AdminStore for PostgresStore {
             .await?;
         }
         let event_id = record_memory_event(&mut tx, package.workspace_id, None, None, "context.compiled", "admin_api", Some(&package.id.to_string()), serde_json::json!({"context_package_id": package.id.to_string(), "item_count": items.len(), "compiler_version": package.compiler_version})).await?;
-        record_audit(&mut tx, package.workspace_id, "api_token", Some(&principal.token_index().to_string()), "context.compile", "context_package", Some(package.id), "success", serde_json::json!({"event_id": event_id.to_string(), "item_count": items.len()})).await?;
+        record_audit(
+            &mut tx,
+            package.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "context.compile",
+            "context_package",
+            Some(package.id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string(), "item_count": items.len()}),
+        )
+        .await?;
         tx.commit().await?;
         Ok((package, items))
     }
@@ -941,11 +989,36 @@ impl AdminStore for PostgresStore {
         .fetch_one(&mut *tx)
         .await;
         match result {
-            Ok((id, workspace_id, source_memory_id, target_memory_id, relation_type, confidence)) => {
+            Ok((
+                id,
+                workspace_id,
+                source_memory_id,
+                target_memory_id,
+                relation_type,
+                confidence,
+            )) => {
                 let event_id = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type})).await?;
-                record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "relation.create", "memory_relation", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
+                record_audit(
+                    &mut tx,
+                    workspace_id,
+                    "api_token",
+                    Some(&principal.token_index().to_string()),
+                    "relation.create",
+                    "memory_relation",
+                    Some(id),
+                    "success",
+                    serde_json::json!({"event_id": event_id.to_string()}),
+                )
+                .await?;
                 tx.commit().await?;
-                Ok(MemoryRelation { id, workspace_id, source_memory_id, target_memory_id, relation_type: parse_relation_type(&relation_type)?, confidence })
+                Ok(MemoryRelation {
+                    id,
+                    workspace_id,
+                    source_memory_id,
+                    target_memory_id,
+                    relation_type: parse_relation_type(&relation_type)?,
+                    confidence,
+                })
             }
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
                 tx.commit().await?;
@@ -955,7 +1028,10 @@ impl AdminStore for PostgresStore {
                 tx.commit().await?;
                 Err(StoreError::NotFound("memory"))
             }
-            Err(error) => { tx.commit().await?; Err(error.into()) }
+            Err(error) => {
+                tx.commit().await?;
+                Err(error.into())
+            }
         }
     }
 
@@ -1012,10 +1088,31 @@ impl AdminStore for PostgresStore {
 
     async fn delete_relation(&self, principal: &Principal, id: Uuid) -> StoreResult<bool> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query_as::<_, (Uuid,)>("SELECT workspace_id FROM memory_relations WHERE id=$1").bind(id).fetch_optional(&mut *tx).await?;
-        let Some((workspace_id,)) = row else { tx.commit().await?; return Ok(false); };
-        sqlx::query("DELETE FROM memory_relations WHERE id=$1").bind(id).execute(&mut *tx).await?;
-        record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "relation.delete", "memory_relation", Some(id), "success", serde_json::json!({})).await?;
+        let row =
+            sqlx::query_as::<_, (Uuid,)>("SELECT workspace_id FROM memory_relations WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((workspace_id,)) = row else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        sqlx::query("DELETE FROM memory_relations WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        record_audit(
+            &mut tx,
+            workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "relation.delete",
+            "memory_relation",
+            Some(id),
+            "success",
+            serde_json::json!({}),
+        )
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1055,16 +1152,20 @@ impl AdminStore for PostgresStore {
         }
 
         // Move relations (drop duplicates/self-links).
-        sqlx::query("UPDATE memory_relations SET source_memory_id = $1 WHERE source_memory_id = $2")
-            .bind(target_id)
-            .bind(source_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE memory_relations SET target_memory_id = $1 WHERE target_memory_id = $2")
-            .bind(target_id)
-            .bind(source_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE memory_relations SET source_memory_id = $1 WHERE source_memory_id = $2",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE memory_relations SET target_memory_id = $1 WHERE target_memory_id = $2",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM memory_relations WHERE source_memory_id = target_memory_id")
             .execute(&mut *tx)
             .await?;
@@ -1165,23 +1266,24 @@ impl AdminStore for PostgresStore {
             .await?;
             tx.commit().await?;
             return row
-                .map(|(id, organization_id, name, scope, created_at)| WorkspaceRow {
-                    id,
-                    organization_id,
-                    name,
-                    scope,
-                    created_at,
-                })
+                .map(
+                    |(id, organization_id, name, scope, created_at)| WorkspaceRow {
+                        id,
+                        organization_id,
+                        name,
+                        scope,
+                        created_at,
+                    },
+                )
                 .ok_or(StoreError::NotFound("workspace"));
         }
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workspaces WHERE id = $1 OR id = $2",
-        )
-        .bind(source_id)
-        .bind(target_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE id = $1 OR id = $2")
+                .bind(source_id)
+                .bind(target_id)
+                .fetch_one(&mut *tx)
+                .await?;
         if count != 2 {
             return Err(StoreError::NotFound("workspace"));
         }
@@ -1343,9 +1445,32 @@ impl AdminStore for PostgresStore {
         .bind(&row.evidence_type).bind(&row.evidence_ref).bind(&row.evidence_hash)
         .bind(&row.relationship).bind(row.observed_at).bind(&row.metadata).bind(row.created_at)
         .fetch_one(&mut *tx).await?;
-        record_audit(&mut tx, inserted.2, "api_token", Some(&principal.token_index().to_string()), "memory_evidence.create", "memory_evidence", Some(inserted.0), "success", serde_json::json!({"memory_id": inserted.1.to_string()})).await?;
+        record_audit(
+            &mut tx,
+            inserted.2,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "memory_evidence.create",
+            "memory_evidence",
+            Some(inserted.0),
+            "success",
+            serde_json::json!({"memory_id": inserted.1.to_string()}),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(crate::store::MemoryEvidenceRow { id: inserted.0, memory_id: inserted.1, workspace_id: inserted.2, event_id: inserted.3, evidence_type: inserted.4, evidence_ref: inserted.5, evidence_hash: inserted.6, relationship: inserted.7, observed_at: inserted.8, metadata: inserted.9, created_at: inserted.10 })
+        Ok(crate::store::MemoryEvidenceRow {
+            id: inserted.0,
+            memory_id: inserted.1,
+            workspace_id: inserted.2,
+            event_id: inserted.3,
+            evidence_type: inserted.4,
+            evidence_ref: inserted.5,
+            evidence_hash: inserted.6,
+            relationship: inserted.7,
+            observed_at: inserted.8,
+            metadata: inserted.9,
+            created_at: inserted.10,
+        })
     }
 
     async fn list_memory_evidence(
@@ -1358,7 +1483,22 @@ impl AdminStore for PostgresStore {
             "SELECT id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata::text, created_at FROM memory_evidence WHERE memory_id = $1 ORDER BY created_at"
         ).bind(memory_id).fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        Ok(rows.into_iter().map(|r| crate::store::MemoryEvidenceRow { id:r.0, memory_id:r.1, workspace_id:r.2, event_id:r.3, evidence_type:r.4, evidence_ref:r.5, evidence_hash:r.6, relationship:r.7, observed_at:r.8, metadata:r.9, created_at:r.10 }).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::store::MemoryEvidenceRow {
+                id: r.0,
+                memory_id: r.1,
+                workspace_id: r.2,
+                event_id: r.3,
+                evidence_type: r.4,
+                evidence_ref: r.5,
+                evidence_hash: r.6,
+                relationship: r.7,
+                observed_at: r.8,
+                metadata: r.9,
+                created_at: r.10,
+            })
+            .collect())
     }
 
     async fn insert_verification_run(
@@ -1376,12 +1516,35 @@ impl AdminStore for PostgresStore {
         .bind(row.score).bind(&row.explanation).bind(&row.evidence_ids).bind(row.created_at)
         .fetch_one(&mut *tx).await?;
         // audit log scoped via memory workspace lookup
-        let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM memories WHERE id=$1").bind(inserted.1).fetch_optional(&mut *tx).await?;
+        let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM memories WHERE id=$1")
+            .bind(inserted.1)
+            .fetch_optional(&mut *tx)
+            .await?;
         if let Some(ws) = ws {
-            record_audit(&mut tx, ws, "api_token", Some(&principal.token_index().to_string()), "verification_run.create", "verification_run", Some(inserted.0), "success", serde_json::json!({"memory_id": inserted.1.to_string(), "result": inserted.3})).await?;
+            record_audit(
+                &mut tx,
+                ws,
+                "api_token",
+                Some(&principal.token_index().to_string()),
+                "verification_run.create",
+                "verification_run",
+                Some(inserted.0),
+                "success",
+                serde_json::json!({"memory_id": inserted.1.to_string(), "result": inserted.3}),
+            )
+            .await?;
         }
         tx.commit().await?;
-        Ok(crate::store::VerificationRunRow { id: inserted.0, memory_id: inserted.1, verifier_type: inserted.2, result: inserted.3, score: inserted.4, explanation: inserted.5, evidence_ids: inserted.6, created_at: inserted.7 })
+        Ok(crate::store::VerificationRunRow {
+            id: inserted.0,
+            memory_id: inserted.1,
+            verifier_type: inserted.2,
+            result: inserted.3,
+            score: inserted.4,
+            explanation: inserted.5,
+            evidence_ids: inserted.6,
+            created_at: inserted.7,
+        })
     }
 
     async fn list_verification_runs(
@@ -1394,10 +1557,26 @@ impl AdminStore for PostgresStore {
             "SELECT id, memory_id, verifier_type, result, score::float8, explanation, evidence_ids, created_at FROM verification_runs WHERE memory_id=$1 ORDER BY created_at"
         ).bind(memory_id).fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        Ok(rows.into_iter().map(|r| crate::store::VerificationRunRow { id:r.0, memory_id:r.1, verifier_type:r.2, result:r.3, score:r.4, explanation:r.5, evidence_ids:r.6, created_at:r.7 }).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::store::VerificationRunRow {
+                id: r.0,
+                memory_id: r.1,
+                verifier_type: r.2,
+                result: r.3,
+                score: r.4,
+                explanation: r.5,
+                evidence_ids: r.6,
+                created_at: r.7,
+            })
+            .collect())
     }
 
-    async fn insert_session(&self, principal: &Principal, row: crate::store::SessionRow) -> StoreResult<crate::store::SessionRow> {
+    async fn insert_session(
+        &self,
+        principal: &Principal,
+        row: crate::store::SessionRow,
+    ) -> StoreResult<crate::store::SessionRow> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let r = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
             "INSERT INTO sessions (id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at)
@@ -1405,49 +1584,156 @@ impl AdminStore for PostgresStore {
              RETURNING id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at"
         ).bind(row.id).bind(row.workspace_id).bind(row.project_id).bind(row.agent_id).bind(&row.external_session_id).bind(&row.status).bind(&row.objective).bind(row.started_at).bind(row.ended_at)
         .fetch_one(&mut *tx).await?;
-        record_audit(&mut tx, r.1, "api_token", Some(&principal.token_index().to_string()), "session.start", "session", Some(r.0), "success", serde_json::json!({})).await?;
+        record_audit(
+            &mut tx,
+            r.1,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "session.start",
+            "session",
+            Some(r.0),
+            "success",
+            serde_json::json!({}),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(crate::store::SessionRow { id:r.0, workspace_id:r.1, project_id:r.2, agent_id:r.3, external_session_id:r.4, status:r.5, objective:r.6, started_at:r.7, ended_at:r.8 })
+        Ok(crate::store::SessionRow {
+            id: r.0,
+            workspace_id: r.1,
+            project_id: r.2,
+            agent_id: r.3,
+            external_session_id: r.4,
+            status: r.5,
+            objective: r.6,
+            started_at: r.7,
+            ended_at: r.8,
+        })
     }
-    async fn end_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<crate::store::SessionRow> {
+    async fn end_session(
+        &self,
+        principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<crate::store::SessionRow> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let r = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
             "UPDATE sessions SET ended_at = now(), status='ended' WHERE id=$1 RETURNING id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at"
         ).bind(session_id).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound("session"))?;
-        record_audit(&mut tx, r.1, "api_token", Some(&principal.token_index().to_string()), "session.end", "session", Some(r.0), "success", serde_json::json!({})).await?;
+        record_audit(
+            &mut tx,
+            r.1,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "session.end",
+            "session",
+            Some(r.0),
+            "success",
+            serde_json::json!({}),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(crate::store::SessionRow { id:r.0, workspace_id:r.1, project_id:r.2, agent_id:r.3, external_session_id:r.4, status:r.5, objective:r.6, started_at:r.7, ended_at:r.8 })
+        Ok(crate::store::SessionRow {
+            id: r.0,
+            workspace_id: r.1,
+            project_id: r.2,
+            agent_id: r.3,
+            external_session_id: r.4,
+            status: r.5,
+            objective: r.6,
+            started_at: r.7,
+            ended_at: r.8,
+        })
     }
-    async fn get_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<crate::store::SessionRow>> {
+    async fn get_session(
+        &self,
+        principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<Option<crate::store::SessionRow>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let r = sqlx::query_as::<_, (Uuid, Uuid, Option<Uuid>, Option<Uuid>, Option<String>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>)>(
             "SELECT id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at FROM sessions WHERE id=$1"
         ).bind(session_id).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
-        Ok(r.map(|r| crate::store::SessionRow { id:r.0, workspace_id:r.1, project_id:r.2, agent_id:r.3, external_session_id:r.4, status:r.5, objective:r.6, started_at:r.7, ended_at:r.8 }))
+        Ok(r.map(|r| crate::store::SessionRow {
+            id: r.0,
+            workspace_id: r.1,
+            project_id: r.2,
+            agent_id: r.3,
+            external_session_id: r.4,
+            status: r.5,
+            objective: r.6,
+            started_at: r.7,
+            ended_at: r.8,
+        }))
     }
-    async fn insert_checkpoint(&self, principal: &Principal, row: crate::store::CheckpointRow) -> StoreResult<crate::store::CheckpointRow> {
+    async fn insert_checkpoint(
+        &self,
+        principal: &Principal,
+        row: crate::store::CheckpointRow,
+    ) -> StoreResult<crate::store::CheckpointRow> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let next_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence_number),0)+1 FROM checkpoints WHERE session_id=$1").bind(row.session_id).fetch_one(&mut *tx).await?;
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_number),0)+1 FROM checkpoints WHERE session_id=$1",
+        )
+        .bind(row.session_id)
+        .fetch_one(&mut *tx)
+        .await?;
         let r = sqlx::query_as::<_, (Uuid, Uuid, i64, String, String, Option<String>, Option<i64>, String, DateTime<Utc>)>(
             "INSERT INTO checkpoints (id, session_id, sequence_number, project_state, task_state, summary, source_event_cursor, checksum, created_at)
              VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9) RETURNING id, session_id, sequence_number, project_state::text, task_state::text, summary, source_event_cursor, checksum, created_at"
         ).bind(row.id).bind(row.session_id).bind(next_seq).bind(&row.project_state).bind(&row.task_state).bind(&row.summary).bind(row.source_event_cursor).bind(&row.checksum).bind(row.created_at)
         .fetch_one(&mut *tx).await?;
-        let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1").bind(r.1).fetch_optional(&mut *tx).await?;
+        let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")
+            .bind(r.1)
+            .fetch_optional(&mut *tx)
+            .await?;
         if let Some(ws) = ws {
-            record_audit(&mut tx, ws, "api_token", Some(&principal.token_index().to_string()), "checkpoint.create", "checkpoint", Some(r.0), "success", serde_json::json!({"session_id": r.1.to_string()})).await?;
+            record_audit(
+                &mut tx,
+                ws,
+                "api_token",
+                Some(&principal.token_index().to_string()),
+                "checkpoint.create",
+                "checkpoint",
+                Some(r.0),
+                "success",
+                serde_json::json!({"session_id": r.1.to_string()}),
+            )
+            .await?;
         }
         tx.commit().await?;
-        Ok(crate::store::CheckpointRow { id:r.0, session_id:r.1, sequence_number:r.2, project_state:r.3, task_state:r.4, summary:r.5, source_event_cursor:r.6, checksum:r.7, created_at:r.8 })
+        Ok(crate::store::CheckpointRow {
+            id: r.0,
+            session_id: r.1,
+            sequence_number: r.2,
+            project_state: r.3,
+            task_state: r.4,
+            summary: r.5,
+            source_event_cursor: r.6,
+            checksum: r.7,
+            created_at: r.8,
+        })
     }
-    async fn latest_checkpoint(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<crate::store::CheckpointRow>> {
+    async fn latest_checkpoint(
+        &self,
+        principal: &Principal,
+        session_id: Uuid,
+    ) -> StoreResult<Option<crate::store::CheckpointRow>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let r = sqlx::query_as::<_, (Uuid, Uuid, i64, String, String, Option<String>, Option<i64>, String, DateTime<Utc>)>(
             "SELECT id, session_id, sequence_number, project_state::text, task_state::text, summary, source_event_cursor, checksum, created_at FROM checkpoints WHERE session_id=$1 ORDER BY sequence_number DESC LIMIT 1"
         ).bind(session_id).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
-        Ok(r.map(|r| crate::store::CheckpointRow { id:r.0, session_id:r.1, sequence_number:r.2, project_state:r.3, task_state:r.4, summary:r.5, source_event_cursor:r.6, checksum:r.7, created_at:r.8 }))
+        Ok(r.map(|r| crate::store::CheckpointRow {
+            id: r.0,
+            session_id: r.1,
+            sequence_number: r.2,
+            project_state: r.3,
+            task_state: r.4,
+            summary: r.5,
+            source_event_cursor: r.6,
+            checksum: r.7,
+            created_at: r.8,
+        }))
     }
 
     async fn list_sync_outbox(
@@ -1502,11 +1788,10 @@ impl AdminStore for PostgresStore {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Verify the workspace is visible under this principal's scope before
         // touching the cursor (RLS enforces this on sync_cursors as well).
-        let visible: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
-                .bind(workspace_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let visible: Option<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let visible = visible.ok_or(StoreError::NotFound("workspace"))?;
         let _ = visible;
         let new_seq: i64 = sqlx::query_scalar(
@@ -1628,7 +1913,11 @@ mod tests {
             Ok(url) => url,
             Err(_) => {
                 let url = std::env::var("DATABASE_URL").ok()?;
-                if std::env::var("CONTINUUM_ALLOW_SHARED_DB_TESTS").ok().as_deref() != Some("1") {
+                if std::env::var("CONTINUUM_ALLOW_SHARED_DB_TESTS")
+                    .ok()
+                    .as_deref()
+                    != Some("1")
+                {
                     eprintln!(
                         "skipping: refusing to run DB integration tests against DATABASE_URL; \
                          set CONTINUUM_TEST_DATABASE_URL or CONTINUUM_ALLOW_SHARED_DB_TESTS=1"
@@ -1765,7 +2054,9 @@ mod tests {
         );
         memory.authority = "admin_api".into();
         // Mark test rows so shared-DB audit/cleanup can identify them deterministically.
-        memory.metadata = serde_json::json!({"is_test": true, "source": "continuum-admin-api-postgres-test"}).to_string();
+        memory.metadata =
+            serde_json::json!({"is_test": true, "source": "continuum-admin-api-postgres-test"})
+                .to_string();
         memory
     }
 
@@ -2299,10 +2590,7 @@ mod tests {
             id: Uuid::now_v7(),
             ..relation
         };
-        let existing = store
-            .insert_relation(&principal, duplicate)
-            .await
-            .unwrap();
+        let existing = store.insert_relation(&principal, duplicate).await.unwrap();
         assert_eq!(existing.id, relation.id);
     }
 
@@ -2428,117 +2716,293 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_mutations_emit_events_audit_and_versions() {
-        let Some((store, _guard)) = test_store().await else { eprintln!("skipping: DATABASE_URL not set"); return; };
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
         let principal = wildcard_principal();
         let ws = a_workspace(&store, &principal).await;
         let memory = a_stored_memory(&store, &principal).await;
-        let accepted = store.transition_memory(&principal, memory.id, MemoryTransition::Accept).await.unwrap();
-        let verified = store.transition_memory(&principal, accepted.id, MemoryTransition::Verify(true)).await.unwrap();
-        let _active = store.transition_memory(&principal, verified.id, MemoryTransition::Activate).await.unwrap();
+        let accepted = store
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        let verified = store
+            .transition_memory(&principal, accepted.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        let _active = store
+            .transition_memory(&principal, verified.id, MemoryTransition::Activate)
+            .await
+            .unwrap();
 
         let mut tx = store.pool.begin().await.unwrap();
-        sqlx::query("SELECT set_config('app.all_workspaces','true',true)").execute(&mut *tx).await.unwrap();
-        sqlx::query("SELECT set_config('app.all_orgs','true',true)").execute(&mut *tx).await.unwrap();
-        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE source_ref=$1")
-            .bind(memory.id.to_string()).fetch_one(&mut *tx).await.unwrap();
-        let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE resource_id=$1")
-            .bind(memory.id).fetch_one(&mut *tx).await.unwrap();
-        let version_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_versions WHERE memory_id=$1")
-            .bind(memory.id).fetch_one(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let event_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE source_ref=$1")
+                .bind(memory.id.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let audit_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE resource_id=$1")
+                .bind(memory.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let version_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_versions WHERE memory_id=$1")
+                .bind(memory.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
         tx.rollback().await.unwrap();
 
-        assert!(event_count >= 4, "expected create+accept+verify+activate events, got {event_count}");
-        assert!(audit_count >= 4, "expected create+accept+verify+activate audit rows, got {audit_count}");
-        assert!(version_count >= 4, "expected version per mutation, got {version_count}");
+        assert!(
+            event_count >= 4,
+            "expected create+accept+verify+activate events, got {event_count}"
+        );
+        assert!(
+            audit_count >= 4,
+            "expected create+accept+verify+activate audit rows, got {audit_count}"
+        );
+        assert!(
+            version_count >= 4,
+            "expected version per mutation, got {version_count}"
+        );
         let _ = ws;
     }
 
     #[tokio::test]
     async fn postgres_remaining_mutations_emit_audit_events() {
-        let Some((store, _guard)) = test_store().await else { eprintln!("skipping: DATABASE_URL not set"); return; };
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
         let principal = wildcard_principal();
         let ws = a_workspace(&store, &principal).await;
-        let m1 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
-        let m2 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        let m1 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+        let m2 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
 
         // relation create/delete
-        let rel = store.insert_relation(&principal, MemoryRelation { id: Uuid::now_v7(), workspace_id: ws.id, source_memory_id: m1.id, target_memory_id: m2.id, relation_type: continuum_core::RelationType::RelatedTo, confidence: Some(0.5) }).await.unwrap();
+        let rel = store
+            .insert_relation(
+                &principal,
+                MemoryRelation {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    source_memory_id: m1.id,
+                    target_memory_id: m2.id,
+                    relation_type: continuum_core::RelationType::RelatedTo,
+                    confidence: Some(0.5),
+                },
+            )
+            .await
+            .unwrap();
         let deleted = store.delete_relation(&principal, rel.id).await.unwrap();
         assert!(deleted);
 
         // context compile (package insert)
-        let pkg = ContextPackage { id: Uuid::now_v7(), workspace_id: ws.id, session_id: None, task_description: "t".into(), policy_version: "v1".into(), compiler_version: "simple-v1".into(), token_budget: 100, token_count: 0, manifest_hash: "h".into() };
-        store.insert_context_package(&principal, pkg, vec![]).await.unwrap();
+        let pkg = ContextPackage {
+            id: Uuid::now_v7(),
+            workspace_id: ws.id,
+            session_id: None,
+            task_description: "t".into(),
+            policy_version: "v1".into(),
+            compiler_version: "simple-v1".into(),
+            token_budget: 100,
+            token_count: 0,
+            manifest_hash: "h".into(),
+        };
+        store
+            .insert_context_package(&principal, pkg, vec![])
+            .await
+            .unwrap();
 
         // session/checkpoint
-        let session = store.insert_session(&principal, crate::store::SessionRow { id: Uuid::now_v7(), workspace_id: ws.id, project_id: None, agent_id: None, external_session_id: None, status: "active".into(), objective: Some("t".into()), started_at: Utc::now(), ended_at: None }).await.unwrap();
-        store.insert_checkpoint(&principal, crate::store::CheckpointRow { id: Uuid::now_v7(), session_id: session.id, sequence_number: 0, project_state: "{}".into(), task_state: "{}".into(), summary: Some("s".into()), source_event_cursor: None, checksum: "c".into(), created_at: Utc::now() }).await.unwrap();
+        let session = store
+            .insert_session(
+                &principal,
+                crate::store::SessionRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    project_id: None,
+                    agent_id: None,
+                    external_session_id: None,
+                    status: "active".into(),
+                    objective: Some("t".into()),
+                    started_at: Utc::now(),
+                    ended_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_checkpoint(
+                &principal,
+                crate::store::CheckpointRow {
+                    id: Uuid::now_v7(),
+                    session_id: session.id,
+                    sequence_number: 0,
+                    project_state: "{}".into(),
+                    task_state: "{}".into(),
+                    summary: Some("s".into()),
+                    source_event_cursor: None,
+                    checksum: "c".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
         store.end_session(&principal, session.id).await.unwrap();
 
         // merge memory (source merges into target; event/audit reference target)
-        let m3 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
-        let m4 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        let m3 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+        let m4 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
         store.merge_memory(&principal, m3.id, m4.id).await.unwrap();
 
         let mut tx = store.pool.begin().await.unwrap();
-        sqlx::query("SELECT set_config('app.all_workspaces','true',true)").execute(&mut *tx).await.unwrap();
-        sqlx::query("SELECT set_config('app.all_orgs','true',true)").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         let rel_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE event_type='relation.created' AND source_ref=$1").bind(rel.id.to_string()).fetch_one(&mut *tx).await.unwrap();
         let rel_audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action IN ('relation.create','relation.delete') AND resource_id=$1").bind(rel.id).fetch_one(&mut *tx).await.unwrap();
         let ctx_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE event_type='context.compiled' AND workspace_id=$1").bind(ws.id).fetch_one(&mut *tx).await.unwrap();
         let sess_audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action IN ('session.start','session.end','checkpoint.create') AND workspace_id=$1").bind(ws.id).fetch_one(&mut *tx).await.unwrap();
-        let merge_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE event_type='memory.merged' AND source_ref=$1").bind(m4.id.to_string()).fetch_one(&mut *tx).await.unwrap();
-        let merge_audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action='memory.merge' AND resource_id=$1").bind(m4.id).fetch_one(&mut *tx).await.unwrap();
+        let merge_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_events WHERE event_type='memory.merged' AND source_ref=$1",
+        )
+        .bind(m4.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let merge_audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action='memory.merge' AND resource_id=$1",
+        )
+        .bind(m4.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
         tx.rollback().await.unwrap();
 
         assert!(rel_events >= 1, "relation create event missing");
-        assert!(rel_audits >= 2, "relation create/delete audit missing: {rel_audits}");
+        assert!(
+            rel_audits >= 2,
+            "relation create/delete audit missing: {rel_audits}"
+        );
         assert!(ctx_events >= 1, "context compile event missing");
-        assert!(sess_audits >= 3, "session/checkpoint audit missing: {sess_audits}");
+        assert!(
+            sess_audits >= 3,
+            "session/checkpoint audit missing: {sess_audits}"
+        );
         assert!(merge_events >= 1, "merge event missing");
         assert!(merge_audits >= 1, "merge audit missing");
     }
 
     #[tokio::test]
     async fn postgres_sync_outbox_assigns_sequence_and_acks() {
-        let Some((store, _guard)) = test_store().await else { eprintln!("skipping: DATABASE_URL not set"); return; };
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
         let principal = wildcard_principal();
         let ws = a_workspace(&store, &principal).await;
-        let _m1 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
-        let _m2 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        let _m1 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+        let _m2 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
 
         // One outbox entry per emitted event (workspace.created + two
         // memory.created), with contiguous per-workspace sequence numbers
         // starting at 1.
-        let outbox = store.list_sync_outbox(&principal, ws.id, None, 100).await.unwrap();
-        assert_eq!(outbox.len(), 3, "expected one outbox entry per emitted event");
-        assert_eq!(outbox.iter().map(|r| r.sequence_number).collect::<Vec<_>>(), vec![1, 2, 3]);
+        let outbox = store
+            .list_sync_outbox(&principal, ws.id, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox.len(),
+            3,
+            "expected one outbox entry per emitted event"
+        );
+        assert_eq!(
+            outbox.iter().map(|r| r.sequence_number).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
         assert_eq!(outbox[0].event_type, "workspace.created");
         assert_eq!(outbox[1].event_type, "memory.created");
         assert_eq!(outbox[2].event_type, "memory.created");
-        assert!(outbox.iter().all(|r| r.sync_status == "pending" && r.attempts == 0));
+        assert!(outbox
+            .iter()
+            .all(|r| r.sync_status == "pending" && r.attempts == 0));
 
         // Cursor-style pagination: only entries after the requested sequence.
-        let after = store.list_sync_outbox(&principal, ws.id, Some(1), 100).await.unwrap();
-        assert_eq!(after.iter().map(|r| r.sequence_number).collect::<Vec<_>>(), vec![2, 3]);
+        let after = store
+            .list_sync_outbox(&principal, ws.id, Some(1), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.iter().map(|r| r.sequence_number).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
 
         // Acks are monotonic per (node, workspace).
         let node = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
         assert_eq!(store.ack_sync(&principal, node, ws.id, 3).await.unwrap(), 3);
-        assert_eq!(store.ack_sync(&principal, node, ws.id, 1).await.unwrap(), 3, "stale ack must not rewind the cursor");
+        assert_eq!(
+            store.ack_sync(&principal, node, ws.id, 1).await.unwrap(),
+            3,
+            "stale ack must not rewind the cursor"
+        );
         assert_eq!(store.ack_sync(&principal, node, ws.id, 5).await.unwrap(), 5);
 
         let mut tx = store.pool.begin().await.unwrap();
-        sqlx::query("SELECT set_config('app.all_workspaces','true',true)").execute(&mut *tx).await.unwrap();
-        sqlx::query("SELECT set_config('app.all_orgs','true',true)").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         let seqs: Vec<i64> = sqlx::query_scalar("SELECT sequence_number FROM memory_events WHERE workspace_id=$1 ORDER BY sequence_number")
             .bind(ws.id).fetch_all(&mut *tx).await.unwrap();
         let cursor: i64 = sqlx::query_scalar("SELECT last_acknowledged_sequence FROM sync_cursors WHERE node_id=$1 AND workspace_id=$2")
             .bind(node).bind(ws.id).fetch_one(&mut *tx).await.unwrap();
         tx.rollback().await.unwrap();
 
-        assert_eq!(seqs, vec![1, 2, 3], "events must carry the outbox sequence numbers");
+        assert_eq!(
+            seqs,
+            vec![1, 2, 3],
+            "events must carry the outbox sequence numbers"
+        );
         assert_eq!(cursor, 5);
     }
-
 }
