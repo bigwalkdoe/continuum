@@ -120,6 +120,11 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>>;
+    async fn delete_relation(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<bool>;
 
     /// Merge `source` memory into `target` (same workspace): move references, delete source.
     async fn merge_memory(
@@ -635,13 +640,13 @@ impl AdminStore for InMemoryStore {
         }
         drop(state);
         let mut state = self.inner.write().await;
-        let duplicate = state.relations.values().any(|existing| {
+        if let Some(existing) = state.relations.values().find(|existing| {
             existing.source_memory_id == relation.source_memory_id
                 && existing.target_memory_id == relation.target_memory_id
                 && existing.relation_type == relation.relation_type
-        });
-        if duplicate {
-            return Err(StoreError::Conflict("duplicate relation"));
+                && existing.workspace_id == relation.workspace_id
+        }).cloned() {
+            return Ok(existing);
         }
         state.relations.insert(relation.id, relation.clone());
         Ok(relation)
@@ -694,6 +699,15 @@ impl AdminStore for InMemoryStore {
                     .collect())
             }
         }
+    }
+
+    async fn delete_relation(&self, principal: &Principal, id: Uuid) -> StoreResult<bool> {
+        let mut state = self.inner.write().await;
+        let Some(rel) = state.relations.get(&id).cloned() else { return Ok(false); };
+        let ws_ok = state.workspaces.get(&rel.workspace_id).is_some_and(|w| auth::workspace_accessible(principal, w));
+        if !ws_ok { return Err(StoreError::NotFound("relation")); }
+        state.relations.remove(&id);
+        Ok(true)
     }
 
     async fn merge_memory(
@@ -1159,11 +1173,12 @@ mod tests {
             .insert_relation(&principal(), a_relation(workspace_id, source.id, target.id))
             .await
             .unwrap();
-        let error = store
+        let existing = store
             .insert_relation(&principal(), a_relation(workspace_id, source.id, target.id))
             .await
-            .unwrap_err();
-        assert!(matches!(error, StoreError::Conflict("duplicate relation")));
+            .unwrap();
+        // idempotent: returns existing relation
+        assert_eq!(existing.source_memory_id, source.id);
     }
 
     #[tokio::test]

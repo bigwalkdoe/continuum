@@ -28,6 +28,16 @@ pub struct Memory {
     pub created_at: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Relation {
+    pub id: String,
+    pub workspace_id: String,
+    pub source_memory_id: String,
+    pub target_memory_id: String,
+    pub relation_type: String,
+    pub confidence: Option<f64>,
+}
+
 /// Abstraction over the admin HTTP API so tools stay transport-agnostic.
 pub trait MemoryApi: Send + Sync {
     fn create_workspace(&self, name: &str) -> Result<Workspace, String>;
@@ -53,6 +63,9 @@ pub trait MemoryApi: Send + Sync {
         token_budget: i64,
         compiler_version: Option<&str>,
     ) -> Result<serde_json::Value, String>;
+    fn create_relation(&self, workspace_id: &str, source_memory_id: &str, target_memory_id: &str, relation_type: &str, confidence: Option<f64>) -> Result<Relation, String>;
+    fn list_relations(&self, workspace_id: &str) -> Result<Vec<Relation>, String>;
+    fn delete_relation(&self, relation_id: &str) -> Result<bool, String>;
 }
 
 /// HTTP-backed implementation of [`MemoryApi`].
@@ -230,6 +243,31 @@ impl MemoryApi for HttpMemoryApi {
         }
         let body = self.request("POST", "/context", Some(&payload))?;
         serde_json::from_str(&body).map_err(|e| format!("parse context: {e}"))
+    }
+
+    fn create_relation(&self, workspace_id: &str, source_memory_id: &str, target_memory_id: &str, relation_type: &str, confidence: Option<f64>) -> Result<Relation, String> {
+        let mut payload = serde_json::json!({"workspace_id": workspace_id, "source_memory_id": source_memory_id, "target_memory_id": target_memory_id, "relation_type": relation_type});
+        if let Some(c) = confidence { payload["confidence"] = serde_json::json!(c); }
+        let body = self.request("POST", "/relations", Some(&payload))?;
+        serde_json::from_str(&body).map_err(|e| format!("parse relation: {e}"))
+    }
+
+    fn list_relations(&self, workspace_id: &str) -> Result<Vec<Relation>, String> {
+        let body = self.request("GET", &format!("/relations?workspace_id={workspace_id}"), None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse relations: {e}"))
+    }
+
+    fn delete_relation(&self, relation_id: &str) -> Result<bool, String> {
+        let url = format!("{}/relations/{relation_id}", self.base_url);
+        let mut req = self.agent.delete(&url);
+        if let Some(token) = &self.token { req = req.header("Authorization", &format!("Bearer {token}")); }
+        let resp = req.call().map_err(|e| format!("request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 204 { return Ok(true); }
+        if status == 404 { return Ok(false); }
+        let mut body = resp.into_body();
+        let text = body.read_to_string().map_err(|e| format!("read body: {e}"))?;
+        Err(format!("admin API error {status}: {text}"))
     }
 }
 
