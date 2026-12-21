@@ -71,6 +71,11 @@ a {
   color: inherit;
 }
 
+a,
+button {
+  touch-action: manipulation;
+}
+
 p {
   margin: 0;
 }
@@ -181,8 +186,10 @@ h3 {
   text-decoration: none;
 }
 
-.site-nav a:hover {
-  color: var(--text);
+@media (hover: hover) {
+  .site-nav a:hover {
+    color: var(--text);
+  }
 }
 
 .nav-github {
@@ -192,9 +199,11 @@ h3 {
   color: var(--text) !important;
 }
 
-.nav-github:hover {
-  border-color: var(--accent) !important;
-  color: var(--accent) !important;
+@media (hover: hover) {
+  .nav-github:hover {
+    border-color: var(--accent) !important;
+    color: var(--accent) !important;
+  }
 }
 
 .nav-toggle {
@@ -202,7 +211,7 @@ h3 {
   margin-left: auto;
   align-items: center;
   justify-content: center;
-  min-height: 40px;
+  min-height: 44px;
   padding: 0 14px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
@@ -296,9 +305,11 @@ h3 {
   color: var(--bg);
 }
 
-.button-primary:hover {
-  background: var(--accent-strong);
-  transform: translateY(-1px);
+@media (hover: hover) {
+  .button-primary:hover {
+    background: var(--accent-strong);
+    transform: translateY(-1px);
+  }
 }
 
 .button-secondary {
@@ -307,9 +318,11 @@ h3 {
   color: var(--text);
 }
 
-.button-secondary:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+@media (hover: hover) {
+  .button-secondary:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
 .status-pill {
@@ -460,8 +473,13 @@ h3 {
 }
 
 .copy-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
   margin-top: 10px;
-  padding: 7px 10px;
+  padding: 10px 14px;
   border: 1px solid var(--line-strong);
   border-radius: 8px;
   background: transparent;
@@ -471,9 +489,11 @@ h3 {
   font-size: 0.7rem;
 }
 
-.copy-button:hover {
-  border-color: var(--accent);
-  color: var(--text);
+@media (hover: hover) {
+  .copy-button:hover {
+    border-color: var(--accent);
+    color: var(--text);
+  }
 }
 
 .code-note {
@@ -857,11 +877,16 @@ h3 {
 }
 
 .footer-nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   text-decoration: none;
 }
 
-.footer-nav a:hover {
-  color: var(--text);
+@media (hover: hover) {
+  .footer-nav a:hover {
+    color: var(--text);
+  }
 }
 
 .footer-note {
