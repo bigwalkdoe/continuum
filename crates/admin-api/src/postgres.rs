@@ -1783,8 +1783,8 @@ impl AdminStore for PostgresStore {
         limit: i64,
     ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
-            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, so.sync_status, so.attempts::bigint, so.created_at, so.payload, so.locked_at
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, Option<String>, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
+            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, e.source_type, e.source_ref, so.sync_status, so.attempts::bigint, so.created_at, e.payload, so.locked_at
              FROM sync_outbox so
              JOIN memory_events e ON e.id = so.event_id
              WHERE so.workspace_id = $1
@@ -1807,6 +1807,8 @@ impl AdminStore for PostgresStore {
                     ws,
                     seq,
                     event_type,
+                    source_type,
+                    source_ref,
                     sync_status,
                     attempts,
                     created_at,
@@ -1819,6 +1821,8 @@ impl AdminStore for PostgresStore {
                         workspace_id: ws,
                         sequence_number: seq,
                         event_type,
+                        source_type,
+                        source_ref,
                         sync_status,
                         attempts,
                         created_at,
@@ -1870,6 +1874,7 @@ impl AdminStore for PostgresStore {
         workspace_id: Option<Uuid>,
         limit: i64,
         _claim_ttl_secs: i64,
+        max_attempts: i64,
     ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Lock and mark candidate rows so concurrent consumers skip them.
@@ -1878,11 +1883,13 @@ impl AdminStore for PostgresStore {
              JOIN memory_events e ON e.id = so.event_id
              WHERE so.sync_status = 'pending'
                AND ($1::uuid IS NULL OR so.workspace_id = $1)
+               AND so.attempts < $2
              ORDER BY so.sequence_number ASC
-             LIMIT $2
+             LIMIT $3
              FOR UPDATE SKIP LOCKED",
         )
         .bind(workspace_id)
+        .bind(max_attempts)
         .bind(limit.clamp(1, 1000))
         .fetch_all(&mut *tx)
         .await?;
@@ -1899,8 +1906,8 @@ impl AdminStore for PostgresStore {
         let rows = if claimed_ids.is_empty() {
             Vec::new()
         } else {
-            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
-                "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, so.sync_status, so.attempts::bigint, so.created_at, so.payload, so.locked_at
+            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, Option<String>, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
+                "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, e.source_type, e.source_ref, so.sync_status, so.attempts::bigint, so.created_at, e.payload, so.locked_at
                  FROM sync_outbox so
                  JOIN memory_events e ON e.id = so.event_id
                  WHERE so.id = ANY($1)
@@ -1911,13 +1918,15 @@ impl AdminStore for PostgresStore {
             .await?
             .into_iter()
             .map(
-                |(id, event_id, ws, seq, event_type, sync_status, attempts, created_at, payload, locked_at)| {
+                |(id, event_id, ws, seq, event_type, source_type, source_ref, sync_status, attempts, created_at, payload, locked_at)| {
                     crate::store::SyncOutboxRow {
                         id,
                         event_id,
                         workspace_id: ws,
                         sequence_number: seq,
                         event_type,
+                        source_type,
+                        source_ref,
                         sync_status,
                         attempts,
                         created_at,
@@ -3287,7 +3296,7 @@ mod tests {
 
         // Claim: all pending rows become `sending` with a lock timestamp.
         let claimed = store
-            .claim_sync_outbox(&principal, node, Some(ws.id), 10, 300)
+            .claim_sync_outbox(&principal, node, Some(ws.id), 10, 300, 100)
             .await
             .unwrap();
         assert_eq!(

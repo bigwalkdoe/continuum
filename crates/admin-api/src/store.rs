@@ -37,6 +37,22 @@ pub enum StoreError {
     Database(String),
 }
 
+use std::fmt;
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::NotFound(name) => write!(f, "not found: {name}"),
+            StoreError::InvalidTransition(msg) => write!(f, "invalid transition: {msg}"),
+            StoreError::Conflict(msg) => write!(f, "conflict: {msg}"),
+            StoreError::CrossWorkspaceProject(msg) => write!(f, "cross-workspace project: {msg}"),
+            StoreError::Database(msg) => write!(f, "database error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
 /// A lifecycle transition applied atomically by the store.
 #[derive(Clone, Copy, Debug)]
 pub enum MemoryTransition {
@@ -204,9 +220,10 @@ pub trait AdminStore: Send + Sync {
     ) -> StoreResult<i64>;
     /// Claim up to `limit` pending outbox rows (optionally for one workspace),
     /// marking them `sending` with a lock timestamp so concurrent consumers
-    /// skip them (`FOR UPDATE SKIP LOCKED` in Postgres). Returns the rows to
-    /// ship. Rows already `sending` are never re-claimed until the lock TTL
-    /// expires.
+    /// skip them (`FOR UPDATE SKIP LOCKED` in Postgres). Rows already
+    /// `sending` are never re-claimed until the lock TTL expires, and rows
+    /// with `attempts >= max_attempts` are parked (never re-claimed) so a
+    /// persistently failing remote cannot poison the queue.
     async fn claim_sync_outbox(
         &self,
         principal: &Principal,
@@ -214,6 +231,7 @@ pub trait AdminStore: Send + Sync {
         workspace_id: Option<WorkspaceId>,
         limit: i64,
         claim_ttl_secs: i64,
+        max_attempts: i64,
     ) -> StoreResult<Vec<SyncOutboxRow>>;
     /// Delete shipped outbox rows by event id. Returns the number removed.
     async fn complete_sync_outbox(
@@ -277,11 +295,15 @@ pub struct SyncOutboxRow {
     pub workspace_id: Uuid,
     pub sequence_number: i64,
     pub event_type: String,
+    /// Originating event's source type (e.g. `admin_api`), joined from
+    /// `memory_events`; populated by claim/list.
+    pub source_type: String,
+    /// Originating event's source reference, joined from `memory_events`.
+    pub source_ref: Option<String>,
     pub sync_status: String,
     pub attempts: i64,
     pub created_at: DateTime<Utc>,
-    /// The event payload shipped with the outbox row; populated when the row
-    /// is claimed for replication.
+    /// The event payload; populated by claim/list from `memory_events.payload`.
     pub payload: Option<Value>,
     /// When the row was last claimed (`sending`); NULL means no active claim.
     pub locked_at: Option<DateTime<Utc>>,
@@ -1017,11 +1039,12 @@ impl AdminStore for InMemoryStore {
 
     async fn claim_sync_outbox(
         &self,
-        _principal: &Principal,
+        principal: &Principal,
         _node_id: Uuid,
         workspace_id: Option<WorkspaceId>,
         limit: i64,
         _claim_ttl_secs: i64,
+        max_attempts: i64,
     ) -> StoreResult<Vec<SyncOutboxRow>> {
         let accessible = match workspace_id {
             Some(id) => {
@@ -1029,7 +1052,7 @@ impl AdminStore for InMemoryStore {
                 state
                     .workspaces
                     .get(&id)
-                    .is_some_and(|workspace| auth::workspace_accessible(_principal, workspace))
+                    .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
             }
             None => true,
         };
@@ -1042,9 +1065,19 @@ impl AdminStore for InMemoryStore {
             .sync_outbox
             .values()
             .filter(|r| r.sync_status == "pending")
+            .filter(|r| r.attempts < max_attempts)
             .filter(|r| workspace_id.map(|w| r.workspace_id == w).unwrap_or(true))
             .cloned()
             .collect();
+        // Enrich from the immutable event ledger so shipping carries the full
+        // event (source type/reference and payload), not just the id.
+        for row in &mut claimed {
+            if let Some(event) = state.memory_events.get(&row.event_id) {
+                row.source_type = event.source_type.clone();
+                row.source_ref = event.source_ref.clone();
+                row.payload = Some(event.payload.clone());
+            }
+        }
         claimed.sort_by_key(|r| r.sequence_number);
         claimed.truncate(limit.clamp(1, 1000) as usize);
         for row in &claimed {
