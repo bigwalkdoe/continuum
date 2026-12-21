@@ -1046,8 +1046,9 @@ impl AdminStore for PostgresStore {
             .bind(source_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE memory_versions SET memory_id = $1 WHERE memory_id = $2")
-            .bind(target_id)
+        // The source memory is deleted by merge; drop its version rows rather
+        // than renumbering them onto the target (unique (memory_id, version)).
+        sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
             .bind(source_id)
             .execute(&mut *tx)
             .await?;
@@ -2133,15 +2134,17 @@ mod tests {
             .insert_relation(&principal, relation.clone())
             .await
             .unwrap();
+        // Idempotent design: inserting a duplicate natural key returns the
+        // existing relation instead of an error.
         let duplicate = MemoryRelation {
             id: Uuid::now_v7(),
             ..relation
         };
-        let error = store
+        let existing = store
             .insert_relation(&principal, duplicate)
             .await
-            .unwrap_err();
-        assert!(matches!(error, StoreError::Conflict("duplicate relation")));
+            .unwrap();
+        assert_eq!(existing.id, relation.id);
     }
 
     fn scoped_principal(org: Option<Uuid>, ws: Option<Uuid>) -> Principal {
@@ -2290,4 +2293,51 @@ mod tests {
         assert!(version_count >= 4, "expected version per mutation, got {version_count}");
         let _ = ws;
     }
+
+    #[tokio::test]
+    async fn postgres_remaining_mutations_emit_audit_events() {
+        let Some((store, _guard)) = test_store().await else { eprintln!("skipping: DATABASE_URL not set"); return; };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let m1 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        let m2 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+
+        // relation create/delete
+        let rel = store.insert_relation(&principal, MemoryRelation { id: Uuid::now_v7(), workspace_id: ws.id, source_memory_id: m1.id, target_memory_id: m2.id, relation_type: continuum_core::RelationType::RelatedTo, confidence: Some(0.5) }).await.unwrap();
+        let deleted = store.delete_relation(&principal, rel.id).await.unwrap();
+        assert!(deleted);
+
+        // context compile (package insert)
+        let pkg = ContextPackage { id: Uuid::now_v7(), workspace_id: ws.id, session_id: None, task_description: "t".into(), policy_version: "v1".into(), compiler_version: "simple-v1".into(), token_budget: 100, token_count: 0, manifest_hash: "h".into() };
+        store.insert_context_package(&principal, pkg, vec![]).await.unwrap();
+
+        // session/checkpoint
+        let session = store.insert_session(&principal, crate::store::SessionRow { id: Uuid::now_v7(), workspace_id: ws.id, project_id: None, agent_id: None, external_session_id: None, status: "active".into(), objective: Some("t".into()), started_at: Utc::now(), ended_at: None }).await.unwrap();
+        store.insert_checkpoint(&principal, crate::store::CheckpointRow { id: Uuid::now_v7(), session_id: session.id, sequence_number: 0, project_state: "{}".into(), task_state: "{}".into(), summary: Some("s".into()), source_event_cursor: None, checksum: "c".into(), created_at: Utc::now() }).await.unwrap();
+        store.end_session(&principal, session.id).await.unwrap();
+
+        // merge memory (source merges into target; event/audit reference target)
+        let m3 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        let m4 = store.insert_memory(&principal, a_memory(ws.id)).await.unwrap();
+        store.merge_memory(&principal, m3.id, m4.id).await.unwrap();
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)").execute(&mut *tx).await.unwrap();
+        let rel_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE event_type='relation.created' AND source_ref=$1").bind(rel.id.to_string()).fetch_one(&mut *tx).await.unwrap();
+        let rel_audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action IN ('relation.create','relation.delete') AND resource_id=$1").bind(rel.id).fetch_one(&mut *tx).await.unwrap();
+        let ctx_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE event_type='context.compiled' AND workspace_id=$1").bind(ws.id).fetch_one(&mut *tx).await.unwrap();
+        let sess_audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action IN ('session.start','session.end','checkpoint.create') AND workspace_id=$1").bind(ws.id).fetch_one(&mut *tx).await.unwrap();
+        let merge_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE event_type='memory.merged' AND source_ref=$1").bind(m4.id.to_string()).fetch_one(&mut *tx).await.unwrap();
+        let merge_audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action='memory.merge' AND resource_id=$1").bind(m4.id).fetch_one(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+
+        assert!(rel_events >= 1, "relation create event missing");
+        assert!(rel_audits >= 2, "relation create/delete audit missing: {rel_audits}");
+        assert!(ctx_events >= 1, "context compile event missing");
+        assert!(sess_audits >= 3, "session/checkpoint audit missing: {sess_audits}");
+        assert!(merge_events >= 1, "merge event missing");
+        assert!(merge_audits >= 1, "merge audit missing");
+    }
+
 }

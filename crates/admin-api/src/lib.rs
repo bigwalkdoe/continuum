@@ -2578,6 +2578,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_relation_create_returns_graph_warnings_on_contradiction() {
+        let (_state, router, workspace_id, source, target) = relation_fixture().await;
+        let (status, body) = post_relation(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","source_memory_id":"{}","target_memory_id":"{}","relation_type":"CONTRADICTS","confidence":0.8}}"#,
+                source.id, target.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["graph_warnings"]["contradictions"], 1);
+    }
+
+    #[tokio::test]
     async fn test_relation_invalid_type_is_400() {
         let (_state, router, workspace_id, source, target) = relation_fixture().await;
         let (status, body) = post_relation(
