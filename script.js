@@ -5,11 +5,15 @@
 
   var navToggle = document.querySelector(".nav-toggle");
   var siteNav = document.getElementById("site-nav");
+  var navToggleLabel = navToggle && navToggle.querySelector(".nav-toggle-label");
 
   if (navToggle && siteNav) {
     function setNavOpen(open) {
       siteNav.classList.toggle("is-open", open);
       navToggle.setAttribute("aria-expanded", String(open));
+      if (navToggleLabel) {
+        navToggleLabel.textContent = open ? "Close" : "Menu";
+      }
     }
 
     navToggle.addEventListener("click", function () {
@@ -22,12 +26,34 @@
       }
     });
 
+    document.addEventListener("click", function (event) {
+      if (!siteNav.classList.contains("is-open")) {
+        return;
+      }
+      if (siteNav.contains(event.target) || navToggle.contains(event.target)) {
+        return;
+      }
+      setNavOpen(false);
+    });
+
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape" && siteNav.classList.contains("is-open")) {
         setNavOpen(false);
         navToggle.focus();
       }
     });
+
+    var mobileNavQuery = window.matchMedia("(max-width: 860px)");
+    function handleMobileNavChange(event) {
+      if (!event.matches) {
+        setNavOpen(false);
+      }
+    }
+    if (typeof mobileNavQuery.addEventListener === "function") {
+      mobileNavQuery.addEventListener("change", handleMobileNavChange);
+    } else if (typeof mobileNavQuery.addListener === "function") {
+      mobileNavQuery.addListener(handleMobileNavChange);
+    }
   }
 
   var status = document.getElementById("copy-status");
