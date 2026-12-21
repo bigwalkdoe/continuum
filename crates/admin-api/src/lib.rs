@@ -149,6 +149,7 @@ impl AdminApiServer {
             // Sync / replication (outbox + per-node cursors)
             .route("/sync/outbox", get(list_sync_outbox))
             .route("/sync/ack", post(ack_sync))
+            .route("/sync/ingest", post(sync_ingest))
             // Premium
             .route("/premium/status", get(premium_status))
             .layer(axum::middleware::from_fn_with_state(
@@ -2024,6 +2025,29 @@ async fn ack_sync(
         workspace_id: workspace_id.to_string(),
         last_acknowledged_sequence: acknowledged,
     }))
+}
+
+#[derive(Deserialize)]
+struct SyncIngestRequest {
+    workspace_id: String,
+    events: Vec<crate::store::SyncIngestEvent>,
+}
+
+async fn sync_ingest(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Json(payload): Json<SyncIngestRequest>,
+) -> Result<Json<crate::store::SyncIngestResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let response = state
+        .store
+        .ingest_events(&principal, workspace_id, &payload.events)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -3935,5 +3959,86 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_sync_ingest_idempotent() {
+        let state = test_state();
+        let router = AdminApiServer::router(state);
+        let workspace_id = create_workspace_id(&router).await;
+        let event_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let event_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let batch = serde_json::json!({
+            "workspace_id": workspace_id,
+            "events": [
+                {"event_id": event_a, "event_type": "memory.created", "source_type": "admin_api", "source_ref": null, "payload": {"memory_id": event_a}},
+                {"event_id": event_b, "event_type": "memory.created", "source_type": "admin_api", "source_ref": null, "payload": {"memory_id": event_b}},
+            ]
+        })
+        .to_string();
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/sync/ingest",
+            Some(TEST_TOKEN),
+            Some(&batch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], 2);
+        assert_eq!(body["skipped"], 0);
+
+        // Redelivery of the same batch is a no-op.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/sync/ingest",
+            Some(TEST_TOKEN),
+            Some(&batch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], 0);
+        assert_eq!(body["skipped"], 2);
+
+        // A duplicate inside a mixed batch is skipped while new events ingest.
+        let mixed = serde_json::json!({
+            "workspace_id": workspace_id,
+            "events": [
+                {"event_id": event_a, "event_type": "memory.created", "source_type": "admin_api", "source_ref": null, "payload": {}},
+                {"event_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "event_type": "memory.updated", "source_type": "admin_api", "source_ref": null, "payload": {}},
+            ]
+        })
+        .to_string();
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/sync/ingest",
+            Some(TEST_TOKEN),
+            Some(&mixed),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], 1);
+        assert_eq!(body["skipped"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_sync_ingest_cross_workspace_is_403() {
+        let state = scoped_state();
+        seed_tenants(&state).await;
+        let router = AdminApiServer::router(state);
+        let body = serde_json::json!({
+            "workspace_id": FIXTURE_WS_B,
+            "events": [
+                {"event_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "event_type": "memory.created", "source_type": "admin_api", "source_ref": null, "payload": {}},
+            ]
+        })
+        .to_string();
+        let (status, _) =
+            json_request(&router, "POST", "/sync/ingest", Some(WS_TOKEN), Some(&body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

@@ -223,9 +223,9 @@ impl Principal {
         self.token_index
     }
 
-    /// Returns a principal with wildcard access to all tenants, for use in tests.
-    #[allow(dead_code)]
-    pub(crate) fn wildcard_principal() -> Self {
+    /// Returns a principal with wildcard access to all tenants, for use by the
+    /// sync consumer (which ships every workspace the node can see) and tests.
+    pub fn wildcard_principal() -> Self {
         Self {
             organization_ids: HashSet::new(),
             workspace_ids: HashSet::new(),
