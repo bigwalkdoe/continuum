@@ -1744,8 +1744,8 @@ impl AdminStore for PostgresStore {
         limit: i64,
     ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, i64, DateTime<Utc>)>(
-            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, so.sync_status, so.attempts::bigint, so.created_at
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
+            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, so.sync_status, so.attempts::bigint, so.created_at, so.payload, so.locked_at
              FROM sync_outbox so
              JOIN memory_events e ON e.id = so.event_id
              WHERE so.workspace_id = $1
@@ -1762,7 +1762,7 @@ impl AdminStore for PostgresStore {
         Ok(rows
             .into_iter()
             .map(
-                |(id, event_id, ws, seq, event_type, sync_status, attempts, created_at)| {
+                |(id, event_id, ws, seq, event_type, sync_status, attempts, created_at, payload, locked_at)| {
                     crate::store::SyncOutboxRow {
                         id,
                         event_id,
@@ -1772,6 +1772,8 @@ impl AdminStore for PostgresStore {
                         sync_status,
                         attempts,
                         created_at,
+                        payload,
+                        locked_at,
                     }
                 },
             )

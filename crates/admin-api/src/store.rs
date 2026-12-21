@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::auth;
 use crate::auth::Principal;
+use serde_json::Value;
 
 /// Result type for store operations.
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -239,6 +240,11 @@ pub struct SyncOutboxRow {
     pub sync_status: String,
     pub attempts: i64,
     pub created_at: DateTime<Utc>,
+    /// The event payload shipped with the outbox row; populated when the row
+    /// is claimed for replication.
+    pub payload: Option<Value>,
+    /// When the row was last claimed (`sending`); NULL means no active claim.
+    pub locked_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug)]
