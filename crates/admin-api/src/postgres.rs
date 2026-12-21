@@ -2263,4 +2263,31 @@ mod tests {
         assert_eq!(ws_count, 0, "missing GUCs must fail closed for workspaces");
         tx.rollback().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn postgres_mutations_emit_events_audit_and_versions() {
+        let Some((store, _guard)) = test_store().await else { eprintln!("skipping: DATABASE_URL not set"); return; };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let memory = a_stored_memory(&store, &principal).await;
+        let accepted = store.transition_memory(&principal, memory.id, MemoryTransition::Accept).await.unwrap();
+        let verified = store.transition_memory(&principal, accepted.id, MemoryTransition::Verify(true)).await.unwrap();
+        let _active = store.transition_memory(&principal, verified.id, MemoryTransition::Activate).await.unwrap();
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)").execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)").execute(&mut *tx).await.unwrap();
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE source_ref=$1")
+            .bind(memory.id.to_string()).fetch_one(&mut *tx).await.unwrap();
+        let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE resource_id=$1")
+            .bind(memory.id).fetch_one(&mut *tx).await.unwrap();
+        let version_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_versions WHERE memory_id=$1")
+            .bind(memory.id).fetch_one(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+
+        assert!(event_count >= 4, "expected create+accept+verify+activate events, got {event_count}");
+        assert!(audit_count >= 4, "expected create+accept+verify+activate audit rows, got {audit_count}");
+        assert!(version_count >= 4, "expected version per mutation, got {version_count}");
+        let _ = ws;
+    }
 }

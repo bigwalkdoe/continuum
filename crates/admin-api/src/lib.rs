@@ -345,6 +345,8 @@ struct RelationResponse {
     target_memory_id: String,
     relation_type: String,
     confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_warnings: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1171,7 +1173,20 @@ async fn create_relation(
         }
         Err(e) => return Err(store_error(e)),
     };
-    Ok(Json(relation_response(&relation)))
+    let mut resp = relation_response(&relation);
+    // Wire contradiction/cycle checks into write path (inspectable warning).
+    if let Ok(graph) = load_graph(&state, &principal, workspace_id).await {
+        let mems = state.store.list_memories_in_workspace(&principal, workspace_id).await.unwrap_or_default();
+        let contradictions = graph.find_contradictions(&mems);
+        let cycles = graph.detect_cycles();
+        if !contradictions.is_empty() || !cycles.is_empty() {
+            resp.graph_warnings = Some(serde_json::json!({
+                "contradictions": contradictions.len(),
+                "cycles": cycles.len(),
+            }));
+        }
+    }
+    Ok(Json(resp))
 }
 
 async fn list_relations(
@@ -1299,6 +1314,7 @@ fn relation_response(relation: &MemoryRelation) -> RelationResponse {
         target_memory_id: relation.target_memory_id.to_string(),
         relation_type: relation.relation_type.as_str().to_string(),
         confidence: relation.confidence,
+        graph_warnings: None,
     }
 }
 
