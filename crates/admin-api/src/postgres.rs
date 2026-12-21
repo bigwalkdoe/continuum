@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
+use crate::auth::Principal;
 use crate::store::{
     AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
     StoreResult, WorkspaceRow,
@@ -41,9 +42,83 @@ impl PostgresStore {
     }
 }
 
+/// Sets a tenant GUC `LOCAL` to the current transaction so it never leaks
+/// through the connection pool. A `None` value clears the setting.
+async fn set_guc(
+    tx: &mut sqlx::postgres::PgConnection,
+    name: &str,
+    value: Option<String>,
+) -> StoreResult<()> {
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(name)
+        .bind(value)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// Begins a transaction with the principal's tenant scope set as
+/// transaction-local GUCs, so RLS policies see the right tenant set and the
+/// settings never leak through the connection pool. The caller commits or
+/// rolls back the returned transaction.
+async fn begin_tenant_tx<'a>(
+    pool: &'a PgPool,
+    principal: &Principal,
+) -> StoreResult<sqlx::Transaction<'a, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+
+    let wildcard = |all: bool| all.then_some("true".to_string());
+    let ids = |ids: &[Uuid]| -> Option<String> {
+        if ids.is_empty() {
+            Some("{}".to_string())
+        } else {
+            Some(format!(
+                "{{{}}}",
+                ids.iter()
+                    .map(Uuid::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        }
+    };
+
+    set_guc(
+        &mut tx,
+        "app.all_orgs",
+        wildcard(principal.all_organizations()),
+    )
+    .await?;
+    if principal.all_organizations() {
+        set_guc(&mut tx, "app.org_ids", None).await?;
+    } else {
+        let org_ids: Vec<Uuid> = principal.organization_ids().iter().copied().collect();
+        set_guc(&mut tx, "app.org_ids", ids(&org_ids)).await?;
+    }
+
+    set_guc(
+        &mut tx,
+        "app.all_workspaces",
+        wildcard(principal.all_workspaces()),
+    )
+    .await?;
+    if principal.all_workspaces() {
+        set_guc(&mut tx, "app.workspace_ids", None).await?;
+    } else {
+        let ws_ids: Vec<Uuid> = principal.workspace_ids().iter().copied().collect();
+        set_guc(&mut tx, "app.workspace_ids", ids(&ws_ids)).await?;
+    }
+
+    Ok(tx)
+}
+
 #[async_trait]
 impl AdminStore for PostgresStore {
-    async fn insert_organization(&self, row: OrganizationRow) -> StoreResult<OrganizationRow> {
+    async fn insert_organization(
+        &self,
+        principal: &Principal,
+        row: OrganizationRow,
+    ) -> StoreResult<OrganizationRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let (id, name, created_at) = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
             "INSERT INTO organizations (id, name, created_at) VALUES ($1, $2, $3) \
              RETURNING id, name, created_at",
@@ -51,8 +126,9 @@ impl AdminStore for PostgresStore {
         .bind(row.id)
         .bind(&row.name)
         .bind(row.created_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(OrganizationRow {
             id,
             name,
@@ -60,12 +136,14 @@ impl AdminStore for PostgresStore {
         })
     }
 
-    async fn list_organizations(&self) -> StoreResult<Vec<OrganizationRow>> {
+    async fn list_organizations(&self, principal: &Principal) -> StoreResult<Vec<OrganizationRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
             "SELECT id, name, created_at FROM organizations ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(|(id, name, created_at)| OrganizationRow {
@@ -76,29 +154,40 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
-    async fn organization_exists(&self, id: OrganizationId) -> StoreResult<bool> {
-        let (exists,) = sqlx::query_as::<_, (bool,)>(
-            "SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)",
-        )
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?;
+    async fn organization_exists(
+        &self,
+        principal: &Principal,
+        id: OrganizationId,
+    ) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
         Ok(exists)
     }
 
-    async fn insert_workspace(&self, row: WorkspaceRow) -> StoreResult<WorkspaceRow> {
+    async fn insert_workspace(
+        &self,
+        principal: &Principal,
+        row: WorkspaceRow,
+    ) -> StoreResult<WorkspaceRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let (id, organization_id, name, scope, created_at) =
             sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
                 "INSERT INTO workspaces (id, organization_id, name, scope, created_at) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING id, organization_id, name, scope, created_at",
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id, organization_id, name, scope, created_at",
             )
             .bind(row.id)
             .bind(row.organization_id)
             .bind(&row.name)
             .bind(&row.scope)
             .bind(row.created_at)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(WorkspaceRow {
             id,
             organization_id,
@@ -108,12 +197,14 @@ impl AdminStore for PostgresStore {
         })
     }
 
-    async fn list_workspaces(&self) -> StoreResult<Vec<WorkspaceRow>> {
+    async fn list_workspaces(&self, principal: &Principal) -> StoreResult<Vec<WorkspaceRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
             "SELECT id, organization_id, name, scope, created_at FROM workspaces ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(
@@ -128,16 +219,23 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
-    async fn workspace_exists(&self, id: WorkspaceId) -> StoreResult<bool> {
-        let (exists,) =
-            sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
+    async fn workspace_exists(&self, principal: &Principal, id: WorkspaceId) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
                 .bind(id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
         Ok(exists)
     }
 
-    async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow> {
+    async fn insert_project(
+        &self,
+        principal: &Principal,
+        row: ProjectRow,
+    ) -> StoreResult<ProjectRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let (id, workspace_id, name, external_ref, created_at) = sqlx::query_as::<
             _,
             (Uuid, Uuid, String, Option<String>, DateTime<Utc>),
@@ -150,8 +248,9 @@ impl AdminStore for PostgresStore {
         .bind(&row.name)
         .bind(&row.external_ref)
         .bind(row.created_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(ProjectRow {
             id,
             workspace_id,
@@ -161,12 +260,14 @@ impl AdminStore for PostgresStore {
         })
     }
 
-    async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>> {
+    async fn list_projects(&self, principal: &Principal) -> StoreResult<Vec<ProjectRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>, DateTime<Utc>)>(
             "SELECT id, workspace_id, name, external_ref, created_at FROM projects ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(
@@ -181,28 +282,32 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
-    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool> {
-        let (exists,) =
-            sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
+    async fn project_exists(&self, principal: &Principal, id: ProjectId) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
                 .bind(id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
         Ok(exists)
     }
 
-    async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow> {
+    async fn insert_agent(&self, principal: &Principal, row: AgentRow) -> StoreResult<AgentRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let (id, workspace_id, name, adapter, created_at) =
             sqlx::query_as::<_, (Uuid, Uuid, String, String, DateTime<Utc>)>(
                 "INSERT INTO agents (id, workspace_id, name, adapter, created_at) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING id, workspace_id, name, adapter, created_at",
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id, workspace_id, name, adapter, created_at",
             )
             .bind(row.id)
             .bind(row.workspace_id)
             .bind(&row.name)
             .bind(&row.adapter)
             .bind(row.created_at)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(AgentRow {
             id,
             workspace_id,
@@ -212,12 +317,14 @@ impl AdminStore for PostgresStore {
         })
     }
 
-    async fn list_agents(&self) -> StoreResult<Vec<AgentRow>> {
+    async fn list_agents(&self, principal: &Principal) -> StoreResult<Vec<AgentRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query_as::<_, (Uuid, Uuid, String, String, DateTime<Utc>)>(
             "SELECT id, workspace_id, name, adapter, created_at FROM agents ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(|(id, workspace_id, name, adapter, created_at)| AgentRow {
@@ -230,7 +337,8 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
-    async fn insert_device(&self, row: DeviceRow) -> StoreResult<DeviceRow> {
+    async fn insert_device(&self, principal: &Principal, row: DeviceRow) -> StoreResult<DeviceRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let (id, node_id, created_at) = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
             "INSERT INTO devices (id, node_id, created_at) VALUES ($1, $2, $3) \
              RETURNING id, node_id, created_at",
@@ -238,8 +346,9 @@ impl AdminStore for PostgresStore {
         .bind(row.id)
         .bind(&row.node_id)
         .bind(row.created_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(DeviceRow {
             id,
             node_id,
@@ -247,12 +356,14 @@ impl AdminStore for PostgresStore {
         })
     }
 
-    async fn list_devices(&self) -> StoreResult<Vec<DeviceRow>> {
+    async fn list_devices(&self, principal: &Principal) -> StoreResult<Vec<DeviceRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
             "SELECT id, node_id, created_at FROM devices ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(rows
             .into_iter()
             .map(|(id, node_id, created_at)| DeviceRow {
@@ -263,19 +374,30 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
-    async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory> {
-        if !self.workspace_exists(memory.workspace_id).await? {
+    async fn insert_memory(&self, principal: &Principal, memory: Memory) -> StoreResult<Memory> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let workspace_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
+                .bind(memory.workspace_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !workspace_exists {
+            tx.commit().await?;
             return Err(StoreError::NotFound("workspace"));
         }
         if let Some(project_id) = memory.project_id {
             let project_workspace: Option<WorkspaceId> =
                 sqlx::query_scalar("SELECT workspace_id FROM projects WHERE id = $1")
                     .bind(project_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *tx)
                     .await?;
             match project_workspace {
-                None => return Err(StoreError::NotFound("project")),
+                None => {
+                    tx.commit().await?;
+                    return Err(StoreError::NotFound("project"));
+                }
                 Some(workspace) if workspace != memory.workspace_id => {
+                    tx.commit().await?;
                     return Err(StoreError::CrossWorkspaceProject(format!(
                         "project {project_id} does not belong to workspace {}",
                         memory.workspace_id
@@ -313,57 +435,72 @@ impl AdminStore for PostgresStore {
         .bind(memory.supersedes_id)
         .bind(&memory.metadata)
         .bind(memory.created_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
         match result {
-            Ok(_) => Ok(memory),
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(memory)
+            }
             // Foreign-key violation: a referenced row vanished between the
             // checks and the insert.
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+                tx.commit().await?;
                 Err(memory_fk_violation(db.constraint(), &memory))
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                tx.commit().await?;
+                Err(error.into())
+            }
         }
     }
 
-    async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>> {
+    async fn get_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<Option<Memory>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         row.as_ref().map(memory_from_row).transpose()
     }
 
-    async fn list_memories(&self) -> StoreResult<Vec<Memory>> {
+    async fn list_memories(&self, principal: &Principal) -> StoreResult<Vec<Memory>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories ORDER BY id"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         rows.iter().map(memory_from_row).collect()
     }
 
     async fn list_memories_in_workspace(
         &self,
+        principal: &Principal,
         workspace_id: WorkspaceId,
     ) -> StoreResult<Vec<Memory>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let rows = sqlx::query(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE workspace_id = $1 ORDER BY id"
         ))
         .bind(workspace_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         rows.iter().map(memory_from_row).collect()
     }
 
     async fn transition_memory(
         &self,
+        principal: &Principal,
         id: MemoryId,
         transition: MemoryTransition,
     ) -> StoreResult<Memory> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
         ))
@@ -399,10 +536,11 @@ impl AdminStore for PostgresStore {
 
     async fn insert_context_package(
         &self,
+        principal: &Principal,
         package: ContextPackage,
         items: Vec<ContextItem>,
     ) -> StoreResult<(ContextPackage, Vec<ContextItem>)> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         sqlx::query(
             "INSERT INTO context_packages (id, workspace_id, session_id, task_description,
                 policy_version, compiler_version, token_budget, token_count, manifest_hash)
@@ -439,8 +577,10 @@ impl AdminStore for PostgresStore {
 
     async fn get_context_package(
         &self,
+        principal: &Principal,
         id: ContextPackageId,
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let package = sqlx::query_as::<
             _,
             (
@@ -460,7 +600,7 @@ impl AdminStore for PostgresStore {
              FROM context_packages WHERE id = $1",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some((
             id,
@@ -474,6 +614,7 @@ impl AdminStore for PostgresStore {
             manifest_hash,
         )) = package
         else {
+            tx.commit().await?;
             return Ok(None);
         };
         let item_rows = sqlx::query_as::<_, (Uuid, Uuid, i32, Option<f64>, String)>(
@@ -481,7 +622,7 @@ impl AdminStore for PostgresStore {
              FROM context_items WHERE context_id = $1 ORDER BY rank",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let items = item_rows
             .into_iter()
@@ -506,10 +647,16 @@ impl AdminStore for PostgresStore {
             token_count: token_count as i64,
             manifest_hash,
         };
+        tx.commit().await?;
         Ok(Some((package, items)))
     }
 
-    async fn insert_relation(&self, relation: MemoryRelation) -> StoreResult<MemoryRelation> {
+    async fn insert_relation(
+        &self,
+        principal: &Principal,
+        relation: MemoryRelation,
+    ) -> StoreResult<MemoryRelation> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let result = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(
             "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
                 target_memory_id, relation_type, confidence)
@@ -523,7 +670,7 @@ impl AdminStore for PostgresStore {
         .bind(relation.target_memory_id)
         .bind(relation.relation_type.as_str())
         .bind(relation.confidence)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await;
         match result {
             Ok((
@@ -533,28 +680,38 @@ impl AdminStore for PostgresStore {
                 target_memory_id,
                 relation_type,
                 confidence,
-            )) => Ok(MemoryRelation {
-                id,
-                workspace_id,
-                source_memory_id,
-                target_memory_id,
-                relation_type: parse_relation_type(&relation_type)?,
-                confidence,
-            }),
+            )) => {
+                tx.commit().await?;
+                Ok(MemoryRelation {
+                    id,
+                    workspace_id,
+                    source_memory_id,
+                    target_memory_id,
+                    relation_type: parse_relation_type(&relation_type)?,
+                    confidence,
+                })
+            }
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                tx.commit().await?;
                 Err(StoreError::Conflict("duplicate relation"))
             }
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+                tx.commit().await?;
                 Err(StoreError::NotFound("memory"))
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                tx.commit().await?;
+                Err(error.into())
+            }
         }
     }
 
     async fn list_relations(
         &self,
+        principal: &Principal,
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         const COLUMNS: &str = "id, workspace_id, source_memory_id, target_memory_id, \
              relation_type, confidence::float8";
         let rows = match workspace_id {
@@ -563,18 +720,19 @@ impl AdminStore for PostgresStore {
                     "SELECT {COLUMNS} FROM memory_relations WHERE workspace_id = $1 ORDER BY id"
                 ))
                 .bind(workspace_id)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?
             }
             None => {
                 sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(&format!(
                     "SELECT {COLUMNS} FROM memory_relations ORDER BY id"
                 ))
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?
             }
         };
-        rows.into_iter()
+        let result: StoreResult<Vec<MemoryRelation>> = rows
+            .into_iter()
             .map(
                 |(
                     id,
@@ -594,7 +752,9 @@ impl AdminStore for PostgresStore {
                     })
                 },
             )
-            .collect()
+            .collect();
+        tx.commit().await?;
+        result
     }
 }
 
@@ -678,6 +838,7 @@ fn memory_from_row(row: &PgRow) -> StoreResult<Memory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Principal;
     use crate::store::AdminStore;
     use chrono::Utc;
     use continuum_core::{AgentId, RelationType};
@@ -685,6 +846,11 @@ mod tests {
     /// Serializes the DB tests: one corrupt-row test would otherwise poison
     /// `list_memories` in every test running in parallel.
     static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A wildcard principal that can access every tenant.
+    fn wildcard_principal() -> Principal {
+        Principal::wildcard_principal()
+    }
 
     async fn test_store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
         let guard = DB_LOCK.lock().await;
@@ -699,19 +865,23 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
+        let principal = wildcard_principal();
         let row = OrganizationRow {
             id: OrganizationId::now_v7(),
             name: "org1".into(),
             created_at: Utc::now(),
         };
-        let created = store.insert_organization(row.clone()).await.unwrap();
+        let created = store
+            .insert_organization(&principal, row.clone())
+            .await
+            .unwrap();
         assert_eq!(created.id, row.id);
-        assert!(store.organization_exists(row.id).await.unwrap());
-        let listed = store.list_organizations().await.unwrap();
+        assert!(store.organization_exists(&principal, row.id).await.unwrap());
+        let listed = store.list_organizations(&principal).await.unwrap();
         assert!(listed.iter().any(|o| o.id == row.id));
     }
 
-    async fn a_workspace(store: &PostgresStore) -> WorkspaceRow {
+    async fn a_workspace(store: &PostgresStore, principal: &Principal) -> WorkspaceRow {
         let row = WorkspaceRow {
             id: WorkspaceId::now_v7(),
             name: "ws1".into(),
@@ -719,7 +889,10 @@ mod tests {
             scope: "personal".into(),
             created_at: Utc::now(),
         };
-        store.insert_workspace(row.clone()).await.unwrap()
+        store
+            .insert_workspace(principal, row.clone())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -728,9 +901,10 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let row = a_workspace(&store).await;
-        assert!(store.workspace_exists(row.id).await.unwrap());
-        let listed = store.list_workspaces().await.unwrap();
+        let principal = wildcard_principal();
+        let row = a_workspace(&store, &principal).await;
+        assert!(store.workspace_exists(&principal, row.id).await.unwrap());
+        let listed = store.list_workspaces(&principal).await.unwrap();
         assert!(listed.iter().any(|w| w.id == row.id));
     }
 
@@ -740,7 +914,8 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace = a_workspace(&store).await;
+        let principal = wildcard_principal();
+        let workspace = a_workspace(&store, &principal).await;
         let row = ProjectRow {
             id: ProjectId::now_v7(),
             workspace_id: workspace.id,
@@ -748,9 +923,9 @@ mod tests {
             external_ref: None,
             created_at: Utc::now(),
         };
-        let created = store.insert_project(row.clone()).await.unwrap();
+        let created = store.insert_project(&principal, row.clone()).await.unwrap();
         assert_eq!(created.id, row.id);
-        let listed = store.list_projects().await.unwrap();
+        let listed = store.list_projects(&principal).await.unwrap();
         assert!(listed.iter().any(|p| p.id == row.id));
     }
 
@@ -760,7 +935,8 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace = a_workspace(&store).await;
+        let principal = wildcard_principal();
+        let workspace = a_workspace(&store, &principal).await;
         let row = AgentRow {
             id: AgentId::now_v7(),
             workspace_id: workspace.id,
@@ -768,9 +944,9 @@ mod tests {
             adapter: "mcp".into(),
             created_at: Utc::now(),
         };
-        let created = store.insert_agent(row.clone()).await.unwrap();
+        let created = store.insert_agent(&principal, row.clone()).await.unwrap();
         assert_eq!(created.id, row.id);
-        let listed = store.list_agents().await.unwrap();
+        let listed = store.list_agents(&principal).await.unwrap();
         assert!(listed.iter().any(|a| a.id == row.id));
     }
 
@@ -780,14 +956,15 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
+        let principal = wildcard_principal();
         let row = DeviceRow {
             id: Uuid::now_v7(),
             node_id: "node1".into(),
             created_at: Utc::now(),
         };
-        let created = store.insert_device(row.clone()).await.unwrap();
+        let created = store.insert_device(&principal, row.clone()).await.unwrap();
         assert_eq!(created.id, row.id);
-        let listed = store.list_devices().await.unwrap();
+        let listed = store.list_devices(&principal).await.unwrap();
         assert!(listed.iter().any(|d| d.id == row.id));
     }
 
@@ -804,9 +981,12 @@ mod tests {
         memory
     }
 
-    async fn a_stored_memory(store: &PostgresStore) -> Memory {
-        let workspace = a_workspace(store).await;
-        store.insert_memory(a_memory(workspace.id)).await.unwrap()
+    async fn a_stored_memory(store: &PostgresStore, principal: &Principal) -> Memory {
+        let workspace = a_workspace(store, principal).await;
+        store
+            .insert_memory(principal, a_memory(workspace.id))
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -815,15 +995,20 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let memory = a_stored_memory(&store).await;
-        let fetched = store.get_memory(memory.id).await.unwrap().unwrap();
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
+        let fetched = store
+            .get_memory(&principal, memory.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(fetched.id, memory.id);
         assert_eq!(fetched.lifecycle_status, MemoryLifecycleState::Candidate);
         assert_eq!(
             fetched.verification_status,
             MemoryVerificationStatus::Unverified
         );
-        let listed = store.list_memories().await.unwrap();
+        let listed = store.list_memories(&principal).await.unwrap();
         assert!(listed.iter().any(|m| m.id == memory.id));
     }
 
@@ -833,14 +1018,15 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let memory = a_stored_memory(&store).await;
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
         let accepted = store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
             .await
             .unwrap();
         assert_eq!(accepted.lifecycle_status, MemoryLifecycleState::Accepted);
         let verified = store
-            .transition_memory(memory.id, MemoryTransition::Verify(true))
+            .transition_memory(&principal, memory.id, MemoryTransition::Verify(true))
             .await
             .unwrap();
         assert_eq!(verified.lifecycle_status, MemoryLifecycleState::Verified);
@@ -849,7 +1035,7 @@ mod tests {
             MemoryVerificationStatus::Verified
         );
         let active = store
-            .transition_memory(memory.id, MemoryTransition::Activate)
+            .transition_memory(&principal, memory.id, MemoryTransition::Activate)
             .await
             .unwrap();
         assert_eq!(active.lifecycle_status, MemoryLifecycleState::Active);
@@ -861,13 +1047,14 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let memory = a_stored_memory(&store).await;
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
         store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
             .await
             .unwrap();
         let rejected = store
-            .transition_memory(memory.id, MemoryTransition::Verify(false))
+            .transition_memory(&principal, memory.id, MemoryTransition::Verify(false))
             .await
             .unwrap();
         assert_eq!(rejected.lifecycle_status, MemoryLifecycleState::Unverified);
@@ -883,13 +1070,14 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let memory = a_stored_memory(&store).await;
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
         store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
             .await
             .unwrap();
         let error = store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -904,10 +1092,11 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let memory = a_stored_memory(&store).await;
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
         let (first, second) = tokio::join!(
-            store.transition_memory(memory.id, MemoryTransition::Accept),
-            store.transition_memory(memory.id, MemoryTransition::Accept),
+            store.transition_memory(&principal, memory.id, MemoryTransition::Accept),
+            store.transition_memory(&principal, memory.id, MemoryTransition::Accept),
         );
         assert!(
             first.is_ok() ^ second.is_ok(),
@@ -921,13 +1110,14 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let memory = a_stored_memory(&store).await;
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
         sqlx::query("UPDATE memories SET lifecycle_status = 'bogus' WHERE id = $1")
             .bind(memory.id)
             .execute(&store.pool)
             .await
             .unwrap();
-        let error = store.get_memory(memory.id).await.unwrap_err();
+        let error = store.get_memory(&principal, memory.id).await.unwrap_err();
         assert!(matches!(error, StoreError::Database(_)));
         // Leave the database as we found it: a corrupt row would poison
         // every later list_memories call.
@@ -944,8 +1134,9 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
+        let principal = wildcard_principal();
         let error = store
-            .insert_memory(a_memory(WorkspaceId::now_v7()))
+            .insert_memory(&principal, a_memory(WorkspaceId::now_v7()))
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound("workspace")));
@@ -957,10 +1148,11 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace = a_workspace(&store).await;
+        let principal = wildcard_principal();
+        let workspace = a_workspace(&store, &principal).await;
         let mut memory = a_memory(workspace.id);
         memory.project_id = Some(ProjectId::now_v7());
-        let error = store.insert_memory(memory).await.unwrap_err();
+        let error = store.insert_memory(&principal, memory).await.unwrap_err();
         assert!(matches!(error, StoreError::NotFound("project")));
     }
 
@@ -970,27 +1162,38 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace_a = a_workspace(&store).await;
-        let workspace_b = a_workspace(&store).await;
+        let principal = wildcard_principal();
+        let workspace_a = a_workspace(&store, &principal).await;
+        let workspace_b = a_workspace(&store, &principal).await;
         let project_b = store
-            .insert_project(ProjectRow {
-                id: ProjectId::now_v7(),
-                workspace_id: workspace_b.id,
-                name: "other".into(),
-                external_ref: None,
-                created_at: Utc::now(),
-            })
+            .insert_project(
+                &principal,
+                ProjectRow {
+                    id: ProjectId::now_v7(),
+                    workspace_id: workspace_b.id,
+                    name: "other".into(),
+                    external_ref: None,
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
 
         let mut memory = a_memory(workspace_a.id);
         memory.project_id = Some(project_b.id);
-        let error = store.insert_memory(memory.clone()).await.unwrap_err();
+        let error = store
+            .insert_memory(&principal, memory.clone())
+            .await
+            .unwrap_err();
         assert!(matches!(
             error,
             StoreError::CrossWorkspaceProject(message) if message.contains("does not belong")
         ));
-        assert!(store.get_memory(memory.id).await.unwrap().is_none());
+        assert!(store
+            .get_memory(&principal, memory.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -999,16 +1202,20 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace_a = a_workspace(&store).await;
-        let workspace_b = a_workspace(&store).await;
+        let principal = wildcard_principal();
+        let workspace_a = a_workspace(&store, &principal).await;
+        let workspace_b = a_workspace(&store, &principal).await;
         let project_b = store
-            .insert_project(ProjectRow {
-                id: ProjectId::now_v7(),
-                workspace_id: workspace_b.id,
-                name: "other".into(),
-                external_ref: None,
-                created_at: Utc::now(),
-            })
+            .insert_project(
+                &principal,
+                ProjectRow {
+                    id: ProjectId::now_v7(),
+                    workspace_id: workspace_b.id,
+                    name: "other".into(),
+                    external_ref: None,
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
 
@@ -1041,23 +1248,34 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace = a_workspace(&store).await;
+        let principal = wildcard_principal();
+        let workspace = a_workspace(&store, &principal).await;
         let project = store
-            .insert_project(ProjectRow {
-                id: ProjectId::now_v7(),
-                workspace_id: workspace.id,
-                name: "own".into(),
-                external_ref: None,
-                created_at: Utc::now(),
-            })
+            .insert_project(
+                &principal,
+                ProjectRow {
+                    id: ProjectId::now_v7(),
+                    workspace_id: workspace.id,
+                    name: "own".into(),
+                    external_ref: None,
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
 
         let mut memory = a_memory(workspace.id);
         memory.project_id = Some(project.id);
-        let stored = store.insert_memory(memory.clone()).await.unwrap();
+        let stored = store
+            .insert_memory(&principal, memory.clone())
+            .await
+            .unwrap();
         assert_eq!(stored.project_id, Some(project.id));
-        let fetched = store.get_memory(memory.id).await.unwrap().unwrap();
+        let fetched = store
+            .get_memory(&principal, memory.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(fetched.project_id, Some(project.id));
     }
 
@@ -1107,9 +1325,16 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let workspace = a_workspace(&store).await;
-        let first = store.insert_memory(a_memory(workspace.id)).await.unwrap();
-        let second = store.insert_memory(a_memory(workspace.id)).await.unwrap();
+        let principal = wildcard_principal();
+        let workspace = a_workspace(&store, &principal).await;
+        let first = store
+            .insert_memory(&principal, a_memory(workspace.id))
+            .await
+            .unwrap();
+        let second = store
+            .insert_memory(&principal, a_memory(workspace.id))
+            .await
+            .unwrap();
         let (package, items) = assemble_context_package(
             workspace.id,
             "task",
@@ -1123,11 +1348,11 @@ mod tests {
             ],
         );
         store
-            .insert_context_package(package.clone(), items)
+            .insert_context_package(&principal, package.clone(), items)
             .await
             .unwrap();
         let (read_pkg, read_items) = store
-            .get_context_package(package.id)
+            .get_context_package(&principal, package.id)
             .await
             .unwrap()
             .unwrap();
@@ -1150,8 +1375,9 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
+        let principal = wildcard_principal();
         assert!(store
-            .get_context_package(Uuid::now_v7())
+            .get_context_package(&principal, Uuid::now_v7())
             .await
             .unwrap()
             .is_none());
@@ -1163,19 +1389,35 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let ws1 = a_workspace(&store).await;
-        let ws2 = a_workspace(&store).await;
-        let in_ws1 = store.insert_memory(a_memory(ws1.id)).await.unwrap();
-        store.insert_memory(a_memory(ws2.id)).await.unwrap();
-        let listed = store.list_memories_in_workspace(ws1.id).await.unwrap();
+        let principal = wildcard_principal();
+        let ws1 = a_workspace(&store, &principal).await;
+        let ws2 = a_workspace(&store, &principal).await;
+        let in_ws1 = store
+            .insert_memory(&principal, a_memory(ws1.id))
+            .await
+            .unwrap();
+        store
+            .insert_memory(&principal, a_memory(ws2.id))
+            .await
+            .unwrap();
+        let listed = store
+            .list_memories_in_workspace(&principal, ws1.id)
+            .await
+            .unwrap();
         assert!(listed.iter().any(|m| m.id == in_ws1.id));
         assert!(listed.iter().all(|m| m.workspace_id == ws1.id));
     }
 
-    async fn a_relation_ready(store: &PostgresStore) -> MemoryRelation {
-        let workspace = a_workspace(store).await;
-        let source = store.insert_memory(a_memory(workspace.id)).await.unwrap();
-        let target = store.insert_memory(a_memory(workspace.id)).await.unwrap();
+    async fn a_relation_ready(store: &PostgresStore, principal: &Principal) -> MemoryRelation {
+        let workspace = a_workspace(store, principal).await;
+        let source = store
+            .insert_memory(principal, a_memory(workspace.id))
+            .await
+            .unwrap();
+        let target = store
+            .insert_memory(principal, a_memory(workspace.id))
+            .await
+            .unwrap();
         MemoryRelation {
             id: Uuid::now_v7(),
             workspace_id: workspace.id,
@@ -1192,11 +1434,15 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let relation = a_relation_ready(&store).await;
-        let stored = store.insert_relation(relation.clone()).await.unwrap();
+        let principal = wildcard_principal();
+        let relation = a_relation_ready(&store, &principal).await;
+        let stored = store
+            .insert_relation(&principal, relation.clone())
+            .await
+            .unwrap();
         assert_eq!(stored.id, relation.id);
         let listed = store
-            .list_relations(Some(relation.workspace_id))
+            .list_relations(&principal, Some(relation.workspace_id))
             .await
             .unwrap();
         let found = listed.iter().find(|r| r.id == relation.id).unwrap();
@@ -1212,13 +1458,140 @@ mod tests {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
-        let relation = a_relation_ready(&store).await;
-        store.insert_relation(relation.clone()).await.unwrap();
+        let principal = wildcard_principal();
+        let relation = a_relation_ready(&store, &principal).await;
+        store
+            .insert_relation(&principal, relation.clone())
+            .await
+            .unwrap();
         let duplicate = MemoryRelation {
             id: Uuid::now_v7(),
             ..relation
         };
-        let error = store.insert_relation(duplicate).await.unwrap_err();
+        let error = store
+            .insert_relation(&principal, duplicate)
+            .await
+            .unwrap_err();
         assert!(matches!(error, StoreError::Conflict("duplicate relation")));
+    }
+
+    fn scoped_principal(org: Option<Uuid>, ws: Option<Uuid>) -> Principal {
+        let mut orgs = std::collections::HashSet::new();
+        let mut wss = std::collections::HashSet::new();
+        if let Some(o) = org {
+            orgs.insert(o);
+        }
+        if let Some(w) = ws {
+            wss.insert(w);
+        }
+        Principal::scoped(orgs, wss)
+    }
+
+    async fn app_store() -> Option<(
+        PostgresStore,
+        PostgresStore,
+        tokio::sync::MutexGuard<'static, ()>,
+    )> {
+        let guard = DB_LOCK.lock().await;
+        let admin_url = std::env::var("DATABASE_URL").ok()?;
+        let app_url = std::env::var("CONTINUUM_APP_DATABASE_URL").unwrap_or_else(|_| {
+            admin_url
+                .replace("://continuum:", "://continuum_app:")
+                .replace(":continuum@", ":continuum_app@")
+        });
+        let admin = PostgresStore::connect(&admin_url)
+            .await
+            .expect("connect admin");
+        let app = PostgresStore::connect(&app_url).await.expect("connect app");
+        Some((admin, app, guard))
+    }
+
+    /// RLS: a principal scoped to workspace A cannot read workspace B's memories.
+    #[tokio::test]
+    async fn postgres_rls_cross_tenant_read_denied() {
+        let Some((admin, app, _guard)) = app_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let p_admin = wildcard_principal();
+        let ws_a = a_workspace(&admin, &p_admin).await;
+        let ws_b = a_workspace(&admin, &p_admin).await;
+        let mem_a = admin
+            .insert_memory(&p_admin, a_memory(ws_a.id))
+            .await
+            .unwrap();
+        let mem_b = admin
+            .insert_memory(&p_admin, a_memory(ws_b.id))
+            .await
+            .unwrap();
+
+        let p_a = scoped_principal(None, Some(ws_a.id));
+        let p_b = scoped_principal(None, Some(ws_b.id));
+
+        // A can see A, not B
+        assert!(app.get_memory(&p_a, mem_a.id).await.unwrap().is_some());
+        assert!(app.get_memory(&p_a, mem_b.id).await.unwrap().is_none());
+        // B can see B, not A
+        assert!(app.get_memory(&p_b, mem_b.id).await.unwrap().is_some());
+        assert!(app.get_memory(&p_b, mem_a.id).await.unwrap().is_none());
+
+        // Listing is scoped
+        let a_list = app.list_memories(&p_a).await.unwrap();
+        assert!(a_list.iter().any(|m| m.id == mem_a.id));
+        assert!(a_list.iter().all(|m| m.workspace_id == ws_a.id));
+    }
+
+    /// RLS: a principal scoped to workspace A cannot write into workspace B.
+    #[tokio::test]
+    async fn postgres_rls_cross_tenant_write_denied() {
+        let Some((admin, app, _guard)) = app_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let p_admin = wildcard_principal();
+        let ws_a = a_workspace(&admin, &p_admin).await;
+        let ws_b = a_workspace(&admin, &p_admin).await;
+
+        let p_a = scoped_principal(None, Some(ws_a.id));
+        // Try to insert a memory into ws_b using principal scoped to ws_a.
+        let err = app
+            .insert_memory(&p_a, a_memory(ws_b.id))
+            .await
+            .unwrap_err();
+        // RLS blocks the workspace visibility check / insert.
+        assert!(matches!(
+            err,
+            StoreError::NotFound("workspace") | StoreError::Database(_)
+        ));
+    }
+
+    /// RLS: missing tenant GUCs fail closed (no rows visible).
+    #[tokio::test]
+    async fn postgres_rls_missing_gucs_fail_closed() {
+        let Some((admin, app, _guard)) = app_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let p_admin = wildcard_principal();
+        let ws = a_workspace(&admin, &p_admin).await;
+        let _mem = admin
+            .insert_memory(&p_admin, a_memory(ws.id))
+            .await
+            .unwrap();
+
+        // Query as the restricted app role with no GUCs set: should see nothing.
+        let mut tx = app.pool.begin().await.unwrap();
+        // No GUCs set => fail closed
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM memories")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "missing GUCs must fail closed");
+        let ws_count: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(ws_count, 0, "missing GUCs must fail closed for workspaces");
+        tx.rollback().await.unwrap();
     }
 }

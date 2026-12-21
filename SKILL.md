@@ -24,7 +24,7 @@ Don't use it as a scratchpad for throwaway notes - it is persistent state with a
 git clone https://github.com/bigwalkdoe/continuum.git && cd continuum
 cargo build --workspace
 docker compose up -d --wait postgres
-export DATABASE_URL=postgres://continuum:continuum@localhost:15532/continuum
+export DATABASE_URL=postgres://continuum_app:continuum_app@localhost:15532/continuum
 export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080   # admin API
 # in the MCP client config:

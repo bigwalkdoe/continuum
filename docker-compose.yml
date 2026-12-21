@@ -33,7 +33,9 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://continuum:continuum@postgres:5432/continuum
+      # Use the restricted app role (NOBYPASSRLS) so Postgres RLS enforces
+      # tenant scope. For existing volumes, apply db/migrations/002_app_role_and_rls.sql first.
+      DATABASE_URL: postgres://continuum_app:continuum_app@postgres:5432/continuum
       RUST_LOG: info
       HOST: 0.0.0.0
       PORT: 8080
