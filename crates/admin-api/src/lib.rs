@@ -127,6 +127,14 @@ impl AdminApiServer {
             // Relations and graph analysis
             .route("/relations", get(list_relations).post(create_relation))
             .route("/relations/:id", axum::routing::delete(delete_relation))
+            // Sessions / checkpoints (Phase D)
+            .route("/sessions", post(start_session))
+            .route("/sessions/:id", get(get_session))
+            .route("/sessions/:id/end", post(end_session))
+            .route("/sessions/:id/checkpoints", post(create_checkpoint))
+            .route("/sessions/:id/checkpoints/latest", get(get_latest_checkpoint))
+            // Extraction/ingest (Phase E)
+            .route("/ingest", post(ingest_memory))
             .route("/graph/contradictions", get(graph_contradictions))
             .route("/graph/cycles", get(graph_cycles))
             // Premium
@@ -1557,6 +1565,92 @@ async fn list_verification_runs(
     Ok(Json(rows.into_iter().map(|r| VerificationRunResponse { id:r.id.to_string(), memory_id:r.memory_id.to_string(), verifier_type:r.verifier_type, result:r.result, score:r.score, explanation:r.explanation, created_at:r.created_at.to_rfc3339() }).collect()))
 }
 
+
+#[derive(Deserialize)]
+struct StartSessionRequest { workspace_id: String, project_id: Option<String>, agent_id: Option<String>, objective: Option<String>, external_session_id: Option<String> }
+#[derive(Serialize)]
+struct SessionResponse { id: String, workspace_id: String, project_id: Option<String>, agent_id: Option<String>, status: String, objective: Option<String>, started_at: String, ended_at: Option<String> }
+fn session_response(r: &crate::store::SessionRow) -> SessionResponse { SessionResponse { id:r.id.to_string(), workspace_id:r.workspace_id.to_string(), project_id:r.project_id.map(|x|x.to_string()), agent_id:r.agent_id.map(|x|x.to_string()), status:r.status.clone(), objective:r.objective.clone(), started_at:r.started_at.to_rfc3339(), ended_at:r.ended_at.map(|x|x.to_rfc3339()) } }
+
+async fn start_session(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Json(payload): Json<StartSessionRequest>) -> Result<(StatusCode, Json<SessionResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let row = crate::store::SessionRow { id: Uuid::now_v7(), workspace_id, project_id: payload.project_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| bad_request("invalid project_id"))?, agent_id: payload.agent_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| bad_request("invalid agent_id"))?, external_session_id: payload.external_session_id, status: "active".to_string(), objective: payload.objective, started_at: Utc::now(), ended_at: None };
+    let saved = state.store.insert_session(&principal, row).await.map_err(store_error)?;
+    Ok((StatusCode::CREATED, Json(session_response(&saved))))
+}
+
+async fn end_session(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
+    let saved = state.store.end_session(&principal, id).await.map_err(store_error)?;
+    Ok(Json(session_response(&saved)))
+}
+
+async fn get_session(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
+    let row = state.store.get_session(&principal, id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
+    Ok(Json(session_response(&row)))
+}
+
+#[derive(Deserialize)]
+struct CreateCheckpointRequest { summary: Option<String>, project_state: Option<serde_json::Value>, task_state: Option<serde_json::Value>, context_package_id: Option<String>, source_event_cursor: Option<i64> }
+#[derive(Serialize)]
+struct CheckpointResponse { id: String, session_id: String, sequence_number: i64, summary: Option<String>, project_state: serde_json::Value, task_state: serde_json::Value, source_event_cursor: Option<i64>, created_at: String }
+fn checkpoint_response(r: &crate::store::CheckpointRow) -> CheckpointResponse { CheckpointResponse { id:r.id.to_string(), session_id:r.session_id.to_string(), sequence_number:r.sequence_number, summary:r.summary.clone(), project_state: serde_json::from_str(&r.project_state).unwrap_or(serde_json::json!({})), task_state: serde_json::from_str(&r.task_state).unwrap_or(serde_json::json!({})), source_event_cursor:r.source_event_cursor, created_at:r.created_at.to_rfc3339() } }
+
+async fn create_checkpoint(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>, Json(payload): Json<CreateCheckpointRequest>) -> Result<(StatusCode, Json<CheckpointResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let session_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
+    state.store.get_session(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
+    let project_state = payload.project_state.unwrap_or(serde_json::json!({}));
+    // embed context_package_id in project_state for resume linkage
+    let mut ps = project_state.clone();
+    if let Some(cp) = &payload.context_package_id { if let Some(obj)=ps.as_object_mut() { obj.insert("context_package_id".into(), serde_json::json!(cp)); } }
+    let checksum = format!("{:016x}", {
+        use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); ps.to_string().hash(&mut h); h.finish()
+    });
+    let row = crate::store::CheckpointRow { id: Uuid::now_v7(), session_id, sequence_number: 0, project_state: ps.to_string(), task_state: payload.task_state.unwrap_or(serde_json::json!({})).to_string(), summary: payload.summary, source_event_cursor: payload.source_event_cursor, checksum, created_at: Utc::now() };
+    let saved = state.store.insert_checkpoint(&principal, row).await.map_err(store_error)?;
+    Ok((StatusCode::CREATED, Json(checkpoint_response(&saved))))
+}
+
+async fn get_latest_checkpoint(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Path(id): Path<String>) -> Result<Json<CheckpointResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let session_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid session id"))?;
+    state.store.get_session(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
+    let row = state.store.latest_checkpoint(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"checkpoint not found".to_string()})))?;
+    Ok(Json(checkpoint_response(&row)))
+}
+
+#[derive(Deserialize)]
+struct IngestRequest { workspace_id: String, memory_type: String, title: String, content: String, source_ref: Option<String>, project_id: Option<String> }
+#[derive(Serialize)]
+struct IngestResponse { memory: MemoryResponse, idempotent: bool, source_event_id: Option<String> }
+
+async fn ingest_memory(State(state): State<AppState>, Extension(principal): Extension<auth::Principal>, Json(payload): Json<IngestRequest>) -> Result<(StatusCode, Json<IngestResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let normalized_title = payload.title.trim().to_string();
+    let normalized_content = payload.content.trim().to_string();
+    if normalized_title.is_empty() || normalized_content.is_empty() { return Err(bad_request("title/content required")); }
+    let project_id = match payload.project_id.as_deref() { Some(p) => Some(Uuid::parse_str(p).map_err(|_| bad_request("invalid project_id"))?), None => None };
+    let mut memory = Memory::new_candidate(Uuid::now_v7(), workspace_id, project_id, payload.memory_type.clone(), normalized_title, normalized_content);
+    memory.authority = "ingest_api".into();
+    memory.metadata = serde_json::json!({"source":"ingest","source_ref": payload.source_ref}).to_string();
+    // idempotent by natural key via existing insert_memory conflict->lookup behavior
+    let saved = match state.store.insert_memory(&principal, memory.clone()).await {
+        Ok(m) => (m, false),
+        Err(StoreError::Conflict("duplicate memory")) => {
+            // lookup existing by list + match
+            let mems = state.store.list_memories_in_workspace(&principal, workspace_id).await.map_err(store_error)?;
+            let found = mems.into_iter().find(|m| m.memory_type==memory.memory_type && m.title==memory.title && m.content==memory.content)
+                .ok_or_else(|| store_error(StoreError::Conflict("duplicate memory")))?;
+            (found, true)
+        }
+        Err(e) => return Err(store_error(e)),
+    };
+    Ok((StatusCode::OK, Json(IngestResponse { source_event_id: saved.0.source_event_id.map(|x| x.to_string()), memory: memory_response(&saved.0), idempotent: saved.1 })))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

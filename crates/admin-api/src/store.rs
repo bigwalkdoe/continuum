@@ -162,6 +162,38 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         memory_id: MemoryId,
     ) -> StoreResult<Vec<VerificationRunRow>>;
+
+    async fn insert_session(&self, principal: &Principal, row: SessionRow) -> StoreResult<SessionRow>;
+    async fn end_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<SessionRow>;
+    async fn get_session(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<SessionRow>>;
+    async fn insert_checkpoint(&self, principal: &Principal, row: CheckpointRow) -> StoreResult<CheckpointRow>;
+    async fn latest_checkpoint(&self, principal: &Principal, session_id: Uuid) -> StoreResult<Option<CheckpointRow>>;
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionRow {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub project_id: Option<ProjectId>,
+    pub agent_id: Option<AgentId>,
+    pub external_session_id: Option<String>,
+    pub status: String,
+    pub objective: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckpointRow {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub sequence_number: i64,
+    pub project_state: String,
+    pub task_state: String,
+    pub summary: Option<String>,
+    pub source_event_cursor: Option<i64>,
+    pub checksum: String,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +277,8 @@ pub struct InMemoryState {
     pub relations: HashMap<Uuid, MemoryRelation>,
     pub evidence: HashMap<Uuid, MemoryEvidenceRow>,
     pub verification_runs: HashMap<Uuid, VerificationRunRow>,
+    pub sessions: HashMap<Uuid, SessionRow>,
+    pub checkpoints: HashMap<Uuid, CheckpointRow>,
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
@@ -708,6 +742,38 @@ impl AdminStore for InMemoryStore {
         if !ws_ok { return Err(StoreError::NotFound("relation")); }
         state.relations.remove(&id);
         Ok(true)
+    }
+
+    async fn insert_session(&self, principal: &Principal, row: SessionRow) -> StoreResult<SessionRow> {
+        let mut state = self.inner.write().await;
+        let ws_ok = state.workspaces.get(&row.workspace_id).is_some_and(|w| auth::workspace_accessible(principal, w));
+        if !ws_ok { return Err(StoreError::NotFound("workspace")); }
+        state.sessions.insert(row.id, row.clone());
+        Ok(row)
+    }
+    async fn end_session(&self, _principal: &Principal, session_id: Uuid) -> StoreResult<SessionRow> {
+        let mut state = self.inner.write().await;
+        let s = state.sessions.get_mut(&session_id).ok_or(StoreError::NotFound("session"))?;
+        s.ended_at = Some(Utc::now());
+        s.status = "ended".to_string();
+        Ok(s.clone())
+    }
+    async fn get_session(&self, _principal: &Principal, session_id: Uuid) -> StoreResult<Option<SessionRow>> {
+        Ok(self.inner.read().await.sessions.get(&session_id).cloned())
+    }
+    async fn insert_checkpoint(&self, _principal: &Principal, mut row: CheckpointRow) -> StoreResult<CheckpointRow> {
+        let mut state = self.inner.write().await;
+        if !state.sessions.contains_key(&row.session_id) { return Err(StoreError::NotFound("session")); }
+        let next = state.checkpoints.values().filter(|c| c.session_id==row.session_id).map(|c| c.sequence_number).max().unwrap_or(0) + 1;
+        row.sequence_number = next;
+        state.checkpoints.insert(row.id, row.clone());
+        Ok(row)
+    }
+    async fn latest_checkpoint(&self, _principal: &Principal, session_id: Uuid) -> StoreResult<Option<CheckpointRow>> {
+        let state = self.inner.read().await;
+        let mut rows: Vec<_> = state.checkpoints.values().filter(|c| c.session_id==session_id).cloned().collect();
+        rows.sort_by_key(|c| c.sequence_number);
+        Ok(rows.into_iter().last())
     }
 
     async fn merge_memory(
