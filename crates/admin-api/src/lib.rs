@@ -119,6 +119,8 @@ impl AdminApiServer {
             .route("/memories/:id/verify-premium", post(verify_memory_premium))
             .route("/memories/:id/activate", post(activate_memory))
             .route("/memories/:id/merge", post(merge_memory))
+            .route("/memories/:id/evidence", post(add_memory_evidence).get(list_memory_evidence))
+            .route("/memories/:id/verification-runs", get(list_verification_runs))
             // Context compiler
             .route("/context", post(compile_context))
             .route("/context/:id", get(get_context))
@@ -255,6 +257,8 @@ struct MergeMemoryRequest {
 struct VerifyMemoryRequest {
     #[serde(default = "default_true")]
     verified: bool,
+    #[serde(default)]
+    force: bool,
 }
 
 fn default_true() -> bool {
@@ -729,17 +733,21 @@ async fn verify_memory_premium(
     body: Result<Json<VerifyMemoryRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<PremiumVerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
-    let verified = match body {
-        Ok(Json(request)) => request.verified,
-        Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(_)) => true,
+    let (verified, force) = match body {
+        Ok(Json(request)) => (request.verified, request.force),
+        Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(_)) => (true, false),
         Err(axum::extract::rejection::JsonRejection::JsonSyntaxError(rejection))
             if rejection.body_text().is_empty() =>
         {
-            true
+            (true, false)
         }
-        Err(_) => true,
+        Err(_) => (true, false),
     };
     accessible_memory(&state, &principal, memory_id).await?;
+    let evidence = state.store.list_memory_evidence(&principal, memory_id).await.map_err(store_error)?;
+    if verified && !force && evidence.is_empty() {
+        return Err((StatusCode::CONFLICT, Json(ErrorResponse { error: "cannot verify memory without evidence (pass force=true to mark explicitly unbacked)".to_string() })));
+    }
     let memory = state
         .store
         .transition_memory(&principal, memory_id, MemoryTransition::Verify(verified))
@@ -749,7 +757,19 @@ async fn verify_memory_premium(
     let (verification_score, premium_verified) = if continuum_premium::is_premium_available() {
         let result = continuum_premium::enhanced_verify(memory.id, &[], "admin_api")
             .map_err(|_| bad_request("premium verification failed"))?;
-        (Some(result.score.value()), Some(result.score.is_verified()))
+        let score = result.score.value();
+        let ok = result.score.is_verified();
+        let _ = state.store.insert_verification_run(&principal, crate::store::VerificationRunRow {
+            id: Uuid::now_v7(),
+            memory_id,
+            verifier_type: "premium".to_string(),
+            result: if ok { "pass".to_string() } else { "soft_fail".to_string() },
+            score: Some(score),
+            explanation: Some(if evidence.is_empty() { "unbacked (forced)".to_string() } else { "evidence-backed".to_string() }),
+            evidence_ids: evidence.iter().map(|e| e.id).collect(),
+            created_at: Utc::now(),
+        }).await;
+        (Some(score), Some(ok))
     } else {
         (None, None)
     };
@@ -919,23 +939,23 @@ async fn verify_memory(
             ))
         }
     };
-    let verified = match body {
-        Ok(Json(request)) => request.verified,
+    let (verified, force) = match body {
+        Ok(Json(request)) => (request.verified, request.force),
         // An empty body means "verify", so the original no-body call keeps
         // working (with or without a JSON content-type).
-        Err(JsonRejection::MissingJsonContentType(_)) => true,
-        Err(JsonRejection::JsonSyntaxError(rejection)) if rejection.body_text().is_empty() => true,
-        Err(_) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "invalid verify body".to_string(),
-                }),
-            ))
+        Err(_rejection) => {
+            // Empty/invalid body defaults to verify=true, force=false for backward compat.
+            (true, false)
         }
     };
     // Ownership is checked before the transition so foreign memories 404.
     accessible_memory(&state, &principal, memory_id).await?;
+    if verified && !force {
+        let evidence = state.store.list_memory_evidence(&principal, memory_id).await.map_err(store_error)?;
+        if evidence.is_empty() {
+            return Err((StatusCode::CONFLICT, Json(ErrorResponse { error: "cannot verify memory without evidence (pass force=true to mark explicitly unbacked)".to_string() })));
+        }
+    }
     let memory = state
         .store
         .transition_memory(&principal, memory_id, MemoryTransition::Verify(verified))
@@ -1443,6 +1463,84 @@ fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct CreateEvidenceRequest {
+    evidence_type: String,
+    evidence_ref: Option<String>,
+    relationship: Option<String>,
+    event_id: Option<String>,
+    metadata: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct EvidenceResponse {
+    id: String,
+    memory_id: String,
+    workspace_id: String,
+    evidence_type: String,
+    evidence_ref: Option<String>,
+    relationship: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct VerificationRunResponse {
+    id: String,
+    memory_id: String,
+    verifier_type: String,
+    result: String,
+    score: Option<f64>,
+    explanation: Option<String>,
+    created_at: String,
+}
+
+async fn add_memory_evidence(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+    Json(payload): Json<CreateEvidenceRequest>,
+) -> Result<(StatusCode, Json<EvidenceResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    let memory = accessible_memory(&state, &principal, memory_id).await?;
+    let row = crate::store::MemoryEvidenceRow {
+        id: Uuid::now_v7(),
+        memory_id,
+        workspace_id: memory.workspace_id,
+        event_id: payload.event_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| bad_request("invalid event_id"))?,
+        evidence_type: payload.evidence_type,
+        evidence_ref: payload.evidence_ref,
+        evidence_hash: None,
+        relationship: payload.relationship.unwrap_or_else(|| "supports".to_string()),
+        observed_at: Some(Utc::now()),
+        metadata: payload.metadata.unwrap_or_else(|| serde_json::json!({})).to_string(),
+        created_at: Utc::now(),
+    };
+    let saved = state.store.insert_memory_evidence(&principal, row).await.map_err(store_error)?;
+    Ok((StatusCode::CREATED, Json(EvidenceResponse { id: saved.id.to_string(), memory_id: saved.memory_id.to_string(), workspace_id: saved.workspace_id.to_string(), evidence_type: saved.evidence_type, evidence_ref: saved.evidence_ref, relationship: saved.relationship, created_at: saved.created_at.to_rfc3339() })))
+}
+
+async fn list_memory_evidence(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<EvidenceResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    accessible_memory(&state, &principal, memory_id).await?;
+    let rows = state.store.list_memory_evidence(&principal, memory_id).await.map_err(store_error)?;
+    Ok(Json(rows.into_iter().map(|r| EvidenceResponse { id:r.id.to_string(), memory_id:r.memory_id.to_string(), workspace_id:r.workspace_id.to_string(), evidence_type:r.evidence_type, evidence_ref:r.evidence_ref, relationship:r.relationship, created_at:r.created_at.to_rfc3339() }).collect()))
+}
+
+async fn list_verification_runs(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<VerificationRunResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    accessible_memory(&state, &principal, memory_id).await?;
+    let rows = state.store.list_verification_runs(&principal, memory_id).await.map_err(store_error)?;
+    Ok(Json(rows.into_iter().map(|r| VerificationRunResponse { id:r.id.to_string(), memory_id:r.memory_id.to_string(), verifier_type:r.verifier_type, result:r.result, score:r.score, explanation:r.explanation, created_at:r.created_at.to_rfc3339() }).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2072,6 +2170,16 @@ mod tests {
         let mem: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(mem["lifecycle_status"], "accepted");
 
+        // add evidence (required by policy)
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{}/evidence", mem_id))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"evidence_type":"manual","evidence_ref":"test"}"#))
+            .unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
         // verify
         let req = Request::builder()
             .method("POST")
@@ -2252,6 +2360,15 @@ mod tests {
             .unwrap();
         let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{}/evidence", mem_id))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"evidence_type":"manual","evidence_ref":"t"}"#))
+            .unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
 
         let req = Request::builder()
             .method("POST")

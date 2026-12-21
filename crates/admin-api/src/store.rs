@@ -136,6 +136,54 @@ pub trait AdminStore: Send + Sync {
         source_id: WorkspaceId,
         target_id: WorkspaceId,
     ) -> StoreResult<WorkspaceRow>;
+
+    async fn insert_memory_evidence(
+        &self,
+        principal: &Principal,
+        row: MemoryEvidenceRow,
+    ) -> StoreResult<MemoryEvidenceRow>;
+    async fn list_memory_evidence(
+        &self,
+        principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<MemoryEvidenceRow>>;
+    async fn insert_verification_run(
+        &self,
+        principal: &Principal,
+        row: VerificationRunRow,
+    ) -> StoreResult<VerificationRunRow>;
+    async fn list_verification_runs(
+        &self,
+        principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<VerificationRunRow>>;
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryEvidenceRow {
+    pub id: Uuid,
+    pub memory_id: MemoryId,
+    pub workspace_id: WorkspaceId,
+    pub event_id: Option<Uuid>,
+    pub evidence_type: String,
+    pub evidence_ref: Option<String>,
+    pub evidence_hash: Option<String>,
+    pub relationship: String,
+    pub observed_at: Option<DateTime<Utc>>,
+    pub metadata: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerificationRunRow {
+    pub id: Uuid,
+    pub memory_id: MemoryId,
+    pub verifier_type: String,
+    pub result: String,
+    pub score: Option<f64>,
+    pub explanation: Option<String>,
+    pub evidence_ids: Vec<Uuid>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +238,8 @@ pub struct InMemoryState {
     pub memories: HashMap<MemoryId, Memory>,
     pub context_packages: HashMap<ContextPackageId, (ContextPackage, Vec<ContextItem>)>,
     pub relations: HashMap<Uuid, MemoryRelation>,
+    pub evidence: HashMap<Uuid, MemoryEvidenceRow>,
+    pub verification_runs: HashMap<Uuid, VerificationRunRow>,
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
@@ -791,6 +841,60 @@ impl AdminStore for InMemoryStore {
             .get(&target_id)
             .cloned()
             .ok_or(StoreError::NotFound("workspace"))
+    }
+
+    async fn insert_memory_evidence(
+        &self,
+        _principal: &Principal,
+        row: MemoryEvidenceRow,
+    ) -> StoreResult<MemoryEvidenceRow> {
+        let mut state = self.inner.write().await;
+        if !state.memories.contains_key(&row.memory_id) {
+            return Err(StoreError::NotFound("memory"));
+        }
+        state.evidence.insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_memory_evidence(
+        &self,
+        _principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<MemoryEvidenceRow>> {
+        let state = self.inner.read().await;
+        if !state.memories.contains_key(&memory_id) {
+            return Err(StoreError::NotFound("memory"));
+        }
+        let mut out: Vec<_> = state.evidence.values().filter(|e| e.memory_id == memory_id).cloned().collect();
+        out.sort_by_key(|e| e.created_at);
+        Ok(out)
+    }
+
+    async fn insert_verification_run(
+        &self,
+        _principal: &Principal,
+        row: VerificationRunRow,
+    ) -> StoreResult<VerificationRunRow> {
+        let mut state = self.inner.write().await;
+        if !state.memories.contains_key(&row.memory_id) {
+            return Err(StoreError::NotFound("memory"));
+        }
+        state.verification_runs.insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_verification_runs(
+        &self,
+        _principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<VerificationRunRow>> {
+        let state = self.inner.read().await;
+        if !state.memories.contains_key(&memory_id) {
+            return Err(StoreError::NotFound("memory"));
+        }
+        let mut out: Vec<_> = state.verification_runs.values().filter(|e| e.memory_id == memory_id).cloned().collect();
+        out.sort_by_key(|e| e.created_at);
+        Ok(out)
     }
 }
 

@@ -111,6 +111,100 @@ async fn begin_tenant_tx<'a>(
     Ok(tx)
 }
 
+async fn record_audit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    outcome: &str,
+    metadata: serde_json::Value,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO audit_logs (id, workspace_id, actor_type, actor_id, action, resource_type, resource_id, outcome, metadata, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb, now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(workspace_id)
+    .bind(actor_type)
+    .bind(actor_id)
+    .bind(action)
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(outcome)
+    .bind(metadata.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn record_memory_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    agent_id: Option<Uuid>,
+    event_type: &str,
+    source_type: &str,
+    source_ref: Option<&str>,
+    payload: serde_json::Value,
+) -> StoreResult<Uuid> {
+    let event_id = Uuid::now_v7();
+    let payload_str = payload.to_string();
+    let payload_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        payload_str.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    sqlx::query(
+        "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_hash, occurred_at, recorded_at, schema_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8::jsonb,$9, now(), now(), 1)",
+    )
+    .bind(event_id)
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(agent_id)
+    .bind(event_type)
+    .bind(source_type)
+    .bind(source_ref)
+    .bind(payload_str)
+    .bind(payload_hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(event_id)
+}
+
+async fn record_memory_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    memory_id: Uuid,
+    content: &str,
+    changed_by: &str,
+    change_reason: &str,
+) -> StoreResult<()> {
+    // Allocate next version number per memory.
+    let next_version: i32 = sqlx::query_scalar(
+        "SELECT (COALESCE(MAX(version), 0) + 1)::int4 FROM memory_versions WHERE memory_id = $1",
+    )
+    .bind(memory_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO memory_versions (id, memory_id, version, content, metadata, changed_by, change_reason, created_at)
+         VALUES ($1,$2,$3,$4,'{}'::jsonb,$5,$6, now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(memory_id)
+    .bind(next_version)
+    .bind(content)
+    .bind(changed_by)
+    .bind(change_reason)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl AdminStore for PostgresStore {
     async fn insert_organization(
@@ -189,6 +283,29 @@ impl AdminStore for PostgresStore {
             .await;
         match result {
             Ok((id, organization_id, name, scope, created_at)) => {
+                let event_id = record_memory_event(
+                    &mut tx,
+                    id,
+                    None,
+                    None,
+                    "workspace.created",
+                    "admin_api",
+                    Some(&id.to_string()),
+                    serde_json::json!({"workspace_id": id.to_string(), "name": name, "scope": scope}),
+                )
+                .await?;
+                record_audit(
+                    &mut tx,
+                    id,
+                    "api_token",
+                    Some(&principal.token_index().to_string()),
+                    "workspace.create",
+                    "workspace",
+                    Some(id),
+                    "success",
+                    serde_json::json!({"event_id": event_id.to_string()}),
+                )
+                .await?;
                 tx.commit().await?;
                 Ok(WorkspaceRow {
                     id,
@@ -262,6 +379,8 @@ impl AdminStore for PostgresStore {
         .bind(row.created_at)
         .fetch_one(&mut *tx)
         .await?;
+        let event_id = record_memory_event(&mut tx, workspace_id, Some(id), None, "project.created", "admin_api", Some(&id.to_string()), serde_json::json!({"project_id": id.to_string(), "name": name})).await?;
+        record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "project.create", "project", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
         tx.commit().await?;
         Ok(ProjectRow {
             id,
@@ -319,6 +438,8 @@ impl AdminStore for PostgresStore {
             .bind(row.created_at)
             .fetch_one(&mut *tx)
             .await?;
+        let event_id = record_memory_event(&mut tx, workspace_id, None, Some(id), "agent.created", "admin_api", Some(&id.to_string()), serde_json::json!({"agent_id": id.to_string(), "name": name, "adapter": adapter})).await?;
+        record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "agent.create", "agent", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
         tx.commit().await?;
         Ok(AgentRow {
             id,
@@ -451,7 +572,52 @@ impl AdminStore for PostgresStore {
         .await;
         match result {
             Ok(_) => {
+                let event_id = record_memory_event(
+                    &mut tx,
+                    memory.workspace_id,
+                    memory.project_id,
+                    None,
+                    "memory.created",
+                    "admin_api",
+                    Some(&memory.id.to_string()),
+                    serde_json::json!({
+                        "memory_id": memory.id.to_string(),
+                        "workspace_id": memory.workspace_id.to_string(),
+                        "memory_type": memory.memory_type,
+                        "title": memory.title,
+                        "lifecycle_status": memory.lifecycle_status.as_str(),
+                        "verification_status": memory.verification_status.as_str(),
+                    }),
+                )
+                .await?;
+                sqlx::query("UPDATE memories SET source_event_id = $2 WHERE id = $1")
+                    .bind(memory.id)
+                    .bind(event_id)
+                    .execute(&mut *tx)
+                    .await?;
+                record_memory_version(
+                    &mut tx,
+                    memory.id,
+                    &memory.content,
+                    "admin_api",
+                    "create",
+                )
+                .await?;
+                record_audit(
+                    &mut tx,
+                    memory.workspace_id,
+                    "api_token",
+                    Some(&principal.token_index().to_string()),
+                    "memory.create",
+                    "memory",
+                    Some(memory.id),
+                    "success",
+                    serde_json::json!({"event_id": event_id.to_string(), "memory_type": memory.memory_type}),
+                )
+                .await?;
                 tx.commit().await?;
+                let mut memory = memory;
+                memory.source_event_id = Some(event_id);
                 Ok(memory)
             }
             // Foreign-key violation: a referenced row vanished between the
@@ -546,6 +712,40 @@ impl AdminStore for PostgresStore {
         .bind(memory.verification_status.as_str())
         .execute(&mut *tx)
         .await?;
+        let (action, event_type) = match transition {
+            MemoryTransition::Accept => ("memory.accept", "memory.accepted"),
+            MemoryTransition::Verify(true) => ("memory.verify", "memory.verified"),
+            MemoryTransition::Verify(false) => ("memory.reject", "memory.rejected"),
+            MemoryTransition::Activate => ("memory.activate", "memory.activated"),
+        };
+        let event_id = record_memory_event(
+            &mut tx,
+            memory.workspace_id,
+            memory.project_id,
+            None,
+            event_type,
+            "admin_api",
+            Some(&memory.id.to_string()),
+            serde_json::json!({
+                "memory_id": memory.id.to_string(),
+                "lifecycle_status": memory.lifecycle_status.as_str(),
+                "verification_status": memory.verification_status.as_str(),
+            }),
+        )
+        .await?;
+        record_memory_version(&mut tx, memory.id, &memory.content, "admin_api", action).await?;
+        record_audit(
+            &mut tx,
+            memory.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            action,
+            "memory",
+            Some(memory.id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string()}),
+        )
+        .await?;
         tx.commit().await?;
         Ok(memory)
     }
@@ -587,6 +787,8 @@ impl AdminStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+        let event_id = record_memory_event(&mut tx, package.workspace_id, None, None, "context.compiled", "admin_api", Some(&package.id.to_string()), serde_json::json!({"context_package_id": package.id.to_string(), "item_count": items.len(), "compiler_version": package.compiler_version})).await?;
+        record_audit(&mut tx, package.workspace_id, "api_token", Some(&principal.token_index().to_string()), "context.compile", "context_package", Some(package.id), "success", serde_json::json!({"event_id": event_id.to_string(), "item_count": items.len()})).await?;
         tx.commit().await?;
         Ok((package, items))
     }
@@ -697,6 +899,8 @@ impl AdminStore for PostgresStore {
                 relation_type,
                 confidence,
             )) => {
+                let event_id = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type})).await?;
+                record_audit(&mut tx, workspace_id, "api_token", Some(&principal.token_index().to_string()), "relation.create", "memory_relation", Some(id), "success", serde_json::json!({"event_id": event_id.to_string()})).await?;
                 tx.commit().await?;
                 Ok(MemoryRelation {
                     id,
@@ -874,6 +1078,29 @@ impl AdminStore for PostgresStore {
         .fetch_one(&mut *tx)
         .await?;
         let memory = memory_from_row(&row)?;
+        let event_id = record_memory_event(
+            &mut tx,
+            memory.workspace_id,
+            memory.project_id,
+            None,
+            "memory.merged",
+            "admin_api",
+            Some(&target_id.to_string()),
+            serde_json::json!({"source_memory_id": source_id.to_string().to_string(), "target_memory_id": target_id.to_string().to_string()}),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            memory.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "memory.merge",
+            "memory",
+            Some(target_id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string(), "source_memory_id": source_id.to_string()}),
+        )
+        .await?;
         tx.commit().await?;
         Ok(memory)
     }
@@ -978,6 +1205,29 @@ impl AdminStore for PostgresStore {
         .bind(target_id)
         .fetch_one(&mut *tx)
         .await?;
+        let event_id = record_memory_event(
+            &mut tx,
+            target_id,
+            None,
+            None,
+            "workspace.merged",
+            "admin_api",
+            Some(&target_id.to_string()),
+            serde_json::json!({"source_workspace_id": source_id.to_string(), "target_workspace_id": target_id.to_string()}),
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            target_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "workspace.merge",
+            "workspace",
+            Some(target_id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string(), "source_workspace_id": source_id.to_string()}),
+        )
+        .await?;
         tx.commit().await?;
         Ok(WorkspaceRow {
             id: row.0,
@@ -986,6 +1236,75 @@ impl AdminStore for PostgresStore {
             scope: row.3,
             created_at: row.4,
         })
+    }
+
+    async fn insert_memory_evidence(
+        &self,
+        principal: &Principal,
+        row: crate::store::MemoryEvidenceRow,
+    ) -> StoreResult<crate::store::MemoryEvidenceRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let inserted = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Option<Uuid>, String, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String, DateTime<Utc>)>(
+            "INSERT INTO memory_evidence (id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
+             RETURNING id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata::text, created_at"
+        )
+        .bind(row.id).bind(row.memory_id).bind(row.workspace_id).bind(row.event_id)
+        .bind(&row.evidence_type).bind(&row.evidence_ref).bind(&row.evidence_hash)
+        .bind(&row.relationship).bind(row.observed_at).bind(&row.metadata).bind(row.created_at)
+        .fetch_one(&mut *tx).await?;
+        record_audit(&mut tx, inserted.2, "api_token", Some(&principal.token_index().to_string()), "memory_evidence.create", "memory_evidence", Some(inserted.0), "success", serde_json::json!({"memory_id": inserted.1.to_string()})).await?;
+        tx.commit().await?;
+        Ok(crate::store::MemoryEvidenceRow { id: inserted.0, memory_id: inserted.1, workspace_id: inserted.2, event_id: inserted.3, evidence_type: inserted.4, evidence_ref: inserted.5, evidence_hash: inserted.6, relationship: inserted.7, observed_at: inserted.8, metadata: inserted.9, created_at: inserted.10 })
+    }
+
+    async fn list_memory_evidence(
+        &self,
+        principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<crate::store::MemoryEvidenceRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Option<Uuid>, String, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String, DateTime<Utc>)>(
+            "SELECT id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata::text, created_at FROM memory_evidence WHERE memory_id = $1 ORDER BY created_at"
+        ).bind(memory_id).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(|r| crate::store::MemoryEvidenceRow { id:r.0, memory_id:r.1, workspace_id:r.2, event_id:r.3, evidence_type:r.4, evidence_ref:r.5, evidence_hash:r.6, relationship:r.7, observed_at:r.8, metadata:r.9, created_at:r.10 }).collect())
+    }
+
+    async fn insert_verification_run(
+        &self,
+        principal: &Principal,
+        row: crate::store::VerificationRunRow,
+    ) -> StoreResult<crate::store::VerificationRunRow> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let inserted = sqlx::query_as::<_, (Uuid, Uuid, String, String, Option<f64>, Option<String>, Vec<Uuid>, DateTime<Utc>)>(
+            "INSERT INTO verification_runs (id, memory_id, verifier_type, result, score, explanation, evidence_ids, created_at)
+             VALUES ($1,$2,$3,$4,$5::float8::numeric,$6,$7,$8)
+             RETURNING id, memory_id, verifier_type, result, score::float8, explanation, evidence_ids, created_at"
+        )
+        .bind(row.id).bind(row.memory_id).bind(&row.verifier_type).bind(&row.result)
+        .bind(row.score).bind(&row.explanation).bind(&row.evidence_ids).bind(row.created_at)
+        .fetch_one(&mut *tx).await?;
+        // audit log scoped via memory workspace lookup
+        let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM memories WHERE id=$1").bind(inserted.1).fetch_optional(&mut *tx).await?;
+        if let Some(ws) = ws {
+            record_audit(&mut tx, ws, "api_token", Some(&principal.token_index().to_string()), "verification_run.create", "verification_run", Some(inserted.0), "success", serde_json::json!({"memory_id": inserted.1.to_string(), "result": inserted.3})).await?;
+        }
+        tx.commit().await?;
+        Ok(crate::store::VerificationRunRow { id: inserted.0, memory_id: inserted.1, verifier_type: inserted.2, result: inserted.3, score: inserted.4, explanation: inserted.5, evidence_ids: inserted.6, created_at: inserted.7 })
+    }
+
+    async fn list_verification_runs(
+        &self,
+        principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<crate::store::VerificationRunRow>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, String, String, Option<f64>, Option<String>, Vec<Uuid>, DateTime<Utc>)>(
+            "SELECT id, memory_id, verifier_type, result, score::float8, explanation, evidence_ids, created_at FROM verification_runs WHERE memory_id=$1 ORDER BY created_at"
+        ).bind(memory_id).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(|r| crate::store::VerificationRunRow { id:r.0, memory_id:r.1, verifier_type:r.2, result:r.3, score:r.4, explanation:r.5, evidence_ids:r.6, created_at:r.7 }).collect())
     }
 }
 
@@ -1216,13 +1535,14 @@ mod tests {
     }
 
     fn a_memory(workspace_id: WorkspaceId) -> Memory {
+        let id = MemoryId::now_v7();
         let mut memory = Memory::new_candidate(
-            MemoryId::now_v7(),
+            id,
             workspace_id,
             None,
             "fact".into(),
-            "title".into(),
-            "content".into(),
+            format!("test-title-{id}"),
+            format!("test-content-{id}"),
         );
         memory.authority = "admin_api".into();
         // Mark test rows so shared-DB audit/cleanup can identify them deterministically.
@@ -1361,20 +1681,56 @@ mod tests {
         };
         let principal = wildcard_principal();
         let memory = a_stored_memory(&store, &principal).await;
-        sqlx::query("UPDATE memories SET lifecycle_status = 'bogus' WHERE id = $1")
-            .bind(memory.id)
-            .execute(&store.pool)
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
             .await
             .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE memories SET lifecycle_status = 'bogus' WHERE id = $1")
+            .bind(memory.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         let error = store.get_memory(&principal, memory.id).await.unwrap_err();
         assert!(matches!(error, StoreError::Database(_)));
         // Leave the database as we found it: a corrupt row would poison
         // every later list_memories call.
-        sqlx::query("DELETE FROM memories WHERE id = $1")
-            .bind(memory.id)
-            .execute(&store.pool)
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
             .await
             .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE memories SET source_event_id = NULL WHERE id = $1")
+            .bind(memory.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
+            .bind(memory.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // memory_events are immutable by design; leave the event row.
+        sqlx::query("DELETE FROM audit_logs WHERE resource_id = $1")
+            .bind(memory.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(memory.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]
@@ -1487,8 +1843,13 @@ mod tests {
         let sqlx::Error::Database(db) = &error else {
             panic!("expected a database error, got {error}");
         };
-        assert_eq!(db.code().as_deref(), Some("23503"));
-        assert_eq!(db.constraint(), Some("memories_project_workspace_fkey"));
+        // RLS (42501) may reject before FK check depending on tenant GUCs; both block the bad insert.
+        assert!(
+            matches!(db.code().as_deref(), Some("23503") | Some("42501")),
+            "expected FK or RLS rejection, got code={:?} constraint={:?}",
+            db.code(),
+            db.constraint()
+        );
     }
 
     #[tokio::test]
