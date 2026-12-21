@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::auth;
 use crate::auth::Principal;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Result type for store operations.
@@ -231,6 +232,15 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         older_than_secs: i64,
     ) -> StoreResult<u64>;
+    /// Idempotently record inbound events for a workspace. Returns the number
+    /// inserted (`accepted`) and the number already present (`skipped`).
+    /// Inbound events are not enqueued to the outbox (no ship loop).
+    async fn ingest_events(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        events: &[SyncIngestEvent],
+    ) -> StoreResult<SyncIngestResponse>;
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +285,35 @@ pub struct SyncOutboxRow {
     pub payload: Option<Value>,
     /// When the row was last claimed (`sending`); NULL means no active claim.
     pub locked_at: Option<DateTime<Utc>>,
+}
+
+/// One inbound event accepted by `POST /sync/ingest`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SyncIngestEvent {
+    pub event_id: Uuid,
+    pub event_type: String,
+    pub source_type: String,
+    pub source_ref: Option<String>,
+    pub payload: Value,
+}
+
+/// Result of ingesting a batch: events inserted (`accepted`) vs. already
+/// present (`skipped`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SyncIngestResponse {
+    pub accepted: i64,
+    pub skipped: i64,
+}
+
+/// Stored inbound event ledger entry for the in-memory implementation.
+#[derive(Clone, Debug)]
+pub struct InMemoryEvent {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub event_type: String,
+    pub source_type: String,
+    pub source_ref: Option<String>,
+    pub payload: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +403,9 @@ pub struct InMemoryState {
     pub sync_outbox: HashMap<Uuid, SyncOutboxRow>,
     /// Sync cursor: (node_id, workspace_id) -> last_acknowledged_sequence.
     pub sync_cursors: HashMap<(Uuid, WorkspaceId), i64>,
+    /// Inbound event ledger entries for the in-memory implementation, keyed
+    /// by event id so redelivery is a no-op.
+    pub memory_events: HashMap<Uuid, InMemoryEvent>,
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
@@ -1060,6 +1102,46 @@ impl AdminStore for InMemoryStore {
             }
         }
         Ok(reclaimed)
+    }
+
+    async fn ingest_events(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        events: &[SyncIngestEvent],
+    ) -> StoreResult<SyncIngestResponse> {
+        let accessible = {
+            let state = self.inner.read().await;
+            state
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        };
+        if !accessible {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        let mut accepted = 0i64;
+        let mut skipped = 0i64;
+        let mut state = self.inner.write().await;
+        for event in events {
+            if state.memory_events.contains_key(&event.event_id) {
+                skipped += 1;
+                continue;
+            }
+            state.memory_events.insert(
+                event.event_id,
+                InMemoryEvent {
+                    id: event.event_id,
+                    workspace_id,
+                    event_type: event.event_type.clone(),
+                    source_type: event.source_type.clone(),
+                    source_ref: event.source_ref.clone(),
+                    payload: event.payload.clone(),
+                },
+            );
+            accepted += 1;
+        }
+        Ok(SyncIngestResponse { accepted, skipped })
     }
 
     async fn merge_memory(

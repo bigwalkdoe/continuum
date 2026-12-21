@@ -1994,6 +1994,52 @@ impl AdminStore for PostgresStore {
         tx.commit().await?;
         Ok(reclaimed)
     }
+
+    async fn ingest_events(
+        &self,
+        principal: &Principal,
+        workspace_id: Uuid,
+        events: &[crate::store::SyncIngestEvent],
+    ) -> StoreResult<crate::store::SyncIngestResponse> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // RLS scopes the workspace read; an invisible workspace is not
+        // ingestible.
+        let visible: Option<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if visible.is_none() {
+            tx.rollback().await.ok();
+            return Err(StoreError::NotFound("workspace"));
+        }
+        let mut accepted = 0i64;
+        let mut skipped = 0i64;
+        for event in events {
+            // Preserve the originator's event id (dedupe key) but assign a
+            // fresh local sequence; inbound events are not enqueued so they
+            // cannot ship back to the origin.
+            let (_event_id, inserted) = record_memory_event(
+                &mut tx,
+                workspace_id,
+                None,
+                None,
+                &event.event_type,
+                &event.source_type,
+                event.source_ref.as_deref(),
+                event.payload.clone(),
+                Some(event.event_id),
+                false,
+            )
+            .await?;
+            if inserted {
+                accepted += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(crate::store::SyncIngestResponse { accepted, skipped })
+    }
 }
 
 /// Parses a stored relation type, surfacing corrupt text as a store error.
@@ -3468,6 +3514,83 @@ mod tests {
             .unwrap();
         let max_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence_number), 0) FROM memory_events WHERE workspace_id=$1",
+        )
+        .bind(ws.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(seq, max_seq, "receiver assigns its own next sequence");
+
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_ingest_idempotent() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let eid = Uuid::now_v7();
+        let event = crate::store::SyncIngestEvent {
+            event_id: eid,
+            event_type: "memory.created".to_string(),
+            source_type: "admin_api".to_string(),
+            source_ref: None,
+            payload: serde_json::json!({"memory_id": eid.to_string()}),
+        };
+
+        let first = store
+            .ingest_events(&principal, ws.id, std::slice::from_ref(&event))
+            .await
+            .unwrap();
+        assert_eq!(first.accepted, 1);
+        assert_eq!(first.skipped, 0);
+
+        let second = store
+            .ingest_events(&principal, ws.id, std::slice::from_ref(&event))
+            .await
+            .unwrap();
+        assert_eq!(second.accepted, 0);
+        assert_eq!(second.skipped, 1);
+
+        // The event is in the ledger exactly once, with a fresh local sequence,
+        // and is not re-enqueued (no ship loop). Query in a tenant-scoped tx
+        // because both tables have forced RLS and this test pool has no GUCs.
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_events WHERE id = $1")
+            .bind(eid)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let outbox: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_outbox WHERE event_id = $1")
+                .bind(eid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(outbox, 0, "inbound events must not be re-enqueued");
+
+        let seq: i64 =
+            sqlx::query_scalar("SELECT sequence_number FROM memory_events WHERE id = $1")
+                .bind(eid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let max_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_number), 0) FROM memory_events WHERE workspace_id = $1",
         )
         .bind(ws.id)
         .fetch_one(&mut *tx)
