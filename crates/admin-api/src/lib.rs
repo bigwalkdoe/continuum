@@ -1158,7 +1158,7 @@ async fn create_relation(
         Err(StoreError::Conflict("duplicate relation")) => {
             // idempotent fallback
             let rels = state.store.list_relations(&principal, Some(workspace_id)).await.map_err(store_error)?;
-            rels.into_iter().find(|r| r.source_memory_id==source_memory_id && r.target_memory_id==target_memory_id && r.relation_type==relation_type)
+            rels.into_iter().find(|r| r.source_memory_id==source_memory_id && r.target_memory_id==target_memory_id && r.relation_type.as_str()==relation_type.as_str())
                 .ok_or_else(|| store_error(StoreError::Conflict("duplicate relation")))?
         }
         Err(e) => return Err(store_error(e)),
