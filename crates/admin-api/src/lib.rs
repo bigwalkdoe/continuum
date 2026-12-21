@@ -137,6 +137,9 @@ impl AdminApiServer {
             .route("/ingest", post(ingest_memory))
             .route("/graph/contradictions", get(graph_contradictions))
             .route("/graph/cycles", get(graph_cycles))
+            // Sync / replication (outbox + per-node cursors)
+            .route("/sync/outbox", get(list_sync_outbox))
+            .route("/sync/ack", post(ack_sync))
             // Premium
             .route("/premium/status", get(premium_status))
             .layer(axum::middleware::from_fn_with_state(
@@ -1635,6 +1638,103 @@ async fn get_latest_checkpoint(State(state): State<AppState>, Extension(principa
     state.store.get_session(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"session not found".to_string()})))?;
     let row = state.store.latest_checkpoint(&principal, session_id).await.map_err(store_error)?.ok_or_else(|| (StatusCode::NOT_FOUND, Json(ErrorResponse{error:"checkpoint not found".to_string()})))?;
     Ok(Json(checkpoint_response(&row)))
+}
+
+#[derive(Deserialize)]
+struct ListSyncOutboxQuery {
+    workspace_id: String,
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SyncOutboxEntryResponse {
+    id: String,
+    event_id: String,
+    workspace_id: String,
+    sequence_number: i64,
+    event_type: String,
+    sync_status: String,
+    attempts: i64,
+    created_at: String,
+}
+
+async fn list_sync_outbox(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Query(query): Query<ListSyncOutboxQuery>,
+) -> Result<Json<Vec<SyncOutboxEntryResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&query.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let limit = query.limit.unwrap_or(100);
+    if limit < 1 {
+        return Err(bad_request("limit must be positive"));
+    }
+    let rows = state
+        .store
+        .list_sync_outbox(&principal, workspace_id, query.after_seq, limit)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| SyncOutboxEntryResponse {
+                id: row.id.to_string(),
+                event_id: row.event_id.to_string(),
+                workspace_id: row.workspace_id.to_string(),
+                sequence_number: row.sequence_number,
+                event_type: row.event_type,
+                sync_status: row.sync_status,
+                attempts: row.attempts,
+                created_at: row.created_at.to_rfc3339(),
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AckSyncRequest {
+    node_id: String,
+    workspace_id: String,
+    sequence_number: i64,
+}
+
+#[derive(Serialize)]
+struct SyncCursorResponse {
+    node_id: String,
+    workspace_id: String,
+    last_acknowledged_sequence: i64,
+}
+
+async fn ack_sync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Json(payload): Json<AckSyncRequest>,
+) -> Result<Json<SyncCursorResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let node_id = Uuid::parse_str(&payload.node_id).map_err(|_| bad_request("invalid node_id"))?;
+    let workspace_id =
+        Uuid::parse_str(&payload.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    if payload.sequence_number < 0 {
+        return Err(bad_request("sequence_number must be non-negative"));
+    }
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let acknowledged = state
+        .store
+        .ack_sync(
+            &principal,
+            node_id,
+            workspace_id,
+            payload.sequence_number,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok(Json(SyncCursorResponse {
+        node_id: node_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        last_acknowledged_sequence: acknowledged,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -3389,5 +3489,112 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.as_array().unwrap().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Sync outbox / cursor endpoints
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_sync_ack_is_monotonic() {
+        let state = test_state();
+        let router = AdminApiServer::router(state);
+        let workspace_id = create_workspace_id(&router).await;
+        let node = "55555555-5555-4555-8555-555555555555";
+
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/sync/ack",
+            Some(TEST_TOKEN),
+            Some(&format!(
+                r#"{{"node_id":"{node}","workspace_id":"{workspace_id}","sequence_number":7}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["last_acknowledged_sequence"], 7);
+
+        // A stale ack never moves the cursor backwards.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/sync/ack",
+            Some(TEST_TOKEN),
+            Some(&format!(
+                r#"{{"node_id":"{node}","workspace_id":"{workspace_id}","sequence_number":3}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["last_acknowledged_sequence"], 7);
+
+        // Advancing works.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/sync/ack",
+            Some(TEST_TOKEN),
+            Some(&format!(
+                r#"{{"node_id":"{node}","workspace_id":"{workspace_id}","sequence_number":9}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["last_acknowledged_sequence"], 9);
+
+        // Negative sequences are rejected.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/sync/ack",
+            Some(TEST_TOKEN),
+            Some(&format!(
+                r#"{{"node_id":"{node}","workspace_id":"{workspace_id}","sequence_number":-1}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_sync_outbox_is_workspace_scoped() {
+        let state = scoped_state();
+        seed_tenants(&state).await;
+        let router = AdminApiServer::router(state);
+
+        // WS_TOKEN may read its own workspace's outbox (empty in memory).
+        let (status, body) = json_request(
+            &router,
+            "GET",
+            &format!("/sync/outbox?workspace_id={FIXTURE_WS_A}"),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.as_array().unwrap().is_empty());
+
+        // A foreign workspace is forbidden.
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            &format!("/sync/outbox?workspace_id={FIXTURE_WS_B}"),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Invalid workspace ids are 400.
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            "/sync/outbox?workspace_id=nope",
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

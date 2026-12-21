@@ -71,6 +71,8 @@ pub trait MemoryApi: Send + Sync {
     fn create_checkpoint(&self, session_id: &str, summary: &str, context_package_id: Option<&str>, last_event_id: Option<&str>) -> Result<serde_json::Value, String>;
     fn latest_checkpoint(&self, session_id: &str) -> Result<serde_json::Value, String>;
     fn ingest_memory(&self, workspace_id: &str, memory_type: &str, title: &str, content: &str, source_ref: Option<&str>) -> Result<serde_json::Value, String>;
+    fn list_sync_outbox(&self, workspace_id: &str, after_seq: Option<i64>, limit: Option<i64>) -> Result<serde_json::Value, String>;
+    fn ack_sync(&self, node_id: &str, workspace_id: &str, sequence_number: i64) -> Result<serde_json::Value, String>;
 }
 
 /// HTTP-backed implementation of [`MemoryApi`].
@@ -302,6 +304,18 @@ impl MemoryApi for HttpMemoryApi {
         if let Some(s) = source_ref { payload["source_ref"] = serde_json::json!(s); }
         let body = self.request("POST", "/ingest", Some(&payload))?;
         serde_json::from_str(&body).map_err(|e| format!("parse ingest: {e}"))
+    }
+    fn list_sync_outbox(&self, workspace_id: &str, after_seq: Option<i64>, limit: Option<i64>) -> Result<serde_json::Value, String> {
+        let mut path = format!("/sync/outbox?workspace_id={workspace_id}");
+        if let Some(a) = after_seq { path.push_str(&format!("&after_seq={a}")); }
+        if let Some(l) = limit { path.push_str(&format!("&limit={l}")); }
+        let body = self.request("GET", &path, None)?;
+        serde_json::from_str(&body).map_err(|e| format!("parse outbox: {e}"))
+    }
+    fn ack_sync(&self, node_id: &str, workspace_id: &str, sequence_number: i64) -> Result<serde_json::Value, String> {
+        let payload = serde_json::json!({"node_id": node_id, "workspace_id": workspace_id, "sequence_number": sequence_number});
+        let body = self.request("POST", "/sync/ack", Some(&payload))?;
+        serde_json::from_str(&body).map_err(|e| format!("parse ack: {e}"))
     }
 }
 

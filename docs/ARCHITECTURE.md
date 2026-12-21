@@ -643,12 +643,15 @@ CREATE TABLE sync_outbox (
     id UUID PRIMARY KEY,
     event_id UUID NOT NULL REFERENCES memory_events(id),
     node_id UUID NOT NULL,
+    workspace_id UUID NOT NULL REFERENCES workspaces(id),
     sequence_number BIGINT NOT NULL,
     sync_status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE(node_id, sequence_number)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE UNIQUE INDEX sync_outbox_node_ws_seq_key
+    ON sync_outbox (node_id, workspace_id, sequence_number);
 
 CREATE TABLE sync_cursors (
     node_id UUID NOT NULL,
