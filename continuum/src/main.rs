@@ -93,15 +93,20 @@ async fn main() -> anyhow::Result<()> {
 
     if allow_remote && !is_loopback(&args.host) {
         tracing::warn!(
-            "binding the admin API to non-loopback address {addr} without authentication \
-             (--allow-remote / CONTINUUM_ALLOW_REMOTE); unsafe outside a trusted network — see issue #6"
+            "binding the admin API to non-loopback address {addr} with --allow-remote / \
+             CONTINUUM_ALLOW_REMOTE; authentication is required, so verify the configured \
+             token scopes are appropriate for this network — see issue #6"
         );
     }
 
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("DATABASE_URL is required (PostgreSQL connection string)"))?;
     let store = continuum_admin_api::PostgresStore::connect(&database_url).await?;
-    let state = continuum_admin_api::AppState::from_store(std::sync::Arc::new(store));
+    let auth = std::sync::Arc::new(
+        continuum_admin_api::auth::AuthConfig::from_env()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+    );
+    let state = continuum_admin_api::AppState::with_auth(std::sync::Arc::new(store), auth);
     let app = continuum_admin_api::AdminApiServer::router(state);
 
     tracing::info!("Continuum admin API listening on http://{}", addr);
