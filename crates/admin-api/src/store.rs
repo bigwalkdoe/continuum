@@ -4,7 +4,7 @@
 //! test double; production runs on the PostgreSQL implementation in
 //! [`crate::postgres`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -13,6 +13,9 @@ use continuum_core::{AgentId, ContextPackageId, MemoryId, OrganizationId, Projec
 use continuum_memory::{Memory, MemoryRelation};
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+use crate::auth;
+use crate::auth::Principal;
 
 /// Result type for store operations.
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -41,52 +44,80 @@ pub enum MemoryTransition {
 }
 
 /// Persistence for every entity the admin API manages.
+///
+/// Every method takes the authenticated [`Principal`] so the store itself
+/// enforces tenant scope, not just the HTTP layer.
 #[async_trait]
 pub trait AdminStore: Send + Sync {
-    async fn insert_organization(&self, row: OrganizationRow) -> StoreResult<OrganizationRow>;
-    async fn list_organizations(&self) -> StoreResult<Vec<OrganizationRow>>;
-    async fn organization_exists(&self, id: OrganizationId) -> StoreResult<bool>;
+    async fn insert_organization(
+        &self,
+        principal: &Principal,
+        row: OrganizationRow,
+    ) -> StoreResult<OrganizationRow>;
+    async fn list_organizations(&self, principal: &Principal) -> StoreResult<Vec<OrganizationRow>>;
+    async fn organization_exists(
+        &self,
+        principal: &Principal,
+        id: OrganizationId,
+    ) -> StoreResult<bool>;
 
-    async fn insert_workspace(&self, row: WorkspaceRow) -> StoreResult<WorkspaceRow>;
-    async fn list_workspaces(&self) -> StoreResult<Vec<WorkspaceRow>>;
-    async fn workspace_exists(&self, id: WorkspaceId) -> StoreResult<bool>;
+    async fn insert_workspace(
+        &self,
+        principal: &Principal,
+        row: WorkspaceRow,
+    ) -> StoreResult<WorkspaceRow>;
+    async fn list_workspaces(&self, principal: &Principal) -> StoreResult<Vec<WorkspaceRow>>;
+    async fn workspace_exists(&self, principal: &Principal, id: WorkspaceId) -> StoreResult<bool>;
 
-    async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow>;
-    async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>>;
-    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool>;
+    async fn insert_project(
+        &self,
+        principal: &Principal,
+        row: ProjectRow,
+    ) -> StoreResult<ProjectRow>;
+    async fn list_projects(&self, principal: &Principal) -> StoreResult<Vec<ProjectRow>>;
+    async fn project_exists(&self, principal: &Principal, id: ProjectId) -> StoreResult<bool>;
 
-    async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow>;
-    async fn list_agents(&self) -> StoreResult<Vec<AgentRow>>;
+    async fn insert_agent(&self, principal: &Principal, row: AgentRow) -> StoreResult<AgentRow>;
+    async fn list_agents(&self, principal: &Principal) -> StoreResult<Vec<AgentRow>>;
 
-    async fn insert_device(&self, row: DeviceRow) -> StoreResult<DeviceRow>;
-    async fn list_devices(&self) -> StoreResult<Vec<DeviceRow>>;
+    async fn insert_device(&self, principal: &Principal, row: DeviceRow) -> StoreResult<DeviceRow>;
+    async fn list_devices(&self, principal: &Principal) -> StoreResult<Vec<DeviceRow>>;
 
-    async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory>;
-    async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>>;
-    async fn list_memories(&self) -> StoreResult<Vec<Memory>>;
+    async fn insert_memory(&self, principal: &Principal, memory: Memory) -> StoreResult<Memory>;
+    async fn get_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<Option<Memory>>;
+    async fn list_memories(&self, principal: &Principal) -> StoreResult<Vec<Memory>>;
     async fn list_memories_in_workspace(
         &self,
+        principal: &Principal,
         workspace_id: WorkspaceId,
     ) -> StoreResult<Vec<Memory>>;
     async fn transition_memory(
         &self,
+        principal: &Principal,
         id: MemoryId,
         transition: MemoryTransition,
     ) -> StoreResult<Memory>;
 
     async fn insert_context_package(
         &self,
+        principal: &Principal,
         package: ContextPackage,
         items: Vec<ContextItem>,
     ) -> StoreResult<(ContextPackage, Vec<ContextItem>)>;
     async fn get_context_package(
         &self,
+        principal: &Principal,
         id: ContextPackageId,
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>>;
 
-    async fn insert_relation(&self, relation: MemoryRelation) -> StoreResult<MemoryRelation>;
+    async fn insert_relation(
+        &self,
+        principal: &Principal,
+        relation: MemoryRelation,
+    ) -> StoreResult<MemoryRelation>;
     async fn list_relations(
         &self,
+        principal: &Principal,
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>>;
 }
@@ -159,7 +190,11 @@ impl InMemoryStore {
 
 #[async_trait]
 impl AdminStore for InMemoryStore {
-    async fn insert_organization(&self, row: OrganizationRow) -> StoreResult<OrganizationRow> {
+    async fn insert_organization(
+        &self,
+        _principal: &Principal,
+        row: OrganizationRow,
+    ) -> StoreResult<OrganizationRow> {
         self.inner
             .write()
             .await
@@ -168,22 +203,42 @@ impl AdminStore for InMemoryStore {
         Ok(row)
     }
 
-    async fn list_organizations(&self) -> StoreResult<Vec<OrganizationRow>> {
+    async fn list_organizations(&self, principal: &Principal) -> StoreResult<Vec<OrganizationRow>> {
         Ok(self
             .inner
             .read()
             .await
             .organizations
             .values()
+            .filter(|organization| principal.allows_org(organization.id))
             .cloned()
             .collect())
     }
 
-    async fn organization_exists(&self, id: OrganizationId) -> StoreResult<bool> {
-        Ok(self.inner.read().await.organizations.contains_key(&id))
+    async fn organization_exists(
+        &self,
+        _principal: &Principal,
+        id: OrganizationId,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .organizations
+            .iter()
+            .any(|(org_id, _)| *org_id == id))
     }
 
-    async fn insert_workspace(&self, row: WorkspaceRow) -> StoreResult<WorkspaceRow> {
+    async fn insert_workspace(
+        &self,
+        principal: &Principal,
+        row: WorkspaceRow,
+    ) -> StoreResult<WorkspaceRow> {
+        if let Some(organization_id) = row.organization_id {
+            if !principal.allows_org(organization_id) {
+                return Err(StoreError::NotFound("organization"));
+            }
+        }
         self.inner
             .write()
             .await
@@ -192,22 +247,42 @@ impl AdminStore for InMemoryStore {
         Ok(row)
     }
 
-    async fn list_workspaces(&self) -> StoreResult<Vec<WorkspaceRow>> {
+    async fn list_workspaces(&self, principal: &Principal) -> StoreResult<Vec<WorkspaceRow>> {
         Ok(self
             .inner
             .read()
             .await
             .workspaces
             .values()
+            .filter(|workspace| auth::workspace_accessible(principal, workspace))
             .cloned()
             .collect())
     }
 
-    async fn workspace_exists(&self, id: WorkspaceId) -> StoreResult<bool> {
-        Ok(self.inner.read().await.workspaces.contains_key(&id))
+    async fn workspace_exists(&self, _principal: &Principal, id: WorkspaceId) -> StoreResult<bool> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .workspaces
+            .iter()
+            .any(|(ws_id, _)| *ws_id == id))
     }
 
-    async fn insert_project(&self, row: ProjectRow) -> StoreResult<ProjectRow> {
+    async fn insert_project(
+        &self,
+        principal: &Principal,
+        row: ProjectRow,
+    ) -> StoreResult<ProjectRow> {
+        let state = self.inner.read().await;
+        if !state
+            .workspaces
+            .get(&row.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        drop(state);
         self.inner
             .write()
             .await
@@ -216,35 +291,98 @@ impl AdminStore for InMemoryStore {
         Ok(row)
     }
 
-    async fn list_projects(&self) -> StoreResult<Vec<ProjectRow>> {
-        Ok(self.inner.read().await.projects.values().cloned().collect())
+    async fn list_projects(&self, principal: &Principal) -> StoreResult<Vec<ProjectRow>> {
+        let workspaces = self.inner.read().await;
+        let accessible: Vec<WorkspaceId> = workspaces
+            .workspaces
+            .values()
+            .filter(|workspace| auth::workspace_accessible(principal, workspace))
+            .map(|workspace| workspace.id)
+            .collect();
+        drop(workspaces);
+        Ok(self
+            .inner
+            .read()
+            .await
+            .projects
+            .values()
+            .filter(|project| accessible.contains(&project.workspace_id))
+            .cloned()
+            .collect())
     }
 
-    async fn project_exists(&self, id: ProjectId) -> StoreResult<bool> {
-        Ok(self.inner.read().await.projects.contains_key(&id))
+    async fn project_exists(&self, principal: &Principal, id: ProjectId) -> StoreResult<bool> {
+        let (project_workspace, accessible) = {
+            let state = self.inner.read().await;
+            let project_workspace = state.projects.get(&id).map(|project| project.workspace_id);
+            let accessible = state
+                .workspaces
+                .values()
+                .filter(|workspace| auth::workspace_accessible(principal, workspace))
+                .map(|workspace| workspace.id)
+                .collect::<HashSet<_>>();
+            (project_workspace, accessible)
+        };
+        Ok(match project_workspace {
+            Some(workspace_id) => accessible.contains(&workspace_id),
+            None => false,
+        })
     }
 
-    async fn insert_agent(&self, row: AgentRow) -> StoreResult<AgentRow> {
+    async fn insert_agent(&self, principal: &Principal, row: AgentRow) -> StoreResult<AgentRow> {
+        let state = self.inner.read().await;
+        if !state
+            .workspaces
+            .get(&row.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        drop(state);
         self.inner.write().await.agents.insert(row.id, row.clone());
         Ok(row)
     }
 
-    async fn list_agents(&self) -> StoreResult<Vec<AgentRow>> {
-        Ok(self.inner.read().await.agents.values().cloned().collect())
+    async fn list_agents(&self, principal: &Principal) -> StoreResult<Vec<AgentRow>> {
+        let workspaces = self.inner.read().await;
+        let accessible: Vec<WorkspaceId> = workspaces
+            .workspaces
+            .values()
+            .filter(|workspace| auth::workspace_accessible(principal, workspace))
+            .map(|workspace| workspace.id)
+            .collect();
+        drop(workspaces);
+        Ok(self
+            .inner
+            .read()
+            .await
+            .agents
+            .values()
+            .filter(|agent| accessible.contains(&agent.workspace_id))
+            .cloned()
+            .collect())
     }
 
-    async fn insert_device(&self, row: DeviceRow) -> StoreResult<DeviceRow> {
+    async fn insert_device(
+        &self,
+        _principal: &Principal,
+        row: DeviceRow,
+    ) -> StoreResult<DeviceRow> {
         self.inner.write().await.devices.insert(row.id, row.clone());
         Ok(row)
     }
 
-    async fn list_devices(&self) -> StoreResult<Vec<DeviceRow>> {
+    async fn list_devices(&self, _principal: &Principal) -> StoreResult<Vec<DeviceRow>> {
         Ok(self.inner.read().await.devices.values().cloned().collect())
     }
 
-    async fn insert_memory(&self, memory: Memory) -> StoreResult<Memory> {
+    async fn insert_memory(&self, principal: &Principal, memory: Memory) -> StoreResult<Memory> {
         let mut state = self.inner.write().await;
-        if !state.workspaces.contains_key(&memory.workspace_id) {
+        if !state
+            .workspaces
+            .get(&memory.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        {
             return Err(StoreError::NotFound("workspace"));
         }
         if let Some(project_id) = memory.project_id {
@@ -263,18 +401,63 @@ impl AdminStore for InMemoryStore {
         Ok(memory)
     }
 
-    async fn get_memory(&self, id: MemoryId) -> StoreResult<Option<Memory>> {
-        Ok(self.inner.read().await.memories.get(&id).cloned())
+    async fn get_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<Option<Memory>> {
+        let state = self.inner.read().await;
+        let memory = state.memories.get(&id).cloned();
+        drop(state);
+        match memory {
+            Some(memory) => {
+                let state = self.inner.read().await;
+                let accessible = state
+                    .workspaces
+                    .get(&memory.workspace_id)
+                    .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+                drop(state);
+                if accessible {
+                    Ok(Some(memory))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
     }
 
-    async fn list_memories(&self) -> StoreResult<Vec<Memory>> {
-        Ok(self.inner.read().await.memories.values().cloned().collect())
+    async fn list_memories(&self, principal: &Principal) -> StoreResult<Vec<Memory>> {
+        let workspaces = self.inner.read().await;
+        let accessible: HashSet<WorkspaceId> = workspaces
+            .workspaces
+            .values()
+            .filter(|workspace| auth::workspace_accessible(principal, workspace))
+            .map(|workspace| workspace.id)
+            .collect();
+        drop(workspaces);
+        Ok(self
+            .inner
+            .read()
+            .await
+            .memories
+            .values()
+            .filter(|memory| accessible.contains(&memory.workspace_id))
+            .cloned()
+            .collect())
     }
 
     async fn list_memories_in_workspace(
         &self,
+        principal: &Principal,
         workspace_id: WorkspaceId,
     ) -> StoreResult<Vec<Memory>> {
+        let accessible = {
+            let state = self.inner.read().await;
+            state
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        };
+        if !accessible {
+            return Ok(Vec::new());
+        }
         Ok(self
             .inner
             .read()
@@ -288,9 +471,25 @@ impl AdminStore for InMemoryStore {
 
     async fn transition_memory(
         &self,
+        principal: &Principal,
         id: MemoryId,
         transition: MemoryTransition,
     ) -> StoreResult<Memory> {
+        // Check accessibility with an immutable borrow first, then take a
+        // mutable borrow for the transition.
+        let accessible = {
+            let state = self.inner.read().await;
+            let memory = state.memories.get(&id);
+            memory.is_some_and(|m| {
+                state
+                    .workspaces
+                    .get(&m.workspace_id)
+                    .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+            })
+        };
+        if !accessible {
+            return Err(StoreError::NotFound("memory"));
+        }
         let mut state = self.inner.write().await;
         let memory = state
             .memories
@@ -312,9 +511,19 @@ impl AdminStore for InMemoryStore {
 
     async fn insert_context_package(
         &self,
+        principal: &Principal,
         package: ContextPackage,
         items: Vec<ContextItem>,
     ) -> StoreResult<(ContextPackage, Vec<ContextItem>)> {
+        let state = self.inner.read().await;
+        if !state
+            .workspaces
+            .get(&package.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        drop(state);
         self.inner
             .write()
             .await
@@ -325,12 +534,40 @@ impl AdminStore for InMemoryStore {
 
     async fn get_context_package(
         &self,
+        principal: &Principal,
         id: ContextPackageId,
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>> {
-        Ok(self.inner.read().await.context_packages.get(&id).cloned())
+        let (package, accessible) = {
+            let state = self.inner.read().await;
+            let entry = state.context_packages.get(&id).cloned();
+            let accessible = entry.as_ref().is_some_and(|(package, _)| {
+                state
+                    .workspaces
+                    .get(&package.workspace_id)
+                    .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+            });
+            (entry, accessible)
+        };
+        if !accessible {
+            return Ok(None);
+        }
+        Ok(package)
     }
 
-    async fn insert_relation(&self, relation: MemoryRelation) -> StoreResult<MemoryRelation> {
+    async fn insert_relation(
+        &self,
+        principal: &Principal,
+        relation: MemoryRelation,
+    ) -> StoreResult<MemoryRelation> {
+        let state = self.inner.read().await;
+        if !state
+            .workspaces
+            .get(&relation.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+        {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        drop(state);
         let mut state = self.inner.write().await;
         let duplicate = state.relations.values().any(|existing| {
             existing.source_memory_id == relation.source_memory_id
@@ -346,24 +583,63 @@ impl AdminStore for InMemoryStore {
 
     async fn list_relations(
         &self,
+        principal: &Principal,
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>> {
-        Ok(self
-            .inner
-            .read()
-            .await
-            .relations
-            .values()
-            .filter(|relation| workspace_id.is_none_or(|id| relation.workspace_id == id))
-            .cloned()
-            .collect())
+        match workspace_id {
+            Some(workspace_id) => {
+                let accessible = {
+                    let state = self.inner.read().await;
+                    state
+                        .workspaces
+                        .get(&workspace_id)
+                        .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+                };
+                if !accessible {
+                    return Ok(Vec::new());
+                }
+                Ok(self
+                    .inner
+                    .read()
+                    .await
+                    .relations
+                    .values()
+                    .filter(|relation| relation.workspace_id == workspace_id)
+                    .cloned()
+                    .collect())
+            }
+            None => {
+                let workspaces = self.inner.read().await;
+                let accessible: HashSet<WorkspaceId> = workspaces
+                    .workspaces
+                    .values()
+                    .filter(|workspace| auth::workspace_accessible(principal, workspace))
+                    .map(|workspace| workspace.id)
+                    .collect();
+                drop(workspaces);
+                Ok(self
+                    .inner
+                    .read()
+                    .await
+                    .relations
+                    .values()
+                    .filter(|relation| accessible.contains(&relation.workspace_id))
+                    .cloned()
+                    .collect())
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Principal;
     use continuum_core::{MemoryLifecycleState, MemoryVerificationStatus};
+
+    fn principal() -> Principal {
+        Principal::wildcard_principal()
+    }
 
     fn candidate(workspace_id: WorkspaceId) -> Memory {
         Memory::new_candidate(
@@ -385,7 +661,10 @@ mod tests {
             scope: "personal".to_string(),
             created_at: Utc::now(),
         };
-        let workspace = store.insert_workspace(workspace).await.unwrap();
+        let workspace = store
+            .insert_workspace(&principal(), workspace)
+            .await
+            .unwrap();
         (store, workspace.id)
     }
 
@@ -393,7 +672,7 @@ mod tests {
     async fn in_memory_memory_requires_existing_workspace() {
         let store = InMemoryStore::new();
         let error = store
-            .insert_memory(candidate(Uuid::now_v7()))
+            .insert_memory(&principal(), candidate(Uuid::now_v7()))
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound("workspace")));
@@ -404,21 +683,24 @@ mod tests {
         let (store, workspace_id) = store_with_workspace().await;
         let mut memory = candidate(workspace_id);
         memory.project_id = Some(Uuid::now_v7());
-        let error = store.insert_memory(memory).await.unwrap_err();
+        let error = store.insert_memory(&principal(), memory).await.unwrap_err();
         assert!(matches!(error, StoreError::NotFound("project")));
     }
 
     #[tokio::test]
     async fn in_memory_lifecycle_transitions() {
         let (store, workspace_id) = store_with_workspace().await;
-        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let memory = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
         let accepted = store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal(), memory.id, MemoryTransition::Accept)
             .await
             .unwrap();
         assert_eq!(accepted.lifecycle_status, MemoryLifecycleState::Accepted);
         let verified = store
-            .transition_memory(memory.id, MemoryTransition::Verify(true))
+            .transition_memory(&principal(), memory.id, MemoryTransition::Verify(true))
             .await
             .unwrap();
         assert_eq!(verified.lifecycle_status, MemoryLifecycleState::Verified);
@@ -427,7 +709,7 @@ mod tests {
             MemoryVerificationStatus::Verified
         );
         let active = store
-            .transition_memory(memory.id, MemoryTransition::Activate)
+            .transition_memory(&principal(), memory.id, MemoryTransition::Activate)
             .await
             .unwrap();
         assert_eq!(active.lifecycle_status, MemoryLifecycleState::Active);
@@ -436,13 +718,16 @@ mod tests {
     #[tokio::test]
     async fn in_memory_double_accept_fails() {
         let (store, workspace_id) = store_with_workspace().await;
-        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let memory = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
         store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal(), memory.id, MemoryTransition::Accept)
             .await
             .unwrap();
         let error = store
-            .transition_memory(memory.id, MemoryTransition::Accept)
+            .transition_memory(&principal(), memory.id, MemoryTransition::Accept)
             .await
             .unwrap_err();
         match error {
@@ -457,7 +742,7 @@ mod tests {
     async fn in_memory_unknown_memory_is_not_found() {
         let store = InMemoryStore::new();
         let error = store
-            .transition_memory(Uuid::now_v7(), MemoryTransition::Accept)
+            .transition_memory(&principal(), Uuid::now_v7(), MemoryTransition::Accept)
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound("memory")));
@@ -468,7 +753,10 @@ mod tests {
         use continuum_continuity::assemble_context_package;
 
         let (store, workspace_id) = store_with_workspace().await;
-        let memory = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let memory = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
         let (package, items) = assemble_context_package(
             workspace_id,
             "task",
@@ -479,13 +767,13 @@ mod tests {
             &[(memory.id, 1, Some(0.5), "reason".to_string())],
         );
         let (stored_pkg, stored_items) = store
-            .insert_context_package(package.clone(), items.clone())
+            .insert_context_package(&principal(), package.clone(), items.clone())
             .await
             .unwrap();
         assert_eq!(stored_pkg.id, package.id);
         assert_eq!(stored_items.len(), 1);
         let (read_pkg, read_items) = store
-            .get_context_package(package.id)
+            .get_context_package(&principal(), package.id)
             .await
             .unwrap()
             .unwrap();
@@ -512,12 +800,27 @@ mod tests {
             scope: "personal".into(),
             created_at: Utc::now(),
         };
-        store.insert_workspace(ws1.clone()).await.unwrap();
-        store.insert_workspace(ws2.clone()).await.unwrap();
-        let in_ws1 = store.insert_memory(candidate(ws1.id)).await.unwrap();
-        store.insert_memory(candidate(ws2.id)).await.unwrap();
+        store
+            .insert_workspace(&principal(), ws1.clone())
+            .await
+            .unwrap();
+        store
+            .insert_workspace(&principal(), ws2.clone())
+            .await
+            .unwrap();
+        let in_ws1 = store
+            .insert_memory(&principal(), candidate(ws1.id))
+            .await
+            .unwrap();
+        store
+            .insert_memory(&principal(), candidate(ws2.id))
+            .await
+            .unwrap();
 
-        let listed = store.list_memories_in_workspace(ws1.id).await.unwrap();
+        let listed = store
+            .list_memories_in_workspace(&principal(), ws1.id)
+            .await
+            .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, in_ws1.id);
     }
@@ -526,7 +829,7 @@ mod tests {
     async fn in_memory_unknown_context_package_is_none() {
         let store = InMemoryStore::new();
         assert!(store
-            .get_context_package(Uuid::now_v7())
+            .get_context_package(&principal(), Uuid::now_v7())
             .await
             .unwrap()
             .is_none());
@@ -546,30 +849,51 @@ mod tests {
     #[tokio::test]
     async fn in_memory_relation_round_trip_and_filter() {
         let (store, workspace_id) = store_with_workspace().await;
-        let source = store.insert_memory(candidate(workspace_id)).await.unwrap();
-        let target = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let source = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let target = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
         let relation = a_relation(workspace_id, source.id, target.id);
-        let stored = store.insert_relation(relation.clone()).await.unwrap();
+        let stored = store
+            .insert_relation(&principal(), relation.clone())
+            .await
+            .unwrap();
         assert_eq!(stored.id, relation.id);
-        let all = store.list_relations(None).await.unwrap();
+        let all = store.list_relations(&principal(), None).await.unwrap();
         assert!(all.iter().any(|r| r.id == relation.id));
-        let scoped = store.list_relations(Some(workspace_id)).await.unwrap();
+        let scoped = store
+            .list_relations(&principal(), Some(workspace_id))
+            .await
+            .unwrap();
         assert_eq!(scoped.len(), 1);
-        let other = store.list_relations(Some(Uuid::now_v7())).await.unwrap();
+        let other = store
+            .list_relations(&principal(), Some(Uuid::now_v7()))
+            .await
+            .unwrap();
         assert!(other.is_empty());
     }
 
     #[tokio::test]
     async fn in_memory_duplicate_relation_is_conflict() {
         let (store, workspace_id) = store_with_workspace().await;
-        let source = store.insert_memory(candidate(workspace_id)).await.unwrap();
-        let target = store.insert_memory(candidate(workspace_id)).await.unwrap();
+        let source = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let target = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
         store
-            .insert_relation(a_relation(workspace_id, source.id, target.id))
+            .insert_relation(&principal(), a_relation(workspace_id, source.id, target.id))
             .await
             .unwrap();
         let error = store
-            .insert_relation(a_relation(workspace_id, source.id, target.id))
+            .insert_relation(&principal(), a_relation(workspace_id, source.id, target.id))
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::Conflict("duplicate relation")));

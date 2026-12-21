@@ -33,6 +33,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      # Use the restricted app role (NOBYPASSRLS) so Postgres RLS enforces
+      # tenant scope. For existing volumes, apply db/migrations/002_app_role_and_rls.sql first.
       DATABASE_URL: postgres://<redacted>:<redacted>@postgres:5432/continuum
       RUST_LOG: info
       HOST: 0.0.0.0

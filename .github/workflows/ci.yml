@@ -83,4 +83,6 @@ jobs:
           tags: continuum-postgres:ci
 
       - name: Validate compose config
+        env:
+          CONTINUUM_API_TOKENS: '[{"token":"ci","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
         run: docker compose config --quiet

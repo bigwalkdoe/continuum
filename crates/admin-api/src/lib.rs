@@ -344,7 +344,7 @@ async fn list_organizations(
 ) -> Result<Json<Vec<OrganizationResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let organizations = state
         .store
-        .list_organizations()
+        .list_organizations(&principal)
         .await
         .map_err(store_error)?;
     let mut out: Vec<OrganizationResponse> = organizations
@@ -375,7 +375,7 @@ async fn create_organization(
     };
     let row = state
         .store
-        .insert_organization(row)
+        .insert_organization(&principal, row)
         .await
         .map_err(store_error)?;
     // Bootstrap: the creating token can immediately use the new organization.
@@ -391,7 +391,11 @@ async fn list_workspaces(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<WorkspaceResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+    let workspaces = state
+        .store
+        .list_workspaces(&principal)
+        .await
+        .map_err(store_error)?;
     let mut out: Vec<WorkspaceResponse> = workspaces
         .iter()
         .filter(|workspace| auth::workspace_accessible(&principal, workspace))
@@ -426,21 +430,13 @@ async fn create_workspace(
     if let Some(org_id) = org_id {
         if !state
             .store
-            .organization_exists(org_id)
+            .organization_exists(&principal, org_id)
             .await
             .map_err(store_error)?
         {
             return Err(bad_request("organization not found"));
         }
-        let organizations = state
-            .store
-            .list_organizations()
-            .await
-            .map_err(store_error)?;
-        if !organizations
-            .iter()
-            .any(|organization| organization.id == org_id && principal.allows_org(org_id))
-        {
+        if !principal.allows_org(org_id) {
             return Err(forbidden("organization not accessible"));
         }
     }
@@ -453,7 +449,7 @@ async fn create_workspace(
     };
     let row = state
         .store
-        .insert_workspace(row)
+        .insert_workspace(&principal, row)
         .await
         .map_err(store_error)?;
     // The creator can always see the workspace it just made (personal
@@ -472,9 +468,13 @@ async fn list_projects(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<ProjectResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let workspaces = workspaces_by_id(&state).await?;
+    let workspaces = workspaces_by_id(&state, &principal).await?;
     let allowed = accessible_workspace_ids(&principal, &workspaces);
-    let projects = state.store.list_projects().await.map_err(store_error)?;
+    let projects = state
+        .store
+        .list_projects(&principal)
+        .await
+        .map_err(store_error)?;
     let mut out: Vec<ProjectResponse> = projects
         .iter()
         .filter(|project| allowed.contains(&project.workspace_id))
@@ -506,8 +506,8 @@ async fn create_project(
             ))
         }
     };
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
 
     let row = ProjectRow {
         id: Uuid::now_v7(),
@@ -516,7 +516,11 @@ async fn create_project(
         external_ref: payload.external_ref,
         created_at: Utc::now(),
     };
-    let row = state.store.insert_project(row).await.map_err(store_error)?;
+    let row = state
+        .store
+        .insert_project(&principal, row)
+        .await
+        .map_err(store_error)?;
     Ok(Json(ProjectResponse {
         id: row.id.to_string(),
         workspace_id: row.workspace_id.to_string(),
@@ -530,9 +534,13 @@ async fn list_agents(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<AgentResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let workspaces = workspaces_by_id(&state).await?;
+    let workspaces = workspaces_by_id(&state, &principal).await?;
     let allowed = accessible_workspace_ids(&principal, &workspaces);
-    let agents = state.store.list_agents().await.map_err(store_error)?;
+    let agents = state
+        .store
+        .list_agents(&principal)
+        .await
+        .map_err(store_error)?;
     let mut out: Vec<AgentResponse> = agents
         .iter()
         .filter(|agent| allowed.contains(&agent.workspace_id))
@@ -564,8 +572,8 @@ async fn create_agent(
             ))
         }
     };
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
 
     let row = AgentRow {
         id: Uuid::now_v7(),
@@ -574,7 +582,11 @@ async fn create_agent(
         adapter: payload.adapter,
         created_at: Utc::now(),
     };
-    let row = state.store.insert_agent(row).await.map_err(store_error)?;
+    let row = state
+        .store
+        .insert_agent(&principal, row)
+        .await
+        .map_err(store_error)?;
     Ok(Json(AgentResponse {
         id: row.id.to_string(),
         workspace_id: row.workspace_id.to_string(),
@@ -586,10 +598,11 @@ async fn create_agent(
 
 async fn list_devices(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<DeviceResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let mut out: Vec<DeviceResponse> = state
         .store
-        .list_devices()
+        .list_devices(&principal)
         .await
         .map_err(store_error)?
         .iter()
@@ -605,6 +618,7 @@ async fn list_devices(
 
 async fn create_device(
     State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
     Json(payload): Json<CreateDeviceRequest>,
 ) -> Result<Json<DeviceResponse>, (StatusCode, Json<ErrorResponse>)> {
     let row = DeviceRow {
@@ -612,7 +626,11 @@ async fn create_device(
         node_id: payload.node_id,
         created_at: Utc::now(),
     };
-    let row = state.store.insert_device(row).await.map_err(store_error)?;
+    let row = state
+        .store
+        .insert_device(&principal, row)
+        .await
+        .map_err(store_error)?;
     Ok(Json(DeviceResponse {
         id: row.id.to_string(),
         node_id: row.node_id,
@@ -624,9 +642,13 @@ async fn list_memories(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
 ) -> Result<Json<Vec<MemoryResponse>>, (StatusCode, Json<ErrorResponse>)> {
-    let workspaces = workspaces_by_id(&state).await?;
+    let workspaces = workspaces_by_id(&state, &principal).await?;
     let allowed = accessible_workspace_ids(&principal, &workspaces);
-    let memories = state.store.list_memories().await.map_err(store_error)?;
+    let memories = state
+        .store
+        .list_memories(&principal)
+        .await
+        .map_err(store_error)?;
     let mut out: Vec<MemoryResponse> = memories
         .iter()
         .filter(|memory| allowed.contains(&memory.workspace_id))
@@ -652,8 +674,7 @@ async fn create_memory(
             ))
         }
     };
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
+    workspace_permission(&state, &principal, workspace_id).await?;
     let project_id = payload
         .project_id
         .as_deref()
@@ -671,7 +692,7 @@ async fn create_memory(
 
     let memory = state
         .store
-        .insert_memory(memory)
+        .insert_memory(&principal, memory)
         .await
         .map_err(store_error)?;
     Ok(Json(memory_response(&memory)))
@@ -717,7 +738,7 @@ async fn accept_memory(
     accessible_memory(&state, &principal, memory_id).await?;
     let memory = state
         .store
-        .transition_memory(memory_id, MemoryTransition::Accept)
+        .transition_memory(&principal, memory_id, MemoryTransition::Accept)
         .await
         .map_err(store_error)?;
     Ok(Json(memory_response(&memory)))
@@ -759,7 +780,7 @@ async fn verify_memory(
     accessible_memory(&state, &principal, memory_id).await?;
     let memory = state
         .store
-        .transition_memory(memory_id, MemoryTransition::Verify(verified))
+        .transition_memory(&principal, memory_id, MemoryTransition::Verify(verified))
         .await
         .map_err(store_error)?;
     Ok(Json(memory_response(&memory)))
@@ -785,7 +806,7 @@ async fn activate_memory(
     accessible_memory(&state, &principal, memory_id).await?;
     let memory = state
         .store
-        .transition_memory(memory_id, MemoryTransition::Activate)
+        .transition_memory(&principal, memory_id, MemoryTransition::Activate)
         .await
         .map_err(store_error)?;
     Ok(Json(memory_response(&memory)))
@@ -804,15 +825,15 @@ async fn compile_context(
     if payload.token_budget > i32::MAX as i64 {
         return Err(bad_request("token_budget too large"));
     }
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
     let policy_version = payload.policy_version.unwrap_or_else(|| "v1".to_string());
     let compiler_version = payload
         .compiler_version
         .unwrap_or_else(|| "simple-v1".to_string());
     let memories = state
         .store
-        .list_memories_in_workspace(workspace_id)
+        .list_memories_in_workspace(&principal, workspace_id)
         .await
         .map_err(store_error)?;
     let result = SimpleRetrievalEngine.search(
@@ -844,7 +865,7 @@ async fn compile_context(
     );
     let (package, items) = state
         .store
-        .insert_context_package(package, items)
+        .insert_context_package(&principal, package, items)
         .await
         .map_err(store_error)?;
     Ok(Json(CompileContextResponse {
@@ -861,7 +882,7 @@ async fn get_context(
     let context_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid context id"))?;
     let (package, items) = state
         .store
-        .get_context_package(context_id)
+        .get_context_package(&principal, context_id)
         .await
         .map_err(store_error)?
         .ok_or_else(|| {
@@ -872,7 +893,7 @@ async fn get_context(
                 }),
             )
         })?;
-    let workspaces = workspaces_by_id(&state).await?;
+    let workspaces = workspaces_by_id(&state, &principal).await?;
     match workspaces.get(&package.workspace_id) {
         Some(workspace) if auth::workspace_accessible(&principal, workspace) => {}
         _ => return Err(context_not_found()),
@@ -901,12 +922,12 @@ async fn create_relation(
             return Err(bad_request("confidence must be between 0 and 1"));
         }
     }
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
+    let _workspaces = workspaces_by_id(&state, &principal).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
     for memory_id in [source_memory_id, target_memory_id] {
         let memory = state
             .store
-            .get_memory(memory_id)
+            .get_memory(&principal, memory_id)
             .await
             .map_err(store_error)?;
         match memory {
@@ -924,7 +945,7 @@ async fn create_relation(
     };
     let relation = state
         .store
-        .insert_relation(relation)
+        .insert_relation(&principal, relation)
         .await
         .map_err(store_error)?;
     Ok(Json(relation_response(&relation)))
@@ -937,11 +958,11 @@ async fn list_relations(
 ) -> Result<Json<Vec<RelationResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let relations = match query.workspace_id.as_deref() {
         None => {
-            let workspaces = workspaces_by_id(&state).await?;
+            let workspaces = workspaces_by_id(&state, &principal).await?;
             let allowed = accessible_workspace_ids(&principal, &workspaces);
             let relations = state
                 .store
-                .list_relations(None)
+                .list_relations(&principal, None)
                 .await
                 .map_err(store_error)?;
             relations
@@ -951,11 +972,11 @@ async fn list_relations(
         }
         Some(text) => {
             let id = Uuid::parse_str(text).map_err(|_| bad_request("invalid workspace_id"))?;
-            let workspaces = workspaces_by_id(&state).await?;
-            workspace_permission(&principal, &workspaces, id)?;
+            let _workspaces = workspaces_by_id(&state, &principal).await?;
+            workspace_permission(&state, &principal, id).await?;
             state
                 .store
-                .list_relations(Some(id))
+                .list_relations(&principal, Some(id))
                 .await
                 .map_err(store_error)?
         }
@@ -966,11 +987,12 @@ async fn list_relations(
 /// Loads the workspace's relations into a graph engine.
 async fn load_graph(
     state: &AppState,
+    principal: &auth::Principal,
     workspace_id: Uuid,
 ) -> Result<Graph, (StatusCode, Json<ErrorResponse>)> {
     let relations = state
         .store
-        .list_relations(Some(workspace_id))
+        .list_relations(principal, Some(workspace_id))
         .await
         .map_err(store_error)?;
     let mut graph = Graph::new();
@@ -997,12 +1019,11 @@ async fn graph_contradictions(
     Query(query): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<ContradictionResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = required_workspace_id(&query)?;
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
-    let graph = load_graph(&state, workspace_id).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let graph = load_graph(&state, &principal, workspace_id).await?;
     let memories = state
         .store
-        .list_memories_in_workspace(workspace_id)
+        .list_memories_in_workspace(&principal, workspace_id)
         .await
         .map_err(store_error)?;
     let contradictions = graph.find_contradictions(&memories);
@@ -1024,9 +1045,8 @@ async fn graph_cycles(
     Query(query): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<CycleResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let workspace_id = required_workspace_id(&query)?;
-    let workspaces = workspaces_by_id(&state).await?;
-    workspace_permission(&principal, &workspaces, workspace_id)?;
-    let graph = load_graph(&state, workspace_id).await?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let graph = load_graph(&state, &principal, workspace_id).await?;
     let cycles = graph.detect_cycles();
     Ok(Json(
         cycles
@@ -1083,8 +1103,13 @@ fn bad_request(message: &str) -> (StatusCode, Json<ErrorResponse>) {
 /// Loads every workspace keyed by ID so handlers can resolve ownership.
 async fn workspaces_by_id(
     state: &AppState,
+    principal: &auth::Principal,
 ) -> Result<HashMap<WorkspaceId, WorkspaceRow>, (StatusCode, Json<ErrorResponse>)> {
-    let workspaces = state.store.list_workspaces().await.map_err(store_error)?;
+    let workspaces = state
+        .store
+        .list_workspaces(principal)
+        .await
+        .map_err(store_error)?;
     Ok(workspaces
         .into_iter()
         .map(|workspace| (workspace.id, workspace))
@@ -1093,16 +1118,24 @@ async fn workspaces_by_id(
 
 /// Returns `403` when the workspace exists but is outside the principal's
 /// scope; a nonexistent workspace keeps its `400` contract.
-fn workspace_permission(
+async fn workspace_permission(
+    state: &AppState,
     principal: &auth::Principal,
-    workspaces: &HashMap<WorkspaceId, WorkspaceRow>,
     workspace_id: WorkspaceId,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    match workspaces.get(&workspace_id) {
-        Some(workspace) if auth::workspace_accessible(principal, workspace) => Ok(()),
-        Some(_) => Err(forbidden("workspace not accessible")),
-        None => Err(bad_request("workspace not found")),
+    let exists = state
+        .store
+        .workspace_exists(principal, workspace_id)
+        .await
+        .map_err(store_error)?;
+    if !exists {
+        return Err(bad_request("workspace not found"));
     }
+    let workspaces = workspaces_by_id(state, principal).await?;
+    if !workspaces.contains_key(&workspace_id) {
+        return Err(forbidden("workspace not accessible"));
+    }
+    Ok(())
 }
 
 fn forbidden(message: &str) -> (StatusCode, Json<ErrorResponse>) {
@@ -1141,11 +1174,11 @@ async fn accessible_memory(
 ) -> Result<Memory, (StatusCode, Json<ErrorResponse>)> {
     let memory = state
         .store
-        .get_memory(id)
+        .get_memory(principal, id)
         .await
         .map_err(store_error)?
         .ok_or_else(memory_not_found)?;
-    let workspaces = workspaces_by_id(state).await?;
+    let workspaces = workspaces_by_id(state, principal).await?;
     match workspaces.get(&memory.workspace_id) {
         Some(workspace) if auth::workspace_accessible(principal, workspace) => Ok(memory),
         _ => Err(memory_not_found()),
@@ -1237,6 +1270,10 @@ mod tests {
     .unwrap()
     }
 
+    fn principal() -> auth::Principal {
+        auth::Principal::wildcard_principal()
+    }
+
     fn test_state() -> AppState {
         AppState::with_auth(
             Arc::new(store::InMemoryStore::new()),
@@ -1322,42 +1359,54 @@ mod tests {
         let ws_b = Uuid::parse_str(FIXTURE_WS_B).unwrap();
         state
             .store
-            .insert_organization(OrganizationRow {
-                id: org_a,
-                name: "org-a".into(),
-                created_at: Utc::now(),
-            })
+            .insert_organization(
+                &principal(),
+                OrganizationRow {
+                    id: org_a,
+                    name: "org-a".into(),
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
         state
             .store
-            .insert_organization(OrganizationRow {
-                id: org_b,
-                name: "org-b".into(),
-                created_at: Utc::now(),
-            })
+            .insert_organization(
+                &principal(),
+                OrganizationRow {
+                    id: org_b,
+                    name: "org-b".into(),
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
         state
             .store
-            .insert_workspace(WorkspaceRow {
-                id: ws_a,
-                name: "ws-a".into(),
-                organization_id: Some(org_a),
-                scope: "personal".into(),
-                created_at: Utc::now(),
-            })
+            .insert_workspace(
+                &principal(),
+                WorkspaceRow {
+                    id: ws_a,
+                    name: "ws-a".into(),
+                    organization_id: Some(org_a),
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
         state
             .store
-            .insert_workspace(WorkspaceRow {
-                id: ws_b,
-                name: "ws-b".into(),
-                organization_id: Some(org_b),
-                scope: "personal".into(),
-                created_at: Utc::now(),
-            })
+            .insert_workspace(
+                &principal(),
+                WorkspaceRow {
+                    id: ws_b,
+                    name: "ws-b".into(),
+                    organization_id: Some(org_b),
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
             .await
             .unwrap();
         (
@@ -1376,7 +1425,11 @@ mod tests {
             external_ref: None,
             created_at: Utc::now(),
         };
-        state.store.insert_project(row.clone()).await.unwrap();
+        state
+            .store
+            .insert_project(&principal(), row.clone())
+            .await
+            .unwrap();
         row
     }
 
@@ -1388,7 +1441,11 @@ mod tests {
             adapter: "test".into(),
             created_at: Utc::now(),
         };
-        state.store.insert_agent(row.clone()).await.unwrap();
+        state
+            .store
+            .insert_agent(&principal(), row.clone())
+            .await
+            .unwrap();
         row
     }
 
@@ -1406,7 +1463,11 @@ mod tests {
             relation_type: RelationType::Supports,
             confidence: None,
         };
-        state.store.insert_relation(relation.clone()).await.unwrap();
+        state
+            .store
+            .insert_relation(&principal(), relation.clone())
+            .await
+            .unwrap();
         relation
     }
 
@@ -1445,7 +1506,11 @@ mod tests {
         memory.accept().unwrap();
         memory.verify(true).unwrap();
         memory.activate().unwrap();
-        state.store.insert_memory(memory.clone()).await.unwrap();
+        state
+            .store
+            .insert_memory(&principal(), memory.clone())
+            .await
+            .unwrap();
         memory
     }
 
@@ -1566,7 +1631,11 @@ mod tests {
             "candidate".to_string(),
             "not eligible".to_string(),
         );
-        state.store.insert_memory(memory).await.unwrap();
+        state
+            .store
+            .insert_memory(&principal(), memory)
+            .await
+            .unwrap();
 
         let (status, body) = post_context(
             &router,
@@ -2644,7 +2713,11 @@ mod tests {
             "b".into(),
             "cb".into(),
         );
-        state.store.insert_memory(candidate.clone()).await.unwrap();
+        state
+            .store
+            .insert_memory(&principal(), candidate.clone())
+            .await
+            .unwrap();
 
         let (status, body) = json_request(
             &router,

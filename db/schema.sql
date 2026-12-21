@@ -328,80 +328,102 @@ CREATE TRIGGER memory_events_immutable
 BEFORE UPDATE OR DELETE ON memory_events
 FOR EACH ROW EXECUTE FUNCTION memory_events_protect();
 
--- Row-level security: enable on all tables
-ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY;
-ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
-ALTER TABLE agents ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memory_events ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memories ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memory_versions ENABLE ROW LEVEL SECURITY;
+-- Application role (used by the admin API). NOBYPASSRLS ensures RLS applies.
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
-        ALTER TABLE memory_embeddings ENABLE ROW LEVEL SECURITY;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'continuum_app') THEN
+        CREATE ROLE continuum_app LOGIN PASSWORD 'continuum_app' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
     END IF;
 END
 $$;
-ALTER TABLE memory_evidence ENABLE ROW LEVEL SECURITY;
-ALTER TABLE verification_runs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE memory_relations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
-ALTER TABLE checkpoints ENABLE ROW LEVEL SECURITY;
-ALTER TABLE context_packages ENABLE ROW LEVEL SECURITY;
-ALTER TABLE context_items ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sync_outbox ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sync_cursors ENABLE ROW LEVEL SECURITY;
-ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
+GRANT CONNECT ON DATABASE continuum TO continuum_app;
+GRANT USAGE ON SCHEMA public TO continuum_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO continuum_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO continuum_app;
 
--- Simple policies restricting rows to the workspace given by the custom GUC app.workspace_id
--- This is a starting point; production will need a proper auth integration.
-CREATE POLICY org_select ON organizations FOR SELECT USING (true);
-CREATE POLICY ws_select ON workspaces FOR SELECT USING (id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ws_mod ON workspaces FOR ALL USING (id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY proj_select ON projects FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY proj_mod ON projects FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ag_select ON agents FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ag_mod ON agents FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY me_select ON memory_events FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY me_mod ON memory_events FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY mem_select ON memories FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY mem_mod ON memories FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY mv_select ON memory_versions FOR SELECT USING (memory_id IN (SELECT id FROM memories WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY mv_mod ON memory_versions FOR ALL USING (memory_id IN (SELECT id FROM memories WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
+-- Tenant GUC helpers (transaction-local settings set by the API).
+CREATE OR REPLACE FUNCTION app_all_orgs() RETURNS boolean
+    LANGUAGE sql STABLE AS $$ SELECT current_setting('app.all_orgs', true) = 'true' $$;
+CREATE OR REPLACE FUNCTION app_all_workspaces() RETURNS boolean
+    LANGUAGE sql STABLE AS $$ SELECT current_setting('app.all_workspaces', true) = 'true' $$;
+CREATE OR REPLACE FUNCTION app_org_ids() RETURNS uuid[]
+    LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(current_setting('app.org_ids', true), '')::uuid[], '{}'::uuid[]) $$;
+CREATE OR REPLACE FUNCTION app_workspace_ids() RETURNS uuid[]
+    LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(current_setting('app.workspace_ids', true), '')::uuid[], '{}'::uuid[]) $$;
+
+-- Row-level security: enable + force on all tables
+ALTER TABLE organizations ENABLE ROW LEVEL SECURITY; ALTER TABLE organizations FORCE ROW LEVEL SECURITY;
+ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY; ALTER TABLE workspaces FORCE ROW LEVEL SECURITY;
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY; ALTER TABLE projects FORCE ROW LEVEL SECURITY;
+ALTER TABLE agents ENABLE ROW LEVEL SECURITY; ALTER TABLE agents FORCE ROW LEVEL SECURITY;
+ALTER TABLE devices ENABLE ROW LEVEL SECURITY; ALTER TABLE devices FORCE ROW LEVEL SECURITY;
+ALTER TABLE memory_events ENABLE ROW LEVEL SECURITY; ALTER TABLE memory_events FORCE ROW LEVEL SECURITY;
+ALTER TABLE memories ENABLE ROW LEVEL SECURITY; ALTER TABLE memories FORCE ROW LEVEL SECURITY;
+ALTER TABLE memory_versions ENABLE ROW LEVEL SECURITY; ALTER TABLE memory_versions FORCE ROW LEVEL SECURITY;
+ALTER TABLE memory_evidence ENABLE ROW LEVEL SECURITY; ALTER TABLE memory_evidence FORCE ROW LEVEL SECURITY;
+ALTER TABLE verification_runs ENABLE ROW LEVEL SECURITY; ALTER TABLE verification_runs FORCE ROW LEVEL SECURITY;
+ALTER TABLE memory_relations ENABLE ROW LEVEL SECURITY; ALTER TABLE memory_relations FORCE ROW LEVEL SECURITY;
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY; ALTER TABLE sessions FORCE ROW LEVEL SECURITY;
+ALTER TABLE checkpoints ENABLE ROW LEVEL SECURITY; ALTER TABLE checkpoints FORCE ROW LEVEL SECURITY;
+ALTER TABLE context_packages ENABLE ROW LEVEL SECURITY; ALTER TABLE context_packages FORCE ROW LEVEL SECURITY;
+ALTER TABLE context_items ENABLE ROW LEVEL SECURITY; ALTER TABLE context_items FORCE ROW LEVEL SECURITY;
+ALTER TABLE sync_outbox ENABLE ROW LEVEL SECURITY; ALTER TABLE sync_outbox FORCE ROW LEVEL SECURITY;
+ALTER TABLE sync_cursors ENABLE ROW LEVEL SECURITY; ALTER TABLE sync_cursors FORCE ROW LEVEL SECURITY;
+ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY; ALTER TABLE audit_logs FORCE ROW LEVEL SECURITY;
+
+-- Tenant-scoped policies (fail closed when GUCs are unset/empty).
+CREATE POLICY tenant_isolation_organizations ON organizations
+    USING (app_all_orgs() OR id = ANY(app_org_ids()))
+    WITH CHECK (app_all_orgs() OR id = ANY(app_org_ids()));
+CREATE POLICY tenant_isolation_workspaces ON workspaces
+    USING (app_all_workspaces() OR id = ANY(app_workspace_ids()) OR (organization_id IS NOT NULL AND (app_all_orgs() OR organization_id = ANY(app_org_ids()))))
+    WITH CHECK (app_all_workspaces() OR id = ANY(app_workspace_ids()) OR (organization_id IS NOT NULL AND (app_all_orgs() OR organization_id = ANY(app_org_ids()))));
+CREATE POLICY tenant_isolation_projects ON projects
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_agents ON agents
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_memory_events ON memory_events
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_memories ON memories
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_memory_evidence ON memory_evidence
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_memory_relations ON memory_relations
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_sessions ON sessions
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_context_packages ON context_packages
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_sync_outbox ON sync_outbox
+    USING (EXISTS (SELECT 1 FROM memory_events e WHERE e.id = sync_outbox.event_id))
+    WITH CHECK (EXISTS (SELECT 1 FROM memory_events e WHERE e.id = sync_outbox.event_id));
+CREATE POLICY tenant_isolation_sync_cursors ON sync_cursors
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_audit_logs ON audit_logs
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+CREATE POLICY tenant_isolation_memory_versions ON memory_versions
+    USING (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_versions.memory_id))
+    WITH CHECK (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_versions.memory_id));
+CREATE POLICY tenant_isolation_verification_runs ON verification_runs
+    USING (EXISTS (SELECT 1 FROM memories m WHERE m.id = verification_runs.memory_id))
+    WITH CHECK (EXISTS (SELECT 1 FROM memories m WHERE m.id = verification_runs.memory_id));
+CREATE POLICY tenant_isolation_checkpoints ON checkpoints
+    USING (EXISTS (SELECT 1 FROM sessions s WHERE s.id = checkpoints.session_id))
+    WITH CHECK (EXISTS (SELECT 1 FROM sessions s WHERE s.id = checkpoints.session_id));
+CREATE POLICY tenant_isolation_context_items ON context_items
+    USING (EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id))
+    WITH CHECK (EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id));
+CREATE POLICY tenant_isolation_devices ON devices
+    USING (app_all_workspaces() OR app_all_orgs()) WITH CHECK (app_all_workspaces() OR app_all_orgs());
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
-        EXECUTE 'CREATE POLICY emb_select ON memory_embeddings FOR SELECT USING (memory_id IN (SELECT id FROM memories WHERE workspace_id = current_setting(''app.workspace_id'', true)::uuid))';
-        EXECUTE 'CREATE POLICY emb_mod ON memory_embeddings FOR ALL USING (memory_id IN (SELECT id FROM memories WHERE workspace_id = current_setting(''app.workspace_id'', true)::uuid))';
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='memory_embeddings') THEN
+        EXECUTE 'ALTER TABLE memory_embeddings ENABLE ROW LEVEL SECURITY';
+        EXECUTE 'ALTER TABLE memory_embeddings FORCE ROW LEVEL SECURITY';
+        EXECUTE 'DROP POLICY IF EXISTS tenant_isolation_memory_embeddings ON memory_embeddings';
+        EXECUTE $p$CREATE POLICY tenant_isolation_memory_embeddings ON memory_embeddings
+            USING (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_embeddings.memory_id))
+            WITH CHECK (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_embeddings.memory_id))$p$;
     END IF;
 END
 $$;
-CREATE POLICY ev_select ON memory_evidence FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ev_mod ON memory_evidence FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY vr_select ON verification_runs FOR SELECT USING (memory_id IN (SELECT id FROM memories WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY vr_mod ON verification_runs FOR ALL USING (memory_id IN (SELECT id FROM memories WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY mr_select ON memory_relations FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY mr_mod ON memory_relations FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ses_select ON sessions FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ses_mod ON sessions FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY cp_select ON checkpoints FOR SELECT USING (session_id IN (SELECT id FROM sessions WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY cp_mod ON checkpoints FOR ALL USING (session_id IN (SELECT id FROM sessions WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY ctp_select ON context_packages FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY ctp_mod ON context_packages FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY cti_select ON context_items FOR SELECT USING (context_id IN (SELECT id FROM context_packages WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY cti_mod ON context_items FOR ALL USING (context_id IN (SELECT id FROM context_packages WHERE workspace_id = current_setting('app.workspace_id', true)::uuid));
-CREATE POLICY so_select ON sync_outbox FOR SELECT USING (true);
-CREATE POLICY so_mod ON sync_outbox FOR ALL USING (true);
-CREATE POLICY sc_select ON sync_cursors FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY sc_mod ON sync_cursors FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY al_select ON audit_logs FOR SELECT USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-CREATE POLICY al_mod ON audit_logs FOR ALL USING (workspace_id = current_setting('app.workspace_id', true)::uuid);
-
--- Extra indexes for temporal and relational queries
-CREATE INDEX memory_events_recorded_at_idx ON memory_events(recorded_at);
-CREATE INDEX memories_lifecycle_status_idx ON memories(lifecycle_status);
-CREATE INDEX verification_runs_memory_id_idx ON verification_runs(memory_id);
-CREATE INDEX context_items_rank_idx ON context_items(rank);
-CREATE INDEX sync_outbox_sync_status_idx ON sync_outbox(sync_status);
-CREATE INDEX audit_logs_workspace_id_idx ON audit_logs(workspace_id);
