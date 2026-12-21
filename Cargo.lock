@@ -340,6 +340,7 @@ dependencies = [
  "continuum-core",
  "continuum-graph",
  "continuum-memory",
+ "continuum-premium",
  "continuum-retrieval",
  "serde",
  "serde_json",
@@ -395,6 +396,7 @@ dependencies = [
 name = "continuum-mcp"
 version = "0.1.0"
 dependencies = [
+ "continuum-premium",
  "serde",
  "serde_json",
  "ureq",
