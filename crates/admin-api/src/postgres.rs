@@ -912,6 +912,29 @@ impl AdminStore for PostgresStore {
         Ok(memory)
     }
 
+    async fn supersede_memory(
+        &self,
+        _principal: &Principal,
+        _id: MemoryId,
+        _superseded_by: MemoryId,
+        _reason: Option<String>,
+    ) -> StoreResult<Memory> {
+        Err(StoreError::InvalidTransition(
+            "supersede not yet implemented",
+        ))
+    }
+
+    async fn contest_memory(
+        &self,
+        _principal: &Principal,
+        _id: MemoryId,
+        _contested: bool,
+    ) -> StoreResult<Memory> {
+        Err(StoreError::InvalidTransition(
+            "contest not yet implemented",
+        ))
+    }
+
     async fn insert_context_package(
         &self,
         principal: &Principal,
