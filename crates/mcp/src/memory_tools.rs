@@ -29,6 +29,7 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(CreateMemoryCandidate { api: api.clone() }),
         Box::new(AcceptMemory { api: api.clone() }),
         Box::new(VerifyMemory { api: api.clone() }),
+        Box::new(AddMemoryEvidence { api: api.clone() }),
         Box::new(ActivateMemory { api: api.clone() }),
         Box::new(GetMemory { api: api.clone() }),
         Box::new(ListMemories { api: api.clone() }),
@@ -168,6 +169,40 @@ impl McpTool for VerifyMemory {
             .unwrap_or(true);
         let memory = self.api.verify_memory(memory_id, verified)?;
         serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+struct AddMemoryEvidence {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for AddMemoryEvidence {
+    fn name(&self) -> &str {
+        "continuum_add_memory_evidence"
+    }
+    fn description(&self) -> &str {
+        "Attach evidence (type + optional source reference/event) to a memory so it can be verified with evidence."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{
+            "memory_id":{"type":"string"},
+            "evidence_type":{"type":"string"},
+            "evidence_ref":{"type":"string"},
+            "relationship":{"type":"string"},
+            "event_id":{"type":"string"},
+            "metadata":{"type":"object"}
+        },"required":["memory_id","evidence_type"],"additionalProperties":false})
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let p = parse_input(input)?;
+        let v = self.api.add_memory_evidence(
+            field(&p, "memory_id")?,
+            field(&p, "evidence_type")?,
+            p.get("evidence_ref").and_then(|v| v.as_str()),
+            p.get("relationship").and_then(|v| v.as_str()),
+            p.get("event_id").and_then(|v| v.as_str()),
+            p.get("metadata").cloned(),
+        )?;
+        serde_json::to_string(&v).map_err(|e| format!("serialize: {e}"))
     }
 }
 
@@ -734,6 +769,29 @@ mod tests {
             Ok(mem.clone())
         }
 
+        fn add_memory_evidence(
+            &self,
+            memory_id: &str,
+            evidence_type: &str,
+            evidence_ref: Option<&str>,
+            relationship: Option<&str>,
+            event_id: Option<&str>,
+            metadata: Option<serde_json::Value>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!(
+                "add_memory_evidence {memory_id} {evidence_type} {evidence_ref:?} {relationship:?} {event_id:?} {metadata:?}"
+            ));
+            Ok(json!({
+                "id": "ev1",
+                "memory_id": memory_id,
+                "workspace_id": "ws1",
+                "evidence_type": evidence_type,
+                "evidence_ref": evidence_ref,
+                "relationship": relationship.unwrap_or("supports"),
+                "created_at": "2026-12-20T00:00:00Z"
+            }))
+        }
+
         fn get_memory(&self, memory_id: &str) -> Result<Memory, String> {
             self.calls
                 .lock()
@@ -962,11 +1020,12 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
         assert!(names.contains(&"continuum_verify_memory"));
+        assert!(names.contains(&"continuum_add_memory_evidence"));
         assert!(names.contains(&"continuum_activate_memory"));
         assert!(names.contains(&"continuum_get_memory"));
         assert!(names.contains(&"continuum_list_memories"));
@@ -1010,6 +1069,10 @@ mod tests {
         );
         assert_eq!(required("continuum_accept_memory"), vec!["memory_id"]);
         assert_eq!(required("continuum_verify_memory"), vec!["memory_id"]);
+        assert_eq!(
+            required("continuum_add_memory_evidence"),
+            vec!["memory_id", "evidence_type"]
+        );
         assert_eq!(required("continuum_activate_memory"), vec!["memory_id"]);
         assert_eq!(required("continuum_get_memory"), vec!["memory_id"]);
         assert!(required("continuum_list_memories").is_empty());
@@ -1103,6 +1166,26 @@ mod tests {
         let mem: Memory = serde_json::from_str(&out).unwrap();
         assert_eq!(mem.lifecycle_status, "unverified");
         assert_eq!(mem.verification_status, "unverified");
+    }
+
+    #[test]
+    fn add_memory_evidence_round_trip() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let tool = tool_by_name(&tools, "continuum_add_memory_evidence");
+        let out = tool
+            .call(
+                r#"{"memory_id":"m1","evidence_type":"document","evidence_ref":"https://example.com/a","relationship":"supports"}"#,
+            )
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["id"], "ev1");
+        assert_eq!(v["evidence_type"], "document");
+        assert_eq!(v["evidence_ref"], "https://example.com/a");
+        assert!(api
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("add_memory_evidence m1 document")));
     }
 
     #[test]
@@ -1242,7 +1325,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

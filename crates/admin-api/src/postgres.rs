@@ -819,6 +819,10 @@ impl AdminStore for PostgresStore {
         .bind(memory.verification_status.as_str())
         .execute(&mut *tx)
         .await?;
+        let verify_flag = match &transition {
+            MemoryTransition::Verify(verified) => Some(*verified),
+            _ => None,
+        };
         let (action, event_type) = match transition {
             MemoryTransition::Accept => ("memory.accept", "memory.accepted"),
             MemoryTransition::Verify(true) => ("memory.verify", "memory.verified"),
@@ -855,6 +859,55 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"event_id": event_id.to_string()}),
         )
         .await?;
+        if let Some(verified) = verify_flag {
+            // Persist the verification run in the same transaction as the
+            // lifecycle transition so a verified memory always has an auditable
+            // run (and evidence links) even when the premium verifier is not
+            // involved. Premium verification adds a second, scored run.
+            let evidence_ids: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM memory_evidence WHERE memory_id = $1 ORDER BY created_at",
+            )
+            .bind(memory.id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let (result, explanation) = if verified {
+                (
+                    "pass",
+                    if evidence_ids.is_empty() {
+                        "explicitly unbacked (forced)"
+                    } else {
+                        "evidence-backed"
+                    },
+                )
+            } else {
+                ("reject", "verification rejected")
+            };
+            let run_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO verification_runs (id, memory_id, verifier_type, result, score, explanation, evidence_ids, created_at)
+                 VALUES ($1,$2,'admin_api',$3,NULL,$4,$5,$6)",
+            )
+            .bind(run_id)
+            .bind(memory.id)
+            .bind(result)
+            .bind(explanation)
+            .bind(&evidence_ids)
+            .bind(Utc::now())
+            .execute(&mut *tx)
+            .await?;
+            record_audit(
+                &mut tx,
+                memory.workspace_id,
+                "api_token",
+                Some(&principal.token_index().to_string()),
+                "verification_run.create",
+                "verification_run",
+                Some(run_id),
+                "success",
+                serde_json::json!({"memory_id": memory.id.to_string(), "result": result}),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(memory)
     }
@@ -2383,6 +2436,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_verify_persists_verification_run_with_evidence() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let memory = a_stored_memory(&store, &principal).await;
+        store
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+
+        let evidence_id = Uuid::now_v7();
+        store
+            .insert_memory_evidence(
+                &principal,
+                crate::store::MemoryEvidenceRow {
+                    id: evidence_id,
+                    memory_id: memory.id,
+                    workspace_id: memory.workspace_id,
+                    event_id: None,
+                    evidence_type: "document".into(),
+                    evidence_ref: Some("doc-1".into()),
+                    evidence_hash: None,
+                    relationship: "supports".into(),
+                    observed_at: Some(Utc::now()),
+                    metadata: "{}".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let verified = store
+            .transition_memory(&principal, memory.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            verified.verification_status,
+            MemoryVerificationStatus::Verified
+        );
+
+        // The standard verify must leave an auditable run, linked to the evidence.
+        let runs = store
+            .list_verification_runs(&principal, memory.id)
+            .await
+            .unwrap();
+        let admin_run = runs
+            .iter()
+            .find(|r| r.verifier_type == "admin_api")
+            .expect("admin_api verification run should exist");
+        assert_eq!(admin_run.result, "pass");
+        assert_eq!(admin_run.evidence_ids, vec![evidence_id]);
+        assert!(admin_run.score.is_none(), "local run has no premium score");
+
+        // A rejection also persists a run (result=reject).
+        let memory2 = a_stored_memory(&store, &principal).await;
+        store
+            .transition_memory(&principal, memory2.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        store
+            .transition_memory(&principal, memory2.id, MemoryTransition::Verify(false))
+            .await
+            .unwrap();
+        let runs2 = store
+            .list_verification_runs(&principal, memory2.id)
+            .await
+            .unwrap();
+        assert!(runs2
+            .iter()
+            .any(|r| r.verifier_type == "admin_api" && r.result == "reject"));
+    }
+
+    #[tokio::test]
     async fn postgres_memory_double_accept_fails() {
         let Some((store, _guard)) = test_store().await else {
             eprintln!("skipping: DATABASE_URL not set");
@@ -2950,6 +3078,217 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ws_count, 0, "missing GUCs must fail closed for workspaces");
+        tx.rollback().await.unwrap();
+    }
+
+    /// RLS: child rows are scoped through their parent workspace. These tables
+    /// previously used EXISTS(parent) policies that ignored the tenant GUCs, so
+    /// a principal scoped to A could touch B's versions/runs/checkpoints/items.
+    #[tokio::test]
+    async fn postgres_rls_child_tables_cross_tenant_denied() {
+        let Some((admin, app, _guard)) = app_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let p_admin = wildcard_principal();
+        let ws_a = a_workspace(&admin, &p_admin).await;
+        let ws_b = a_workspace(&admin, &p_admin).await;
+        let mem_a = admin
+            .insert_memory(&p_admin, a_memory(ws_a.id))
+            .await
+            .unwrap();
+        let mem_b = admin
+            .insert_memory(&p_admin, a_memory(ws_b.id))
+            .await
+            .unwrap();
+        let session_a = admin
+            .insert_session(
+                &p_admin,
+                crate::store::SessionRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    project_id: None,
+                    agent_id: None,
+                    external_session_id: None,
+                    status: "active".into(),
+                    objective: None,
+                    started_at: Utc::now(),
+                    ended_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let session_b = admin
+            .insert_session(
+                &p_admin,
+                crate::store::SessionRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_b.id,
+                    project_id: None,
+                    agent_id: None,
+                    external_session_id: None,
+                    status: "active".into(),
+                    objective: None,
+                    started_at: Utc::now(),
+                    ended_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let package_a = admin
+            .insert_context_package(
+                &p_admin,
+                ContextPackage {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    session_id: Some(session_a.id),
+                    task_description: "a".into(),
+                    policy_version: "v1".into(),
+                    compiler_version: "simple-v1".into(),
+                    token_budget: 100,
+                    token_count: 0,
+                    manifest_hash: "ha".into(),
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .0;
+        let package_b = admin
+            .insert_context_package(
+                &p_admin,
+                ContextPackage {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_b.id,
+                    session_id: Some(session_b.id),
+                    task_description: "b".into(),
+                    policy_version: "v1".into(),
+                    compiler_version: "simple-v1".into(),
+                    token_budget: 100,
+                    token_count: 0,
+                    manifest_hash: "hb".into(),
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+            .0;
+
+        let mut tx = app.pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT set_config('app.all_workspaces','false',true),
+                    set_config('app.all_orgs','false',true),
+                    set_config('app.workspace_ids',$1,true)",
+        )
+        .bind(format!("{{{}}}", ws_a.id))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        // Positive: A can write child rows for A's own parents.
+        // (memory_versions already has version 1 from insert_memory; use version 2)
+        sqlx::query(
+            "INSERT INTO memory_versions (id, memory_id, version, content, metadata, changed_by, created_at)
+             VALUES ($1,$2,2,'x','{}'::jsonb,'test',now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(mem_a.id)
+        .execute(&mut *tx)
+        .await
+        .expect("A should insert its own memory_version");
+        sqlx::query(
+            "INSERT INTO verification_runs (id, memory_id, verifier_type, result, evidence_ids, created_at)
+             VALUES ($1,$2,'admin_api','pass','{}',now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(mem_a.id)
+        .execute(&mut *tx)
+        .await
+        .expect("A should insert its own verification_run");
+        sqlx::query(
+            "INSERT INTO checkpoints (id, session_id, sequence_number, project_state, task_state, checksum, created_at)
+             VALUES ($1,$2,1,'{}'::jsonb,'{}'::jsonb,'c',now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(session_a.id)
+        .execute(&mut *tx)
+        .await
+        .expect("A should insert its own checkpoint");
+        sqlx::query(
+            "INSERT INTO context_items (context_id, memory_id, rank, inclusion_reason)
+             VALUES ($1,$2,1,'t')",
+        )
+        .bind(package_a.id)
+        .bind(mem_a.id)
+        .execute(&mut *tx)
+        .await
+        .expect("A should insert its own context_item");
+
+        // Negative: the same child tables must reject B's parents for tenant A.
+        // An error aborts the transaction, so use savepoints to keep
+        // testing further denials on the same transaction.
+        macro_rules! assert_denied {
+            ($tx:expr, $label:literal, $query:expr) => {{
+                sqlx::query("SAVEPOINT sp_denied")
+                    .execute(&mut **$tx)
+                    .await
+                    .unwrap();
+                let err = $query.execute(&mut **$tx).await;
+                assert!(err.is_err(), "{} should be denied by RLS", $label);
+                let code = err
+                    .unwrap_err()
+                    .as_database_error()
+                    .and_then(|e| e.code().map(|c| c.to_string()));
+                assert_eq!(
+                    code.as_deref(),
+                    Some("42501"),
+                    "{} should be an RLS error",
+                    $label
+                );
+                sqlx::query("ROLLBACK TO SAVEPOINT sp_denied")
+                    .execute(&mut **$tx)
+                    .await
+                    .unwrap();
+            }};
+        }
+
+        assert_denied!(
+            &mut tx,
+            "memory_version for B memory",
+            sqlx::query(
+                "INSERT INTO memory_versions (id, memory_id, version, content, metadata, changed_by, created_at) VALUES ($1,$2,1,'x','{}'::jsonb,'test',now())",
+            )
+            .bind(Uuid::now_v7())
+            .bind(mem_b.id)
+        );
+        assert_denied!(
+            &mut tx,
+            "verification_run for B memory",
+            sqlx::query(
+                "INSERT INTO verification_runs (id, memory_id, verifier_type, result, evidence_ids, created_at) VALUES ($1,$2,'admin_api','pass','{}',now())",
+            )
+            .bind(Uuid::now_v7())
+            .bind(mem_b.id)
+        );
+        assert_denied!(
+            &mut tx,
+            "checkpoint for B session",
+            sqlx::query(
+                "INSERT INTO checkpoints (id, session_id, sequence_number, project_state, task_state, checksum, created_at) VALUES ($1,$2,1,'{}'::jsonb,'{}'::jsonb,'c',now())",
+            )
+            .bind(Uuid::now_v7())
+            .bind(session_b.id)
+        );
+        assert_denied!(
+            &mut tx,
+            "context_item for B package/memory",
+            sqlx::query(
+                "INSERT INTO context_items (context_id, memory_id, rank, inclusion_reason) VALUES ($1,$2,1,'t')",
+            )
+            .bind(package_b.id)
+            .bind(mem_b.id)
+        );
+
         tx.rollback().await.unwrap();
     }
 

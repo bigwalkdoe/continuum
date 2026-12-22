@@ -406,17 +406,17 @@ CREATE POLICY tenant_isolation_sync_cursors ON sync_cursors
 CREATE POLICY tenant_isolation_audit_logs ON audit_logs
     USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
 CREATE POLICY tenant_isolation_memory_versions ON memory_versions
-    USING (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_versions.memory_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_versions.memory_id));
+    USING (app_all_workspaces() OR EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_versions.memory_id AND m.workspace_id = ANY(app_workspace_ids())))
+    WITH CHECK (app_all_workspaces() OR EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_versions.memory_id AND m.workspace_id = ANY(app_workspace_ids())));
 CREATE POLICY tenant_isolation_verification_runs ON verification_runs
-    USING (EXISTS (SELECT 1 FROM memories m WHERE m.id = verification_runs.memory_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM memories m WHERE m.id = verification_runs.memory_id));
+    USING (app_all_workspaces() OR EXISTS (SELECT 1 FROM memories m WHERE m.id = verification_runs.memory_id AND m.workspace_id = ANY(app_workspace_ids())))
+    WITH CHECK (app_all_workspaces() OR EXISTS (SELECT 1 FROM memories m WHERE m.id = verification_runs.memory_id AND m.workspace_id = ANY(app_workspace_ids())));
 CREATE POLICY tenant_isolation_checkpoints ON checkpoints
-    USING (EXISTS (SELECT 1 FROM sessions s WHERE s.id = checkpoints.session_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM sessions s WHERE s.id = checkpoints.session_id));
+    USING (app_all_workspaces() OR EXISTS (SELECT 1 FROM sessions s WHERE s.id = checkpoints.session_id AND s.workspace_id = ANY(app_workspace_ids())))
+    WITH CHECK (app_all_workspaces() OR EXISTS (SELECT 1 FROM sessions s WHERE s.id = checkpoints.session_id AND s.workspace_id = ANY(app_workspace_ids())));
 CREATE POLICY tenant_isolation_context_items ON context_items
-    USING (EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id));
+    USING (app_all_workspaces() OR EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id AND cp.workspace_id = ANY(app_workspace_ids())))
+    WITH CHECK (app_all_workspaces() OR EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id AND cp.workspace_id = ANY(app_workspace_ids())));
 CREATE POLICY tenant_isolation_devices ON devices
     USING (app_all_workspaces() OR app_all_orgs()) WITH CHECK (app_all_workspaces() OR app_all_orgs());
 DO $$
@@ -426,8 +426,8 @@ BEGIN
         EXECUTE 'ALTER TABLE memory_embeddings FORCE ROW LEVEL SECURITY';
         EXECUTE 'DROP POLICY IF EXISTS tenant_isolation_memory_embeddings ON memory_embeddings';
         EXECUTE $p$CREATE POLICY tenant_isolation_memory_embeddings ON memory_embeddings
-            USING (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_embeddings.memory_id))
-            WITH CHECK (EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_embeddings.memory_id))$p$;
+            USING (app_all_workspaces() OR EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_embeddings.memory_id AND m.workspace_id = ANY(app_workspace_ids())))
+            WITH CHECK (app_all_workspaces() OR EXISTS (SELECT 1 FROM memories m WHERE m.id = memory_embeddings.memory_id AND m.workspace_id = ANY(app_workspace_ids())))$p$;
     END IF;
 END
 $$;

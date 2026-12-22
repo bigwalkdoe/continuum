@@ -50,6 +50,15 @@ pub trait MemoryApi: Send + Sync {
     ) -> Result<Memory, String>;
     fn accept_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn verify_memory(&self, memory_id: &str, verified: bool) -> Result<Memory, String>;
+    fn add_memory_evidence(
+        &self,
+        memory_id: &str,
+        evidence_type: &str,
+        evidence_ref: Option<&str>,
+        relationship: Option<&str>,
+        event_id: Option<&str>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String>;
     fn activate_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn get_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn list_memories(&self) -> Result<Vec<Memory>, String>;
@@ -233,6 +242,36 @@ impl MemoryApi for HttpMemoryApi {
             Some(&payload),
         )?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
+    }
+
+    fn add_memory_evidence(
+        &self,
+        memory_id: &str,
+        evidence_type: &str,
+        evidence_ref: Option<&str>,
+        relationship: Option<&str>,
+        event_id: Option<&str>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let mut payload = serde_json::json!({"evidence_type": evidence_type});
+        if let Some(r) = evidence_ref {
+            payload["evidence_ref"] = serde_json::json!(r);
+        }
+        if let Some(rel) = relationship {
+            payload["relationship"] = serde_json::json!(rel);
+        }
+        if let Some(id) = event_id {
+            payload["event_id"] = serde_json::json!(id);
+        }
+        if let Some(meta) = metadata {
+            payload["metadata"] = meta;
+        }
+        let body = self.request(
+            "POST",
+            &format!("/memories/{memory_id}/evidence"),
+            Some(&payload),
+        )?;
+        serde_json::from_str(&body).map_err(|e| format!("parse evidence: {e}"))
     }
 
     fn get_memory(&self, memory_id: &str) -> Result<Memory, String> {
@@ -535,6 +574,25 @@ mod tests {
             .unwrap();
         assert_eq!(mem.lifecycle_status, "unverified");
         assert_eq!(mem.verification_status, "unverified");
+    }
+
+    #[test]
+    fn memory_api_add_memory_evidence() {
+        let body = r#"{"id":"00000000-0000-0000-0000-0000000000e1","memory_id":"00000000-0000-0000-0000-000000000003","workspace_id":"00000000-0000-0000-0000-000000000001","evidence_type":"document","evidence_ref":"r","relationship":"supports","created_at":"2026-12-20T00:00:00Z"}"#;
+        let port = mock_server(&canned_response("201 Created", body));
+        let api = HttpMemoryApi::new(format!("http://127.0.0.1:{port}"));
+        let ev = api
+            .add_memory_evidence(
+                "00000000-0000-0000-0000-000000000003",
+                "document",
+                Some("r"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ev["id"], "00000000-0000-0000-0000-0000000000e1");
+        assert_eq!(ev["evidence_type"], "document");
     }
 
     #[test]
