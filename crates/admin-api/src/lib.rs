@@ -3430,10 +3430,7 @@ mod tests {
         let (status, body) = post_supersede(
             &router,
             "not-a-uuid",
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                source.id
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, source.id),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -3444,8 +3441,8 @@ mod tests {
     async fn test_supersede_invalid_body_is_400() {
         let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
         // Missing required `superseded_by` -> serde rejects before the handler.
-        let (status, _) = post_supersede(&router, &source.id.to_string(), r#"{}"#.to_string())
-            .await;
+        let (status, _) =
+            post_supersede(&router, &source.id.to_string(), r#"{}"#.to_string()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -3455,10 +3452,7 @@ mod tests {
         let (status, body) = post_supersede(
             &router,
             &Uuid::now_v7().to_string(),
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                source.id
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, source.id),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -3471,10 +3465,7 @@ mod tests {
         let (status, body) = post_supersede(
             &router,
             &source.id.to_string(),
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                Uuid::now_v7()
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, Uuid::now_v7()),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -3494,17 +3485,11 @@ mod tests {
         let (status, body) = post_supersede(
             &router,
             &_target.id.to_string(),
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                winner.id
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, winner.id),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("same workspace"));
+        assert!(body["error"].as_str().unwrap().contains("same workspace"));
     }
 
     #[tokio::test]
@@ -3525,21 +3510,19 @@ mod tests {
             "c".to_string(),
         );
         cand.accept().unwrap();
-        state.store.insert_memory(&principal(), cand.clone()).await.unwrap();
+        state
+            .store
+            .insert_memory(&principal(), cand.clone())
+            .await
+            .unwrap();
         let (status, body) = post_supersede(
             &router,
             &cand.id.to_string(),
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                winner.id
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, winner.id),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("not active"));
+        assert!(body["error"].as_str().unwrap().contains("not active"));
     }
 
     #[tokio::test]
@@ -3559,21 +3542,19 @@ mod tests {
             "c".to_string(),
         );
         cand.accept().unwrap();
-        state.store.insert_memory(&principal(), cand.clone()).await.unwrap();
+        state
+            .store
+            .insert_memory(&principal(), cand.clone())
+            .await
+            .unwrap();
         let (status, body) = post_supersede(
             &router,
             &target.id.to_string(),
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                cand.id
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, cand.id),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("active"));
+        assert!(body["error"].as_str().unwrap().contains("active"));
     }
 
     #[tokio::test]
@@ -3583,10 +3564,7 @@ mod tests {
         let (status, _) = post_supersede(
             &router,
             &source.id.to_string(),
-            format!(
-                r#"{{"superseded_by":"{}"}}"#,
-                target.id
-            ),
+            format!(r#"{{"superseded_by":"{}"}}"#, target.id),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -3596,12 +3574,8 @@ mod tests {
     #[tokio::test]
     async fn test_contest_invalid_path_uuid_is_400() {
         let (_state, router, _workspace_id, _source, _target) = relation_fixture().await;
-        let (status, body) = post_contest(
-            &router,
-            "not-a-uuid",
-            r#"{"contested":true}"#.to_string(),
-        )
-        .await;
+        let (status, body) =
+            post_contest(&router, "not-a-uuid", r#"{"contested":true}"#.to_string()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid memory id");
     }
@@ -3610,8 +3584,7 @@ mod tests {
     async fn test_contest_invalid_body_is_400() {
         let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
         // Missing required `contested` -> serde rejects before the handler.
-        let (status, _) = post_contest(&router, &source.id.to_string(), r#"{}"#.to_string())
-            .await;
+        let (status, _) = post_contest(&router, &source.id.to_string(), r#"{}"#.to_string()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -3643,7 +3616,11 @@ mod tests {
             "c".to_string(),
         );
         cand.accept().unwrap();
-        state.store.insert_memory(&principal(), cand.clone()).await.unwrap();
+        state
+            .store
+            .insert_memory(&principal(), cand.clone())
+            .await
+            .unwrap();
         let (status, body) = post_contest(
             &router,
             &cand.id.to_string(),

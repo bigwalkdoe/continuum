@@ -1048,13 +1048,11 @@ impl AdminStore for PostgresStore {
         memory.contest().map_err(|_| {
             StoreError::InvalidTransition("cannot contest memory in current lifecycle state")
         })?;
-        sqlx::query(
-            "UPDATE memories SET lifecycle_status = $2, updated_at = now() WHERE id = $1",
-        )
-        .bind(memory.id)
-        .bind(memory.lifecycle_status.as_str())
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE memories SET lifecycle_status = $2, updated_at = now() WHERE id = $1")
+            .bind(memory.id)
+            .bind(memory.lifecycle_status.as_str())
+            .execute(&mut *tx)
+            .await?;
         let event_type = if contested {
             "memory.contested"
         } else {
@@ -3078,7 +3076,10 @@ mod tests {
             .supersede_memory(&principal, target.id, winner.id, Some("resolved".into()))
             .await
             .unwrap();
-        assert_eq!(superseded.lifecycle_status, MemoryLifecycleState::Superseded);
+        assert_eq!(
+            superseded.lifecycle_status,
+            MemoryLifecycleState::Superseded
+        );
         assert_eq!(superseded.supersedes_id, Some(winner.id));
 
         // Winner stays active.
@@ -3087,10 +3088,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            still_active.lifecycle_status,
-            MemoryLifecycleState::Active
-        );
+        assert_eq!(still_active.lifecycle_status, MemoryLifecycleState::Active);
 
         // Event + audit rows persisted.
         let event_count: i64 = sqlx::query_scalar(
@@ -3101,12 +3099,11 @@ mod tests {
         .unwrap();
         assert!(event_count >= 1);
 
-        let audit_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.supersede'",
-        )
-        .fetch_one(&store.pool)
-        .await
-        .unwrap();
+        let audit_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.supersede'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
         assert!(audit_count >= 1);
 
         // Re-superseding an already-superseded memory is refused.
@@ -3137,18 +3134,12 @@ mod tests {
             .contest_memory(&principal, winner.id, true)
             .await
             .unwrap();
-        assert_eq!(
-            contested.lifecycle_status,
-            MemoryLifecycleState::Contested
-        );
+        assert_eq!(contested.lifecycle_status, MemoryLifecycleState::Contested);
         let uncontested = store
             .contest_memory(&principal, winner.id, false)
             .await
             .unwrap();
-        assert_eq!(
-            uncontested.lifecycle_status,
-            MemoryLifecycleState::Active
-        );
+        assert_eq!(uncontested.lifecycle_status, MemoryLifecycleState::Active);
     }
 
     #[tokio::test]
