@@ -1715,7 +1715,14 @@ impl AdminStore for PostgresStore {
         .bind(row.id).bind(row.memory_id).bind(row.workspace_id).bind(row.event_id)
         .bind(&row.evidence_type).bind(&row.evidence_ref).bind(&row.evidence_hash)
         .bind(&row.relationship).bind(row.observed_at).bind(&row.metadata).bind(row.created_at)
-        .fetch_one(&mut *tx).await?;
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| match &error {
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+                StoreError::Conflict("duplicate evidence")
+            }
+            _ => error.into(),
+        })?;
         record_audit(
             &mut tx,
             inserted.2,
@@ -3140,6 +3147,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(uncontested.lifecycle_status, MemoryLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn postgres_workspace_create_idempotent_returns_existing() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+
+        let ws_name = format!("idempotent-ws-{}", Uuid::now_v7());
+        let row = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: ws_name.clone(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        let first = store
+            .insert_workspace(&principal, row.clone())
+            .await
+            .unwrap();
+
+        // Same natural key (org, name, scope) -> unique-index conflict.
+        let err = store.insert_workspace(&principal, row).await.unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)));
+
+        // Handler-level idempotent create returns the existing row for the same key.
+        let existing = store
+            .list_workspaces(&principal)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|w| w.organization_id.is_none() && w.name == ws_name && w.scope == "personal")
+            .expect("existing workspace from idempotent create");
+        assert_eq!(existing.id, first.id);
+
+        // Only one physical row for the key.
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workspaces WHERE name = $1 AND scope = $2 AND organization_id IS NULL",
+        )
+        .bind(&ws_name)
+        .bind("personal")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn postgres_memory_create_idempotent_returns_existing() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        let mut m1 = a_memory(ws.id);
+        m1.accept().unwrap();
+        m1.verify(true).unwrap();
+        m1.activate().unwrap();
+        let first = store.insert_memory(&principal, m1).await.unwrap();
+
+        // Same type/title/content as m1 -> exact-dedupe index conflict (different id).
+        let mut m2 = a_memory(ws.id);
+        m2.accept().unwrap();
+        m2.verify(true).unwrap();
+        m2.activate().unwrap();
+        m2.title = first.title.clone();
+        m2.content = first.content.clone();
+        let err = store.insert_memory(&principal, m2).await.unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)));
+
+        // Handler-level idempotent create returns the existing memory.
+        let existing = store
+            .list_memories_in_workspace(&principal, ws.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.title == first.title && m.content == first.content)
+            .expect("existing memory from idempotent create");
+        assert_eq!(existing.id, first.id);
+
+        // Only one physical row for the key.
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE workspace_id = $1 AND title = $2",
+        )
+        .bind(ws.id)
+        .bind(&first.title)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
