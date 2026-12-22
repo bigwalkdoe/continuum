@@ -313,12 +313,16 @@ struct CompileContextRequest {
     token_budget: i64,
     policy_version: Option<String>,
     compiler_version: Option<String>,
+    /// Optional session this package is compiled for. Must belong to the same
+    /// workspace; validated before compilation.
+    session_id: Option<String>,
 }
 
 #[derive(Serialize)]
 struct ContextPackageResponse {
     id: String,
     workspace_id: String,
+    session_id: Option<String>,
     task_description: String,
     policy_version: String,
     compiler_version: String,
@@ -1112,7 +1116,26 @@ async fn compile_context(
             .collect();
         (ranked, result.total_token_count, compiler_version)
     };
-    let (package, items) = assemble_context_package(
+    // Link the package to an optional session in the same workspace so the
+    // session/resume flow can re-surface exactly which context package a
+    // checkpoint captured.
+    let linked_session = match payload.session_id.as_deref() {
+        Some(raw) => {
+            let session_id = Uuid::parse_str(raw).map_err(|_| bad_request("invalid session_id"))?;
+            let session = state
+                .store
+                .get_session(&principal, session_id)
+                .await
+                .map_err(store_error)?;
+            match session {
+                Some(session) if session.workspace_id == workspace_id => Some(session_id),
+                _ => return Err(bad_request("session_id does not exist in this workspace")),
+            }
+        }
+        None => None,
+    };
+
+    let (mut package, items) = assemble_context_package(
         workspace_id,
         &payload.task_description,
         &policy_version,
@@ -1121,6 +1144,8 @@ async fn compile_context(
         total_token_count,
         &ranked,
     );
+    package.session_id = linked_session;
+
     let (package, items) = state
         .store
         .insert_context_package(&principal, package, items)
@@ -1390,6 +1415,7 @@ fn package_response(package: &ContextPackage) -> ContextPackageResponse {
     ContextPackageResponse {
         id: package.id.to_string(),
         workspace_id: package.workspace_id.to_string(),
+        session_id: package.session_id.map(|id| id.to_string()),
         task_description: package.task_description.clone(),
         policy_version: package.policy_version.clone(),
         compiler_version: package.compiler_version.clone(),
@@ -2477,7 +2503,7 @@ mod tests {
             .uri(format!("/context/{context_id}"))
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(authed(req)).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -2486,6 +2512,99 @@ mod tests {
         assert_eq!(read["package"]["id"], body["package"]["id"]);
         assert_eq!(read["items"].as_array().unwrap().len(), 1);
         assert_eq!(read["items"][0]["memory_id"], memory.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_context_links_session() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        store_active_memory(&state, ws_uuid, "auth design", "tokens rotate").await;
+
+        // Create a session in this workspace.
+        let session_req = Request::builder()
+            .method("POST")
+            .uri("/sessions")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"workspace_id":"{workspace_id}","objective":"resume test"}}"#
+            )))
+            .unwrap();
+        let resp = router.clone().oneshot(authed(session_req)).await.unwrap();
+        assert!(resp.status().is_success());
+        let session: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let session_id = session["id"].as_str().unwrap().to_string();
+
+        // Compile context linked to the session.
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"auth bug","token_budget":1000,"session_id":"{session_id}"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["package"]["session_id"].as_str().unwrap(),
+            session_id.as_str()
+        );
+
+        // Read-back keeps the linkage.
+        let context_id = body["package"]["id"].as_str().unwrap();
+        let req = Request::builder()
+            .uri(format!("/context/{context_id}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let read: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["package"]["session_id"], session_id.as_str());
+        assert_eq!(read["package"]["id"], body["package"]["id"]);
+
+        // A session from a different workspace is rejected.
+        let other_ws_id = create_workspace_id(&router).await;
+        let (bad_status, bad_body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{other_ws_id}","task_description":"t","token_budget":100,"session_id":"{session_id}"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        assert!(bad_body["error"].as_str().unwrap().contains("session_id"));
+
+        // An unknown session_id is rejected too.
+        let (bad_status, bad_body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"t","token_budget":100,"session_id":"{}"}}"#,
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        assert!(bad_body["error"].as_str().unwrap().contains("session_id"));
+
+        // A malformed session_id is rejected too.
+        let (bad_status, _) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"t","token_budget":100,"session_id":"not-a-uuid"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -2658,7 +2777,7 @@ mod tests {
             .uri("/organizations")
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(authed(req)).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -2711,7 +2830,7 @@ mod tests {
                 org_id
             )))
             .unwrap();
-        let resp = router.oneshot(authed(req)).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -2788,7 +2907,7 @@ mod tests {
             .uri(format!("/memories/{}/activate", mem_id))
             .body(Body::empty())
             .unwrap();
-        let resp = router.oneshot(authed(req)).await.unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
