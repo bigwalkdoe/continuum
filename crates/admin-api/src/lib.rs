@@ -271,6 +271,10 @@ struct CreateMemoryRequest {
     memory_type: String,
     title: String,
     content: String,
+    /// When true, marks the memory critical so `compile_context` forcibly
+    /// includes it in context packages (memory enforcement).
+    #[serde(default)]
+    critical: bool,
 }
 
 #[derive(Deserialize)]
@@ -313,6 +317,7 @@ struct MemoryResponse {
     lifecycle_status: String,
     verification_status: String,
     authority: String,
+    critical: bool,
     created_at: String,
 }
 
@@ -352,12 +357,18 @@ struct ContextItemResponse {
     rank: i64,
     relevance_score: Option<f64>,
     inclusion_reason: String,
+    /// True when this item was forcibly included by memory enforcement
+    /// (critical context is difficult to bypass).
+    critical: bool,
 }
 
 #[derive(Serialize)]
 struct CompileContextResponse {
     package: ContextPackageResponse,
     items: Vec<ContextItemResponse>,
+    /// True when critical memory enforcement pushed the package over the
+    /// requested token budget (critical context is difficult to bypass).
+    budget_exceeded: bool,
 }
 
 #[derive(Deserialize)]
@@ -915,6 +926,9 @@ async fn create_memory(
         payload.content,
     );
     memory.authority = "admin_api".to_string();
+    if payload.critical {
+        memory.metadata = serde_json::json!({"critical": true}).to_string();
+    }
 
     let memory = match state.store.insert_memory(&principal, memory.clone()).await {
         Ok(memory) => memory,
@@ -1214,56 +1228,101 @@ async fn compile_context(
         .list_memories_in_workspace(&principal, workspace_id)
         .await
         .map_err(store_error)?;
+
+    // --- Memory enforcement: critical context is difficult to bypass ---
+    // Eligible memories are Active or Verified (same workspace guaranteed by RLS).
+    let eligible: Vec<Memory> = memories
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m.lifecycle_status,
+                MemoryLifecycleState::Active | MemoryLifecycleState::Verified
+            )
+        })
+        .collect();
+
+    // Force-include critical memories first, ranked top, regardless of
+    // relevance or token budget.
+    let (critical_memories, regular_memories): (Vec<Memory>, Vec<Memory>) =
+        eligible.into_iter().partition(is_critical);
+
+    let mut ranked: Vec<(MemoryId, i64, Option<f64>, String)> = Vec::new();
+    let mut critical_cost: i64 = 0;
+    let mut budget_exceeded = false;
+    let mut next_rank: i64 = 1;
+
+    for m in &critical_memories {
+        let cost = (m.title.chars().count() + m.content.chars().count()) as i64;
+        critical_cost += cost;
+        ranked.push((
+            m.id,
+            next_rank,
+            Some(1.0),
+            CRITICAL_ENFORCEMENT_REASON.to_string(),
+        ));
+        next_rank += 1;
+        if critical_cost > payload.token_budget {
+            budget_exceeded = true;
+        }
+    }
+
+    let remaining_budget = payload.token_budget.saturating_sub(critical_cost);
+
+    // Rank regular memories by relevance within the remaining budget.
     #[allow(clippy::type_complexity)]
-    let (ranked, total_token_count, compiler_version): (
-        Vec<(MemoryId, i64, Option<f64>, String)>,
-        i64,
-        String,
-    ) = if compiler_version == "premium-v1" && continuum_premium::is_premium_available() {
-        let keywords: Vec<&str> = payload
-            .task_description
-            .split_whitespace()
-            .filter(|w| w.len() > 2)
-            .collect();
-        let (selected, token_count) = continuum_premium::compile_task_context(
-            &keywords,
-            &memories,
-            payload.token_budget as usize,
-        );
-        let ranked = selected
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                (
-                    m.id,
-                    (i as i64) + 1,
-                    Some(1.0),
-                    "premium keyword relevance".to_string(),
-                )
-            })
-            .collect();
-        (ranked, token_count as i64, "premium-v1".to_string())
-    } else {
-        let result = SimpleRetrievalEngine.search(
-            &payload.task_description,
-            workspace_id,
-            payload.token_budget,
-            &memories,
-        );
-        let ranked = result
-            .items
-            .iter()
-            .map(|item| {
-                (
-                    item.memory_id,
-                    item.rank,
-                    Some(item.relevance_score),
-                    item.inclusion_reason.clone(),
-                )
-            })
-            .collect();
-        (ranked, result.total_token_count, compiler_version)
-    };
+    let (engine_ranked, engine_token_count, compiler_version) =
+        if compiler_version == "premium-v1" && continuum_premium::is_premium_available() {
+            let keywords: Vec<&str> = payload
+                .task_description
+                .split_whitespace()
+                .filter(|w| w.len() > 2)
+                .collect();
+            let (selected, token_count) = continuum_premium::compile_task_context(
+                &keywords,
+                &regular_memories,
+                remaining_budget as usize,
+            );
+            let ranked_items: Vec<(MemoryId, i64, Option<f64>, String)> = selected
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    (
+                        m.id,
+                        next_rank + i as i64,
+                        Some(1.0),
+                        "premium keyword relevance".to_string(),
+                    )
+                })
+                .collect();
+            (ranked_items, token_count as i64, "premium-v1".to_string())
+        } else {
+            let result = SimpleRetrievalEngine.search(
+                &payload.task_description,
+                workspace_id,
+                remaining_budget,
+                &regular_memories,
+            );
+            let ranked_items = result
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    (
+                        item.memory_id,
+                        next_rank + i as i64,
+                        Some(item.relevance_score),
+                        item.inclusion_reason.clone(),
+                    )
+                })
+                .collect();
+            (ranked_items, result.total_token_count, compiler_version)
+        };
+
+    ranked.extend(engine_ranked);
+    let total_token_count = critical_cost + engine_token_count;
+    if total_token_count > payload.token_budget {
+        budget_exceeded = true;
+    }
     // Link the package to an optional session in the same workspace so the
     // session/resume flow can re-surface exactly which context package a
     // checkpoint captured.
@@ -1302,6 +1361,7 @@ async fn compile_context(
     Ok(Json(CompileContextResponse {
         package: package_response(&package),
         items: items.iter().map(item_response).collect(),
+        budget_exceeded,
     }))
 }
 
@@ -1332,6 +1392,7 @@ async fn get_context(
     Ok(Json(CompileContextResponse {
         package: package_response(&package),
         items: items.iter().map(item_response).collect(),
+        budget_exceeded: package.token_count > package.token_budget,
     }))
 }
 
@@ -1573,12 +1634,17 @@ fn package_response(package: &ContextPackage) -> ContextPackageResponse {
     }
 }
 
+/// Sentinel inclusion reason set by `compile_context` for memory items that
+/// were forcibly included by memory enforcement.
+const CRITICAL_ENFORCEMENT_REASON: &str = "critical policy enforcement";
+
 fn item_response(item: &ContextItem) -> ContextItemResponse {
     ContextItemResponse {
         memory_id: item.memory_id.to_string(),
         rank: item.rank,
         relevance_score: item.relevance_score,
         inclusion_reason: item.inclusion_reason.clone(),
+        critical: item.inclusion_reason == CRITICAL_ENFORCEMENT_REASON,
     }
 }
 
@@ -1689,6 +1755,16 @@ fn accessible_workspace_ids(
 }
 
 /// The one memory-to-response conversion every memory handler shares.
+/// A memory is "critical" when its metadata flags it as such. Critical
+/// context is difficult to bypass: `compile_context` forcibly includes
+/// eligible critical memories regardless of relevance or token budget.
+fn is_critical(memory: &Memory) -> bool {
+    serde_json::from_str::<serde_json::Value>(&memory.metadata)
+        .ok()
+        .and_then(|v| v.get("critical").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
 fn memory_response(memory: &Memory) -> MemoryResponse {
     MemoryResponse {
         id: memory.id.to_string(),
@@ -1700,6 +1776,7 @@ fn memory_response(memory: &Memory) -> MemoryResponse {
         lifecycle_status: memory.lifecycle_status.as_str().to_string(),
         verification_status: memory.verification_status.as_str().to_string(),
         authority: memory.authority.clone(),
+        critical: is_critical(memory),
         created_at: memory.created_at.to_rfc3339(),
     }
 }
@@ -2808,6 +2885,147 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let token_count = body["package"]["token_count"].as_i64().unwrap();
         assert!(token_count <= 600, "token_count={token_count}");
+    }
+
+    /// Stores an Active, Verified memory flagged critical via metadata.
+    async fn store_critical_memory(
+        state: &AppState,
+        workspace_id: Uuid,
+        title: &str,
+        content: &str,
+    ) -> Memory {
+        let mut memory = Memory::new_candidate(
+            Uuid::now_v7(),
+            workspace_id,
+            None,
+            "fact".to_string(),
+            title.to_string(),
+            content.to_string(),
+        );
+        memory.accept().unwrap();
+        memory.verify(true).unwrap();
+        memory.activate().unwrap();
+        memory.metadata = serde_json::json!({"critical": true}).to_string();
+        state
+            .store
+            .insert_memory(&principal(), memory.clone())
+            .await
+            .unwrap();
+        memory
+    }
+
+    #[tokio::test]
+    async fn test_context_critical_memory_forced_when_over_budget() {
+        // Critical context is difficult to bypass: even when it alone exceeds
+        // the token budget it must still be included.
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+
+        // Critical memory (cost 67) far exceeds the budget (30).
+        store_critical_memory(
+            &state,
+            ws_uuid,
+            "very important critical rule",
+            "this must never be dropped by any agent",
+        )
+        .await;
+        // A regular memory that would otherwise win on relevance.
+        store_active_memory(&state, ws_uuid, "routine", "optional detail").await;
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"routine","token_budget":30}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["budget_exceeded"].as_bool().unwrap());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["critical"], true);
+        assert_eq!(
+            items[0]["inclusion_reason"].as_str().unwrap(),
+            "critical policy enforcement"
+        );
+        // Token count reflects the critical memory even though over budget.
+        assert_eq!(body["package"]["token_count"].as_i64().unwrap(), 67);
+    }
+
+    #[tokio::test]
+    async fn test_context_critical_ranked_top_then_regular_fills_budget() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+
+        store_critical_memory(&state, ws_uuid, "critical", "must lead").await;
+        store_active_memory(&state, ws_uuid, "routine task", "optional detail").await;
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"task","token_budget":1000}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body["budget_exceeded"].as_bool().unwrap());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        // Critical item is ranked first.
+        assert_eq!(items[0]["rank"], 1);
+        assert_eq!(items[0]["critical"], true);
+        assert_eq!(
+            items[0]["inclusion_reason"].as_str().unwrap(),
+            "critical policy enforcement"
+        );
+        // Regular item follows.
+        assert_eq!(items[1]["rank"], 2);
+        assert_eq!(items[1]["critical"], false);
+    }
+
+    #[tokio::test]
+    async fn test_create_memory_critical_flag_round_trips() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+
+        // critical:true -> stored and returned as critical.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(TEST_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"c","content":"critical fact","critical":true}}"#
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["critical"], true);
+
+        // critical absent -> not critical.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(TEST_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{workspace_id}","memory_type":"fact","title":"c","content":"plain fact"}}"#
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["critical"], false);
     }
 
     #[tokio::test]
