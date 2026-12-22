@@ -802,12 +802,14 @@ impl AdminStore for PostgresStore {
             MemoryTransition::Accept => memory.accept(),
             MemoryTransition::Verify(verified) => memory.verify(verified),
             MemoryTransition::Activate => memory.activate(),
+            MemoryTransition::Archive => memory.archive(),
         };
         outcome.map_err(|_| {
             StoreError::InvalidTransition(match transition {
                 MemoryTransition::Accept => "cannot accept memory in current lifecycle state",
                 MemoryTransition::Verify(_) => "cannot verify memory in current lifecycle state",
                 MemoryTransition::Activate => "cannot activate memory in current lifecycle state",
+                MemoryTransition::Archive => "cannot archive memory in current lifecycle state",
             })
         })?;
         sqlx::query(
@@ -828,6 +830,7 @@ impl AdminStore for PostgresStore {
             MemoryTransition::Verify(true) => ("memory.verify", "memory.verified"),
             MemoryTransition::Verify(false) => ("memory.reject", "memory.rejected"),
             MemoryTransition::Activate => ("memory.activate", "memory.activated"),
+            MemoryTransition::Archive => ("memory.archive", "memory.archived"),
         };
         let (event_id, _inserted) = record_memory_event(
             &mut tx,
@@ -1291,6 +1294,95 @@ impl AdminStore for PostgresStore {
                 },
             )
             .collect())
+    }
+
+    async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let memory = memory_from_row(&row)?;
+        // Clear pointers from memories that this memory supersedes.
+        sqlx::query("UPDATE memories SET supersedes_id = NULL WHERE supersedes_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        // Remove dependent rows: the schema has no ON DELETE CASCADE on these
+        // foreign keys, so a hard delete must clean them up explicitly.
+        sqlx::query("DELETE FROM context_items WHERE memory_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM memory_relations WHERE source_memory_id = $1 OR target_memory_id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM memory_evidence WHERE memory_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM verification_runs WHERE memory_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        // memory_embeddings only exists when pgvector is installed.
+        let has_embeddings: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.memory_embeddings') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        if has_embeddings {
+            sqlx::query("DELETE FROM memory_embeddings WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            memory.workspace_id,
+            memory.project_id,
+            None,
+            "memory.deleted",
+            "admin_api",
+            Some(&memory.id.to_string()),
+            serde_json::json!({
+                "memory_id": memory.id.to_string(),
+                "title": memory.title,
+            }),
+            None,
+            true,
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            memory.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "memory.delete",
+            "memory",
+            Some(memory.id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string()}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn insert_relation(
@@ -3194,6 +3286,173 @@ mod tests {
             .await
             .unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn postgres_delete_memory_cascades_children() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let memory = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+        let other = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+
+        store
+            .insert_relation(
+                &principal,
+                continuum_memory::MemoryRelation {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    source_memory_id: memory.id,
+                    target_memory_id: other.id,
+                    relation_type: continuum_core::RelationType::RelatedTo,
+                    confidence: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_memory_evidence(
+                &principal,
+                crate::store::MemoryEvidenceRow {
+                    id: Uuid::now_v7(),
+                    memory_id: memory.id,
+                    workspace_id: ws.id,
+                    event_id: None,
+                    evidence_type: "document".into(),
+                    evidence_ref: None,
+                    evidence_hash: None,
+                    relationship: "supports".into(),
+                    observed_at: None,
+                    metadata: "{}".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_verification_run(
+                &principal,
+                crate::store::VerificationRunRow {
+                    id: Uuid::now_v7(),
+                    memory_id: memory.id,
+                    verifier_type: "test".into(),
+                    result: "pass".into(),
+                    score: None,
+                    explanation: None,
+                    evidence_ids: vec![],
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Context package containing the memory; the item must be dropped.
+        use continuum_continuity::assemble_context_package;
+        let (package, items) = assemble_context_package(
+            ws.id,
+            "task",
+            "v1",
+            "cv1",
+            1000,
+            1,
+            &[(memory.id, 1, Some(0.5), "item".to_string())],
+        );
+        store
+            .insert_context_package(&principal, package.clone(), items)
+            .await
+            .unwrap();
+
+        assert!(store.delete_memory(&principal, memory.id).await.unwrap());
+        assert!(store
+            .get_memory(&principal, memory.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .list_relations(&principal, Some(ws.id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.source_memory_id != memory.id && r.target_memory_id != memory.id));
+        // Evidence/verification runs for the deleted memory are gone.
+        let evidence = match store.list_memory_evidence(&principal, memory.id).await {
+            Ok(rows) => rows,
+            Err(StoreError::NotFound(_)) => Vec::new(),
+            Err(other) => panic!("unexpected evidence error: {other}"),
+        };
+        assert!(evidence.is_empty());
+        let runs = match store.list_verification_runs(&principal, memory.id).await {
+            Ok(rows) => rows,
+            Err(StoreError::NotFound(_)) => Vec::new(),
+            Err(other) => panic!("unexpected verification error: {other}"),
+        };
+        assert!(runs.is_empty());
+        let (_pkg, items) = store
+            .get_context_package(&principal, package.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(items.is_empty());
+
+        // Deleting a non-existent id returns false, not an error.
+        assert!(!store
+            .delete_memory(&principal, Uuid::now_v7())
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn postgres_archive_memory_transitions_to_archived() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+        let memory = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+
+        // Candidate -> archived is not an allowed transition.
+        let err = store
+            .transition_memory(&principal, memory.id, MemoryTransition::Archive)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidTransition(_)));
+
+        // Full chain, then archive succeeds; double archive is rejected.
+        store
+            .transition_memory(&principal, memory.id, MemoryTransition::Accept)
+            .await
+            .unwrap();
+        store
+            .transition_memory(&principal, memory.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        store
+            .transition_memory(&principal, memory.id, MemoryTransition::Activate)
+            .await
+            .unwrap();
+        let archived = store
+            .transition_memory(&principal, memory.id, MemoryTransition::Archive)
+            .await
+            .unwrap();
+        assert_eq!(archived.lifecycle_status, MemoryLifecycleState::Archived);
+        let err = store
+            .transition_memory(&principal, memory.id, MemoryTransition::Archive)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidTransition(_)));
     }
 
     #[tokio::test]

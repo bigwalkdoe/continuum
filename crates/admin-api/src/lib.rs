@@ -113,12 +113,13 @@ impl AdminApiServer {
             .route("/devices", get(list_devices).post(create_device))
             // Memories
             .route("/memories", get(list_memories).post(create_memory))
-            .route("/memories/:id", get(get_memory))
+            .route("/memories/:id", get(get_memory).delete(delete_memory))
             .route("/memories/:id/accept", post(accept_memory))
             .route("/memories/:id/verify", post(verify_memory))
             .route("/memories/:id/verify-premium", post(verify_memory_premium))
             .route("/memories/:id/activate", post(activate_memory))
             .route("/memories/:id/merge", post(merge_memory))
+            .route("/memories/:id/archive", post(archive_memory))
             .route(
                 "/memories/:id/evidence",
                 post(add_memory_evidence).get(list_memory_evidence),
@@ -885,12 +886,15 @@ async fn verify_memory_premium(
     }))
 }
 
+/// Merge requires admin (manage_orgs) — it permanently deletes the source
+/// memory and re-points its relations and context items.
 async fn merge_memory(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
     Path(id): Path<String>,
     Json(payload): Json<MergeMemoryRequest>,
 ) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
+    admin_only(&principal)?;
     let source_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
     let target_id = Uuid::parse_str(&payload.target_memory_id)
         .map_err(|_| bad_request("invalid target_memory_id"))?;
@@ -902,6 +906,55 @@ async fn merge_memory(
         .await
         .map_err(store_error)?;
     Ok(Json(memory_response(&memory)))
+}
+
+/// Admin-only guard: destructive memory operations (merge/archive/delete)
+/// require the manage_orgs capability.
+fn admin_only(principal: &auth::Principal) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if principal.can_manage_orgs() {
+        Ok(())
+    } else {
+        Err(forbidden("admin: manage_orgs required"))
+    }
+}
+
+async fn archive_memory(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
+    admin_only(&principal)?;
+    let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    let memory = state
+        .store
+        .transition_memory(&principal, id, MemoryTransition::Archive)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
+}
+
+async fn delete_memory(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    admin_only(&principal)?;
+    let id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    let deleted = state
+        .store
+        .delete_memory(&principal, id)
+        .await
+        .map_err(store_error)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "memory not found".to_string(),
+            }),
+        ))
+    }
 }
 
 async fn list_memories(
@@ -3228,6 +3281,137 @@ mod tests {
         let (status, body) = get_context_list(&router, &workspace_id, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_archive_memory_requires_admin() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        seed_tenants(&state).await;
+        let memory = store_active_memory(
+            &state,
+            Uuid::parse_str(FIXTURE_WS_A).unwrap(),
+            "m",
+            "content",
+        )
+        .await;
+
+        // Non-admin cannot archive.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/archive", memory.id),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin can archive.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/archive", memory.id),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lifecycle_status"], "archived");
+    }
+
+    #[tokio::test]
+    async fn test_delete_memory_requires_admin_and_removes_memory() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        seed_tenants(&state).await;
+        let memory = store_active_memory(
+            &state,
+            Uuid::parse_str(FIXTURE_WS_A).unwrap(),
+            "m",
+            "content",
+        )
+        .await;
+
+        // Non-admin cannot delete.
+        let (status, _) = json_request(
+            &router,
+            "DELETE",
+            &format!("/memories/{}", memory.id),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin deletes it; it is gone afterwards.
+        let (status, _) = json_request(
+            &router,
+            "DELETE",
+            &format!("/memories/{}", memory.id),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = json_request(
+            &router,
+            "GET",
+            &format!("/memories/{}", memory.id),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_delete_memory_not_found_is_404() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (status, body) = json_request(
+            &router,
+            "DELETE",
+            &format!("/memories/{}", Uuid::now_v7()),
+            Some(WILDCARD_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "memory not found");
+    }
+
+    #[tokio::test]
+    async fn test_merge_requires_admin() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        seed_tenants(&state).await;
+        let ws_uuid = Uuid::parse_str(FIXTURE_WS_A).unwrap();
+        let source = store_active_memory(&state, ws_uuid, "src", "content").await;
+        let target = store_active_memory(&state, ws_uuid, "tgt", "content").await;
+
+        // Non-admin cannot merge.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/merge", source.id),
+            Some(WS_TOKEN),
+            Some(&format!(r#"{{"target_memory_id":"{}"}}"#, target.id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin can merge.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/merge", source.id),
+            Some(WILDCARD_TOKEN),
+            Some(&format!(r#"{{"target_memory_id":"{}"}}"#, target.id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"].as_str(), Some(target.id.to_string().as_str()));
     }
 
     #[tokio::test]
