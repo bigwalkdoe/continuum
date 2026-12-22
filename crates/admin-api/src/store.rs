@@ -799,9 +799,7 @@ impl AdminStore for InMemoryStore {
         _id: MemoryId,
         _contested: bool,
     ) -> StoreResult<Memory> {
-        Err(StoreError::InvalidTransition(
-            "contest not yet implemented",
-        ))
+        Err(StoreError::InvalidTransition("contest not yet implemented"))
     }
 
     async fn insert_context_package(
