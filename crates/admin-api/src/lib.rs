@@ -33,8 +33,8 @@ pub mod store;
 pub use postgres::PostgresStore;
 
 use store::{
-    AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
-    WorkspaceRow,
+    AdminStore, AgentRow, ContextPackageSummary, DeviceRow, MemoryTransition, OrganizationRow,
+    ProjectRow, StoreError, WorkspaceRow,
 };
 
 /// Shared application state: one store behind an `Arc`.
@@ -131,7 +131,7 @@ impl AdminApiServer {
             .route("/memories/:id/supersede", post(supersede_memory_handler))
             .route("/memories/:id/contest", post(contest_memory_handler))
             // Context compiler
-            .route("/context", post(compile_context))
+            .route("/context", post(compile_context).get(list_context_packages))
             .route("/context/:id", get(get_context))
             // Relations and graph analysis
             .route("/relations", get(list_relations).post(create_relation))
@@ -338,6 +338,18 @@ struct CompileContextRequest {
     session_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ListContextPackagesRequest {
+    workspace_id: String,
+    /// Maximum number of packages to return (default 50).
+    #[serde(default = "default_context_list_limit")]
+    limit: i64,
+}
+
+fn default_context_list_limit() -> i64 {
+    50
+}
+
 #[derive(Serialize)]
 struct ContextPackageResponse {
     id: String,
@@ -360,6 +372,23 @@ struct ContextItemResponse {
     /// True when this item was forcibly included by memory enforcement
     /// (critical context is difficult to bypass).
     critical: bool,
+}
+
+/// Summary of a compiled context package, for observability listing.
+#[derive(Serialize)]
+struct ContextPackageListResponse {
+    id: String,
+    workspace_id: String,
+    session_id: Option<String>,
+    task_description: String,
+    policy_version: String,
+    compiler_version: String,
+    token_budget: i64,
+    token_count: i64,
+    item_count: i64,
+    /// True when critical memory enforcement pushed this package over its
+    /// token budget (critical context is difficult to bypass).
+    budget_exceeded: bool,
 }
 
 #[derive(Serialize)]
@@ -1394,6 +1423,45 @@ async fn get_context(
         items: items.iter().map(item_response).collect(),
         budget_exceeded: package.token_count > package.token_budget,
     }))
+}
+
+/// Lists compiled context packages for a workspace, newest first, with item
+/// counts and budget status. Used for observability so operators can answer
+/// "what context was compiled and when, and did enforcement exceed the budget?".
+async fn list_context_packages(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Query(query): Query<ListContextPackagesRequest>,
+) -> Result<Json<Vec<ContextPackageListResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id =
+        Uuid::parse_str(&query.workspace_id).map_err(|_| bad_request("invalid workspace_id"))?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    let rows = state
+        .store
+        .list_context_packages(&principal, workspace_id, query.limit)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |ContextPackageSummary {
+                     package,
+                     item_count,
+                 }| ContextPackageListResponse {
+                    id: package.id.to_string(),
+                    workspace_id: package.workspace_id.to_string(),
+                    session_id: package.session_id.map(|id| id.to_string()),
+                    task_description: package.task_description,
+                    policy_version: package.policy_version,
+                    compiler_version: package.compiler_version,
+                    token_budget: package.token_budget,
+                    token_count: package.token_count,
+                    item_count,
+                    budget_exceeded: package.token_count > package.token_budget,
+                },
+            )
+            .collect(),
+    ))
 }
 
 async fn create_relation(
@@ -3046,6 +3114,120 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body["items"].as_array().unwrap().is_empty());
         assert_eq!(body["package"]["token_count"], 0);
+    }
+
+    async fn get_context_list(
+        router: &Router,
+        workspace_id: &str,
+        limit: Option<i64>,
+    ) -> (StatusCode, serde_json::Value) {
+        let uri = match limit {
+            Some(limit) => format!("/context?workspace_id={workspace_id}&limit={limit}"),
+            None => format!("/context?workspace_id={workspace_id}"),
+        };
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_context_list_returns_packages_newest_first_with_counts() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        store_active_memory(&state, ws_uuid, "m1", "content one").await;
+
+        let (_first, _) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"alpha","token_budget":1000}}"#
+            ),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (_second, _) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"beta","token_budget":1000}}"#
+            ),
+        )
+        .await;
+
+        let (status, body) = get_context_list(&router, &workspace_id, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let packages = body.as_array().unwrap();
+        assert_eq!(packages.len(), 2);
+        // Newest first: second (beta) before first (alpha).
+        assert_eq!(packages[0]["task_description"], "beta");
+        assert_eq!(packages[1]["task_description"], "alpha");
+        assert_eq!(packages[0]["item_count"].as_i64().unwrap(), 1);
+        assert_eq!(packages[0]["budget_exceeded"], false);
+    }
+
+    #[tokio::test]
+    async fn test_context_list_respects_limit() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        store_active_memory(&state, ws_uuid, "m1", "content one").await;
+
+        for task in ["one", "two", "three"] {
+            let _ = post_context(
+                &router,
+                format!(
+                    r#"{{"workspace_id":"{workspace_id}","task_description":"{task}","token_budget":1000}}"#
+                ),
+            )
+            .await;
+        }
+
+        let (status, body) = get_context_list(&router, &workspace_id, Some(2)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_context_list_filters_by_workspace() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let ws_a = create_workspace_id(&router).await;
+        let ws_b = create_workspace_id(&router).await;
+        let ws_a_uuid = Uuid::parse_str(&ws_a).unwrap();
+        let ws_b_uuid = Uuid::parse_str(&ws_b).unwrap();
+        store_active_memory(&state, ws_a_uuid, "m-a", "content a").await;
+        store_active_memory(&state, ws_b_uuid, "m-b", "content b").await;
+
+        let _ = post_context(
+            &router,
+            format!(r#"{{"workspace_id":"{ws_a}","task_description":"ta","token_budget":1000}}"#),
+        )
+        .await;
+
+        // Querying ws_b returns no packages (workspace scope).
+        let (status, body) = get_context_list(&router, &ws_b, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.as_array().unwrap().is_empty());
+
+        // Querying ws_a returns the one package.
+        let (status, body) = get_context_list(&router, &ws_a, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_context_list_empty_when_no_packages() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let (status, body) = get_context_list(&router, &workspace_id, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
