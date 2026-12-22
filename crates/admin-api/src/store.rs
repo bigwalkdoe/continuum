@@ -61,6 +61,14 @@ pub enum MemoryTransition {
     Activate,
 }
 
+/// A compiled context package together with the number of items it contains,
+/// returned by [`AdminStore::list_context_packages`] for observability.
+#[derive(Clone, Debug)]
+pub struct ContextPackageSummary {
+    pub package: ContextPackage,
+    pub item_count: i64,
+}
+
 /// Persistence for every entity the admin API manages.
 ///
 /// Every method takes the authenticated [`Principal`] so the store itself
@@ -145,6 +153,17 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         id: ContextPackageId,
     ) -> StoreResult<Option<(ContextPackage, Vec<ContextItem>)>>;
+
+    /// List compiled context packages for a workspace, newest first, with
+    /// the number of items in each package. Used for observability so
+    /// operators can answer "what context was compiled and when?".
+    /// `limit` caps the number of packages returned.
+    async fn list_context_packages(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        limit: i64,
+    ) -> StoreResult<Vec<ContextPackageSummary>>;
 
     async fn insert_relation(
         &self,
@@ -845,6 +864,36 @@ impl AdminStore for InMemoryStore {
             return Ok(None);
         }
         Ok(package)
+    }
+
+    async fn list_context_packages(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        limit: i64,
+    ) -> StoreResult<Vec<ContextPackageSummary>> {
+        let state = self.inner.read().await;
+        let accessible = state
+            .workspaces
+            .get(&workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+        if !accessible {
+            return Ok(Vec::new());
+        }
+        let mut packages: Vec<_> = state
+            .context_packages
+            .iter()
+            .filter(|(_, (package, _))| package.workspace_id == workspace_id)
+            .map(|(_, (package, items))| ContextPackageSummary {
+                package: package.clone(),
+                item_count: items.len() as i64,
+            })
+            .collect();
+        drop(state);
+        // v7 UUIDs are time-ordered, so newest first.
+        packages.sort_by_key(|p| std::cmp::Reverse(p.package.id));
+        packages.truncate(limit.max(0) as usize);
+        Ok(packages)
     }
 
     async fn insert_relation(

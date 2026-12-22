@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::auth::Principal;
 use crate::store::{
-    AdminStore, AgentRow, DeviceRow, MemoryTransition, OrganizationRow, ProjectRow, StoreError,
-    StoreResult, WorkspaceRow,
+    AdminStore, AgentRow, ContextPackageSummary, DeviceRow, MemoryTransition, OrganizationRow,
+    ProjectRow, StoreError, StoreResult, WorkspaceRow,
 };
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
@@ -1219,6 +1219,78 @@ impl AdminStore for PostgresStore {
         };
         tx.commit().await?;
         Ok(Some((package, items)))
+    }
+
+    async fn list_context_packages(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+        limit: i64,
+    ) -> StoreResult<Vec<ContextPackageSummary>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // RLS restricts rows to the principal's tenant; workspace_id further scopes.
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Option<Uuid>,
+                String,
+                String,
+                String,
+                i32,
+                i32,
+                String,
+                i64,
+            ),
+        >(
+            "SELECT cp.id, cp.workspace_id, cp.session_id, cp.task_description,
+                cp.policy_version, cp.compiler_version, cp.token_budget, cp.token_count,
+                cp.manifest_hash, COUNT(ci.memory_id) AS item_count
+             FROM context_packages cp
+             LEFT JOIN context_items ci ON ci.context_id = cp.id
+             WHERE cp.workspace_id = $1
+             GROUP BY cp.id, cp.workspace_id, cp.session_id, cp.task_description,
+                      cp.policy_version, cp.compiler_version, cp.token_budget,
+                      cp.token_count, cp.manifest_hash
+             ORDER BY cp.id DESC
+             LIMIT $2",
+        )
+        .bind(workspace_id)
+        .bind(limit as i32)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    id,
+                    workspace_id,
+                    session_id,
+                    task_description,
+                    policy_version,
+                    compiler_version,
+                    token_budget,
+                    token_count,
+                    manifest_hash,
+                    item_count,
+                )| ContextPackageSummary {
+                    package: ContextPackage {
+                        id,
+                        workspace_id,
+                        session_id,
+                        task_description,
+                        policy_version,
+                        compiler_version,
+                        token_budget: token_budget as i64,
+                        token_count: token_count as i64,
+                        manifest_hash,
+                    },
+                    item_count,
+                },
+            )
+            .collect())
     }
 
     async fn insert_relation(
@@ -3040,6 +3112,88 @@ mod tests {
         assert_eq!(read_items[1].memory_id, first.id);
         assert_eq!(read_items[1].rank, 2);
         assert_eq!(read_items[1].relevance_score, Some(0.125));
+    }
+
+    #[tokio::test]
+    async fn postgres_list_context_packages_returns_newest_first_with_counts() {
+        use continuum_continuity::assemble_context_package;
+
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        let mem = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+        let mem2 = store
+            .insert_memory(&principal, a_memory(ws.id))
+            .await
+            .unwrap();
+
+        let (pkg_a, items_a) = assemble_context_package(
+            ws.id,
+            "task-a",
+            "v1",
+            "cv1",
+            100,
+            3,
+            &[(mem.id, 1, Some(0.5), "a".to_string())],
+        );
+        store
+            .insert_context_package(&principal, pkg_a.clone(), items_a)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (pkg_b, items_b) = assemble_context_package(
+            ws.id,
+            "task-b",
+            "v1",
+            "cv1",
+            100,
+            2,
+            &[
+                (mem.id, 1, Some(0.5), "b1".to_string()),
+                (mem2.id, 2, Some(0.3), "b2".to_string()),
+            ],
+        );
+        store
+            .insert_context_package(&principal, pkg_b.clone(), items_b)
+            .await
+            .unwrap();
+
+        let list = store
+            .list_context_packages(&principal, ws.id, 100)
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        // Newest first (v7 id is time-ordered).
+        assert_eq!(list[0].package.id, pkg_b.id);
+        assert_eq!(list[0].package.task_description, "task-b");
+        assert_eq!(list[0].item_count, 2);
+        assert_eq!(list[1].package.id, pkg_a.id);
+        assert_eq!(list[1].package.task_description, "task-a");
+        assert_eq!(list[1].item_count, 1);
+
+        // Limit respected.
+        let limited = store
+            .list_context_packages(&principal, ws.id, 1)
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].package.id, pkg_b.id);
+
+        // Cross-workspace: another workspace has no packages.
+        let ws2 = a_workspace(&store, &principal).await;
+        let empty = store
+            .list_context_packages(&principal, ws2.id, 100)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
     }
 
     #[tokio::test]
