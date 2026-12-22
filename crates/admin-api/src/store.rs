@@ -59,6 +59,7 @@ pub enum MemoryTransition {
     Accept,
     Verify(bool),
     Activate,
+    Archive,
 }
 
 /// A compiled context package together with the number of items it contains,
@@ -176,6 +177,12 @@ pub trait AdminStore: Send + Sync {
         workspace_id: Option<WorkspaceId>,
     ) -> StoreResult<Vec<MemoryRelation>>;
     async fn delete_relation(&self, principal: &Principal, id: Uuid) -> StoreResult<bool>;
+
+    /// Permanently delete `id`: remove dependent rows (relations, evidence,
+    /// verification runs, versions, context items, embeddings) and clear
+    /// `supersedes_id` pointers, so the delete cannot fail on foreign keys.
+    /// Returns false when the memory does not exist or is not accessible.
+    async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool>;
 
     /// Merge `source` memory into `target` (same workspace): move references, delete source.
     async fn merge_memory(
@@ -796,8 +803,44 @@ impl AdminStore for InMemoryStore {
             MemoryTransition::Activate => memory.activate().map_err(|_| {
                 StoreError::InvalidTransition("cannot activate memory in current lifecycle state")
             })?,
+            MemoryTransition::Archive => memory.archive().map_err(|_| {
+                StoreError::InvalidTransition("cannot archive memory in current lifecycle state")
+            })?,
         }
         Ok(memory.clone())
+    }
+
+    async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool> {
+        let accessible = {
+            let state = self.inner.read().await;
+            state.memories.get(&id).is_some_and(|m| {
+                state
+                    .workspaces
+                    .get(&m.workspace_id)
+                    .is_some_and(|workspace| auth::workspace_accessible(principal, workspace))
+            })
+        };
+        if !accessible {
+            return Ok(false);
+        }
+        let mut state = self.inner.write().await;
+        // Drop dependent rows (no ON DELETE CASCADE in the in-memory model).
+        state
+            .relations
+            .retain(|_, r| r.source_memory_id != id && r.target_memory_id != id);
+        state.evidence.retain(|_, e| e.memory_id != id);
+        state.verification_runs.retain(|_, r| r.memory_id != id);
+        for entry in state.context_packages.values_mut() {
+            entry.1.retain(|item| item.memory_id != id);
+        }
+        // Clear pointers from memories that this memory supersedes.
+        for memory in state.memories.values_mut() {
+            if memory.supersedes_id == Some(id) {
+                memory.supersedes_id = None;
+            }
+        }
+        state.memories.remove(&id);
+        Ok(true)
     }
 
     async fn supersede_memory(
@@ -1782,6 +1825,152 @@ mod tests {
         assert_eq!(rels.len(), 1);
         assert_eq!(rels[0].source_memory_id, target.id);
         assert_eq!(rels[0].target_memory_id, third.id);
+    }
+
+    #[tokio::test]
+    async fn in_memory_archive_memory_transitions_to_archived() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let mut memory = candidate(workspace_id);
+        memory.accept().unwrap();
+        memory.verify(true).unwrap();
+        memory.activate().unwrap();
+        let memory = store.insert_memory(&principal(), memory).await.unwrap();
+
+        let archived = store
+            .transition_memory(&principal(), memory.id, MemoryTransition::Archive)
+            .await
+            .unwrap();
+        assert_eq!(archived.lifecycle_status, MemoryLifecycleState::Archived);
+    }
+
+    #[tokio::test]
+    async fn in_memory_archive_rejects_candidate_memory() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let err = store
+            .transition_memory(&principal(), memory.id, MemoryTransition::Archive)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidTransition(_)));
+    }
+
+    #[tokio::test]
+    async fn in_memory_delete_memory_cascades_children() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let memory = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let other = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+
+        store
+            .insert_relation(&principal(), a_relation(workspace_id, memory.id, other.id))
+            .await
+            .unwrap();
+        store
+            .insert_memory_evidence(
+                &principal(),
+                MemoryEvidenceRow {
+                    id: Uuid::now_v7(),
+                    memory_id: memory.id,
+                    workspace_id,
+                    event_id: None,
+                    evidence_type: "document".into(),
+                    evidence_ref: None,
+                    evidence_hash: None,
+                    relationship: "supports".into(),
+                    observed_at: None,
+                    metadata: "{}".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_verification_run(
+                &principal(),
+                VerificationRunRow {
+                    id: Uuid::now_v7(),
+                    memory_id: memory.id,
+                    verifier_type: "test".into(),
+                    result: "pass".into(),
+                    score: None,
+                    explanation: None,
+                    evidence_ids: vec![],
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Context package containing the memory; deletion drops the item.
+        let (package, items) = continuum_continuity::assemble_context_package(
+            workspace_id,
+            "task",
+            "v1",
+            "cv1",
+            1000,
+            1,
+            &[(memory.id, 1, Some(0.5), "item".to_string())],
+        );
+        store
+            .insert_context_package(&principal(), package.clone(), items)
+            .await
+            .unwrap();
+
+        // A memory that this memory supersedes keeps its pointer cleared.
+        let mut superseded = candidate(workspace_id);
+        superseded.supersedes_id = Some(memory.id);
+        let superseded = store.insert_memory(&principal(), superseded).await.unwrap();
+
+        assert!(store.delete_memory(&principal(), memory.id).await.unwrap());
+        assert!(store
+            .get_memory(&principal(), memory.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .list_relations(&principal(), Some(workspace_id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.source_memory_id != memory.id && r.target_memory_id != memory.id));
+        // The memory is gone, so listing its evidence/runs is NotFound.
+        assert!(store
+            .list_memory_evidence(&principal(), memory.id)
+            .await
+            .is_err());
+        assert!(store
+            .list_verification_runs(&principal(), memory.id)
+            .await
+            .is_err());
+        let (_pkg, items) = store
+            .get_context_package(&principal(), package.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(
+            store
+                .get_memory(&principal(), superseded.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .supersedes_id,
+            None
+        );
+
+        // Deleting a non-existent id is a no-op false.
+        assert!(!store
+            .delete_memory(&principal(), Uuid::now_v7())
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
