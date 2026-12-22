@@ -914,25 +914,183 @@ impl AdminStore for PostgresStore {
 
     async fn supersede_memory(
         &self,
-        _principal: &Principal,
-        _id: MemoryId,
-        _superseded_by: MemoryId,
-        _reason: Option<String>,
+        principal: &Principal,
+        id: MemoryId,
+        superseded_by: MemoryId,
+        reason: Option<String>,
     ) -> StoreResult<Memory> {
-        Err(StoreError::InvalidTransition(
-            "supersede not yet implemented",
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let target_row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
         ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("memory"))?;
+        let mut target = memory_from_row(&target_row)?;
+        let winner_row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(superseded_by)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("memory"))?;
+        let winner = memory_from_row(&winner_row)?;
+        if target.workspace_id != winner.workspace_id {
+            return Err(StoreError::InvalidTransition(
+                "superseded_by must be in the same workspace",
+            ));
+        }
+        if target.lifecycle_status != MemoryLifecycleState::Active {
+            return Err(StoreError::InvalidTransition(
+                "cannot supersede memory in current lifecycle state",
+            ));
+        }
+        if winner.lifecycle_status != MemoryLifecycleState::Active {
+            return Err(StoreError::InvalidTransition(
+                "superseded_by memory must be active",
+            ));
+        }
+        target.supersede().map_err(|_| {
+            StoreError::InvalidTransition("cannot supersede memory in current lifecycle state")
+        })?;
+        target.supersedes_id = Some(superseded_by);
+        sqlx::query(
+            "UPDATE memories SET lifecycle_status = $2, supersedes_id = $3, updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(target.id)
+        .bind(target.lifecycle_status.as_str())
+        .bind(winner.id)
+        .execute(&mut *tx)
+        .await?;
+        // Idempotent SUPERSEDES relation (winner -> target).
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM memory_relations WHERE source_memory_id=$1 AND target_memory_id=$2 AND relation_type=$3 LIMIT 1",
+        )
+        .bind(winner.id)
+        .bind(target.id)
+        .bind(RelationType::Supersedes.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if existing.is_none() {
+            sqlx::query(
+                "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
+                    target_memory_id, relation_type, confidence)
+                 VALUES ($1, $2, $3, $4, $5, $6::float8::numeric)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(target.workspace_id)
+            .bind(winner.id)
+            .bind(target.id)
+            .bind(RelationType::Supersedes.as_str())
+            .bind(None::<f64>)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            target.workspace_id,
+            target.project_id,
+            None,
+            "memory.superseded",
+            "admin_api",
+            Some(&target.id.to_string()),
+            serde_json::json!({
+                "memory_id": target.id.to_string(),
+                "superseded_by": winner.id.to_string(),
+                "reason": reason,
+                "lifecycle_status": target.lifecycle_status.as_str(),
+            }),
+            None,
+            true,
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            target.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "memory.supersede",
+            "memory",
+            Some(target.id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string(), "superseded_by": winner.id.to_string()}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(target)
     }
 
     async fn contest_memory(
         &self,
-        _principal: &Principal,
-        _id: MemoryId,
-        _contested: bool,
+        principal: &Principal,
+        id: MemoryId,
+        contested: bool,
     ) -> StoreResult<Memory> {
-        Err(StoreError::InvalidTransition(
-            "contest not yet implemented",
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
         ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("memory"))?;
+        let mut memory = memory_from_row(&row)?;
+        match memory.lifecycle_status {
+            MemoryLifecycleState::Active | MemoryLifecycleState::Contested => {}
+            _ => {
+                return Err(StoreError::InvalidTransition(
+                    "can only contest an active or contested memory",
+                ))
+            }
+        }
+        memory.contest().map_err(|_| {
+            StoreError::InvalidTransition("cannot contest memory in current lifecycle state")
+        })?;
+        sqlx::query(
+            "UPDATE memories SET lifecycle_status = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(memory.id)
+        .bind(memory.lifecycle_status.as_str())
+        .execute(&mut *tx)
+        .await?;
+        let event_type = if contested {
+            "memory.contested"
+        } else {
+            "memory.uncontested"
+        };
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            memory.workspace_id,
+            memory.project_id,
+            None,
+            event_type,
+            "admin_api",
+            Some(&memory.id.to_string()),
+            serde_json::json!({
+                "memory_id": memory.id.to_string(),
+                "lifecycle_status": memory.lifecycle_status.as_str(),
+                "contested": contested,
+            }),
+            None,
+            true,
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            memory.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            "memory.contest",
+            "memory",
+            Some(memory.id),
+            "success",
+            serde_json::json!({"event_id": event_id.to_string(), "contested": contested}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(memory)
     }
 
     async fn insert_context_package(
@@ -2891,6 +3049,106 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn postgres_supersede_and_contest_persist_lifecycle() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        // Two active memories in the same workspace.
+        let mut target = a_memory(ws.id);
+        target.accept().unwrap();
+        target.verify(true).unwrap();
+        target.activate().unwrap();
+        let target = store.insert_memory(&principal, target).await.unwrap();
+
+        let mut winner = a_memory(ws.id);
+        winner.accept().unwrap();
+        winner.verify(true).unwrap();
+        winner.activate().unwrap();
+        let winner = store.insert_memory(&principal, winner).await.unwrap();
+
+        // Supersede target by winner.
+        let superseded = store
+            .supersede_memory(&principal, target.id, winner.id, Some("resolved".into()))
+            .await
+            .unwrap();
+        assert_eq!(superseded.lifecycle_status, MemoryLifecycleState::Superseded);
+        assert_eq!(superseded.supersedes_id, Some(winner.id));
+
+        // Winner stays active.
+        let still_active = store
+            .get_memory(&principal, winner.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            still_active.lifecycle_status,
+            MemoryLifecycleState::Active
+        );
+
+        // Event + audit rows persisted.
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_events WHERE event_type = 'memory.superseded'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(event_count >= 1);
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.supersede'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(audit_count >= 1);
+
+        // Re-superseding an already-superseded memory is refused.
+        let err = store
+            .supersede_memory(&principal, target.id, winner.id, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidTransition(_)));
+
+        // Cross-workspace supersede is refused.
+        let ws2 = a_workspace(&store, &principal).await;
+        let mut other = a_memory(ws2.id);
+        other.accept().unwrap();
+        other.verify(true).unwrap();
+        other.activate().unwrap();
+        let other = store.insert_memory(&principal, other).await.unwrap();
+        let err = store
+            .supersede_memory(&principal, target.id, other.id, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::InvalidTransition(_) | StoreError::NotFound(_)
+        ));
+
+        // Contest toggles active <-> contested.
+        let contested = store
+            .contest_memory(&principal, winner.id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            contested.lifecycle_status,
+            MemoryLifecycleState::Contested
+        );
+        let uncontested = store
+            .contest_memory(&principal, winner.id, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            uncontested.lifecycle_status,
+            MemoryLifecycleState::Active
+        );
     }
 
     #[tokio::test]
