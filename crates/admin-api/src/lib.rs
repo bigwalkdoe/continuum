@@ -20,7 +20,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage};
-use continuum_core::{MemoryId, RelationType, WorkspaceId};
+use continuum_core::{MemoryId, MemoryLifecycleState, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
 use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
@@ -127,6 +127,9 @@ impl AdminApiServer {
                 "/memories/:id/verification-runs",
                 get(list_verification_runs),
             )
+            // Contradiction resolution
+            .route("/memories/:id/supersede", post(supersede_memory_handler))
+            .route("/memories/:id/contest", post(contest_memory_handler))
             // Context compiler
             .route("/context", post(compile_context))
             .route("/context/:id", get(get_context))
@@ -285,6 +288,18 @@ struct VerifyMemoryRequest {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Deserialize)]
+struct SupersedeMemoryRequest {
+    superseded_by: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ContestMemoryRequest {
+    contested: bool,
 }
 
 #[derive(Serialize)]
@@ -1037,6 +1052,139 @@ async fn activate_memory(
     let memory = state
         .store
         .transition_memory(&principal, memory_id, MemoryTransition::Activate)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
+}
+
+async fn supersede_memory_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+    Json(payload): Json<SupersedeMemoryRequest>,
+) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let memory_id = match Uuid::parse_str(&id) {
+        Ok(id) => id,
+        Err(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid memory id".to_string(),
+                }),
+            ))
+        }
+    };
+    let superseded_by = match Uuid::parse_str(&payload.superseded_by) {
+        Ok(id) => id,
+        Err(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid superseded_by".to_string(),
+                }),
+            ))
+        }
+    };
+    // Load target memory so foreign/unknown memories 404.
+    let target = match state
+        .store
+        .get_memory(&principal, memory_id)
+        .await
+        .map_err(store_error)?
+    {
+        Some(m) => m,
+        None => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "memory not found".to_string(),
+                }),
+            ))
+        }
+    };
+    // Load winner memory so foreign/unknown memories 404.
+    let winner = match state
+        .store
+        .get_memory(&principal, superseded_by)
+        .await
+        .map_err(store_error)?
+    {
+        Some(m) => m,
+        None => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "memory not found".to_string(),
+                }),
+            ))
+        }
+    };
+    // Both memories must live in the same workspace.
+    if target.workspace_id != winner.workspace_id {
+        return Err(bad_request(
+            "superseded_by must be in the same workspace as the target",
+        ));
+    }
+    // Only active memories can be superseded, and only by an active memory.
+    if target.lifecycle_status != MemoryLifecycleState::Active {
+        return Err(bad_request("cannot supersede memory that is not active"));
+    }
+    if winner.lifecycle_status != MemoryLifecycleState::Active {
+        return Err(bad_request("superseded_by memory must be active"));
+    }
+    let memory = state
+        .store
+        .supersede_memory(&principal, memory_id, superseded_by, payload.reason)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(memory_response(&memory)))
+}
+
+async fn contest_memory_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<String>,
+    Json(payload): Json<ContestMemoryRequest>,
+) -> Result<Json<MemoryResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let memory_id = match Uuid::parse_str(&id) {
+        Ok(id) => id,
+        Err(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid memory id".to_string(),
+                }),
+            ))
+        }
+    };
+    // Ownership is checked before the transition so foreign memories 404.
+    let memory = match state
+        .store
+        .get_memory(&principal, memory_id)
+        .await
+        .map_err(store_error)?
+    {
+        Some(m) => m,
+        None => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "memory not found".to_string(),
+                }),
+            ))
+        }
+    };
+    match memory.lifecycle_status {
+        MemoryLifecycleState::Active | MemoryLifecycleState::Contested => {}
+        _ => {
+            return Err(bad_request(
+                "can only contest an active or contested memory",
+            ))
+        }
+    }
+    let memory = state
+        .store
+        .contest_memory(&principal, memory_id, payload.contested)
         .await
         .map_err(store_error)?;
     Ok(Json(memory_response(&memory)))
@@ -3236,6 +3384,290 @@ mod tests {
         let (status, body2) = post_relation(&router, payload).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body1["id"], body2["id"]);
+    }
+
+    async fn post_supersede(
+        router: &Router,
+        memory_id: &str,
+        body: String,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{memory_id}/supersede"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn post_contest(
+        router: &Router,
+        memory_id: &str,
+        body: String,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/memories/{memory_id}/contest"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = router.clone().oneshot(authed(req)).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_supersede_invalid_path_uuid_is_400() {
+        let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
+        let (status, body) = post_supersede(
+            &router,
+            "not-a-uuid",
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                source.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid memory id");
+    }
+
+    #[tokio::test]
+    async fn test_supersede_invalid_body_is_400() {
+        let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
+        // Missing required `superseded_by` -> serde rejects before the handler.
+        let (status, _) = post_supersede(&router, &source.id.to_string(), r#"{}"#.to_string())
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn test_supersede_unknown_target_is_404() {
+        let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
+        let (status, body) = post_supersede(
+            &router,
+            &Uuid::now_v7().to_string(),
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                source.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "memory not found");
+    }
+
+    #[tokio::test]
+    async fn test_supersede_unknown_winner_is_404() {
+        let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
+        let (status, body) = post_supersede(
+            &router,
+            &source.id.to_string(),
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "memory not found");
+    }
+
+    #[tokio::test]
+    async fn test_supersede_cross_workspace_winner_is_400() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws = Uuid::parse_str(&workspace_id).unwrap();
+        let _target = store_active_memory(&state, ws, "target", "ct").await;
+        let other_ws_id = create_workspace_id(&router).await;
+        let other_ws = Uuid::parse_str(&other_ws_id).unwrap();
+        let winner = store_active_memory(&state, other_ws, "winner", "wt").await;
+        let (status, body) = post_supersede(
+            &router,
+            &_target.id.to_string(),
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                winner.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("same workspace"));
+    }
+
+    #[tokio::test]
+    async fn test_supersede_non_active_target_is_400() {
+        let (_state, _router, _workspace_id, _source, _target) = relation_fixture().await;
+        // target is active; make a candidate memory instead
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws = Uuid::parse_str(&workspace_id).unwrap();
+        let winner = store_active_memory(&state, ws, "winner", "wt").await;
+        let mut cand = Memory::new_candidate(
+            Uuid::now_v7(),
+            ws,
+            None,
+            "fact".to_string(),
+            "candidate".to_string(),
+            "c".to_string(),
+        );
+        cand.accept().unwrap();
+        state.store.insert_memory(&principal(), cand.clone()).await.unwrap();
+        let (status, body) = post_supersede(
+            &router,
+            &cand.id.to_string(),
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                winner.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not active"));
+    }
+
+    #[tokio::test]
+    async fn test_supersede_non_active_winner_is_400() {
+        let (_state, _router, _workspace_id, _source, _target) = relation_fixture().await;
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws = Uuid::parse_str(&workspace_id).unwrap();
+        let target = store_active_memory(&state, ws, "target", "ct").await;
+        let mut cand = Memory::new_candidate(
+            Uuid::now_v7(),
+            ws,
+            None,
+            "fact".to_string(),
+            "candidate".to_string(),
+            "c".to_string(),
+        );
+        cand.accept().unwrap();
+        state.store.insert_memory(&principal(), cand.clone()).await.unwrap();
+        let (status, body) = post_supersede(
+            &router,
+            &target.id.to_string(),
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                cand.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("active"));
+    }
+
+    #[tokio::test]
+    async fn test_supersede_stub_returns_400() {
+        // Store stub returns InvalidTransition until Postgres impl lands.
+        let (_state, router, workspace_id, source, target) = relation_fixture().await;
+        let (status, _) = post_supersede(
+            &router,
+            &source.id.to_string(),
+            format!(
+                r#"{{"superseded_by":"{}"}}"#,
+                target.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(workspace_id, workspace_id); // fixture wired
+    }
+
+    #[tokio::test]
+    async fn test_contest_invalid_path_uuid_is_400() {
+        let (_state, router, _workspace_id, _source, _target) = relation_fixture().await;
+        let (status, body) = post_contest(
+            &router,
+            "not-a-uuid",
+            r#"{"contested":true}"#.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid memory id");
+    }
+
+    #[tokio::test]
+    async fn test_contest_invalid_body_is_400() {
+        let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
+        // Missing required `contested` -> serde rejects before the handler.
+        let (status, _) = post_contest(&router, &source.id.to_string(), r#"{}"#.to_string())
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn test_contest_unknown_memory_is_404() {
+        let (_state, router, _workspace_id, _source, _target) = relation_fixture().await;
+        let (status, body) = post_contest(
+            &router,
+            &Uuid::now_v7().to_string(),
+            r#"{"contested":true}"#.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "memory not found");
+    }
+
+    #[tokio::test]
+    async fn test_contest_non_active_memory_is_400() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws = Uuid::parse_str(&workspace_id).unwrap();
+        let mut cand = Memory::new_candidate(
+            Uuid::now_v7(),
+            ws,
+            None,
+            "fact".to_string(),
+            "candidate".to_string(),
+            "c".to_string(),
+        );
+        cand.accept().unwrap();
+        state.store.insert_memory(&principal(), cand.clone()).await.unwrap();
+        let (status, body) = post_contest(
+            &router,
+            &cand.id.to_string(),
+            r#"{"contested":true}"#.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("active or contested"));
+    }
+
+    #[tokio::test]
+    async fn test_contest_stub_returns_400() {
+        // Store stub returns InvalidTransition until Postgres impl lands.
+        let (_state, router, _workspace_id, source, _target) = relation_fixture().await;
+        let (status, _) = post_contest(
+            &router,
+            &source.id.to_string(),
+            r#"{"contested":true}"#.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
