@@ -116,6 +116,24 @@ pub trait AdminStore: Send + Sync {
         transition: MemoryTransition,
     ) -> StoreResult<Memory>;
 
+    /// Mark `id` as superseded by `superseded_by` (same workspace), link via a
+    /// SUPERSEDES relation, and persist an event + audit row.
+    async fn supersede_memory(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        superseded_by: MemoryId,
+        reason: Option<String>,
+    ) -> StoreResult<Memory>;
+
+    /// Toggle `id` between Active and Contested; persist an event + audit row.
+    async fn contest_memory(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        contested: bool,
+    ) -> StoreResult<Memory>;
+
     async fn insert_context_package(
         &self,
         principal: &Principal,
@@ -761,6 +779,29 @@ impl AdminStore for InMemoryStore {
             })?,
         }
         Ok(memory.clone())
+    }
+
+    async fn supersede_memory(
+        &self,
+        _principal: &Principal,
+        _id: MemoryId,
+        _superseded_by: MemoryId,
+        _reason: Option<String>,
+    ) -> StoreResult<Memory> {
+        Err(StoreError::InvalidTransition(
+            "supersede not yet implemented",
+        ))
+    }
+
+    async fn contest_memory(
+        &self,
+        _principal: &Principal,
+        _id: MemoryId,
+        _contested: bool,
+    ) -> StoreResult<Memory> {
+        Err(StoreError::InvalidTransition(
+            "contest not yet implemented",
+        ))
     }
 
     async fn insert_context_package(
