@@ -154,6 +154,20 @@ impl Memory {
         Ok(())
     }
 
+    pub fn contest(&mut self) -> Result<(), LifecycleError> {
+        match self.lifecycle_status {
+            MemoryLifecycleState::Active => {
+                self.lifecycle_status = MemoryLifecycleState::Contested;
+                Ok(())
+            }
+            MemoryLifecycleState::Contested => {
+                self.lifecycle_status = MemoryLifecycleState::Active;
+                Ok(())
+            }
+            _ => Err(LifecycleError),
+        }
+    }
+
     pub fn archive(&mut self) -> Result<(), LifecycleError> {
         if self.lifecycle_status != MemoryLifecycleState::Active {
             return Err(LifecycleError);
@@ -305,6 +319,24 @@ mod tests {
         let mut m4 = make_memory();
         m4.accept().unwrap();
         assert!(m4.archive().is_err());
+    }
+
+    #[test]
+    fn test_contest_toggles_active_and_contested() {
+        let mut m = make_memory();
+        m.accept().unwrap();
+        m.verify(true).unwrap();
+        m.activate().unwrap();
+
+        assert!(m.contest().is_ok());
+        assert_eq!(m.lifecycle_status, MemoryLifecycleState::Contested);
+
+        assert!(m.contest().is_ok());
+        assert_eq!(m.lifecycle_status, MemoryLifecycleState::Active);
+
+        // cannot contest a non-active memory
+        let mut cand = make_memory();
+        assert!(cand.contest().is_err());
     }
 
     #[test]
