@@ -27,27 +27,27 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 
 ## Status
 
-- **Stage:** alpha
-- **Owner:** [bigwalkdoe](https://github.com/bigwalkdoe)
+• **Stage:** alpha
+• **Owner:** [bigwalkdoe](https://github.com/bigwalkdoe)
 
 ## Features
 
-- Memory plane for candidate, accepted, verified, active, contested, superseded, and archived memories
-- Evidence evaluation and verification runs
-- Graph relationships, contradiction detection, and dependency cycle detection
-- Ranked memory retrieval and task-aware context compilation
-- Sessions and recoverable checkpoints for cross-agent continuity
-- Workspace-scoped sync outbox and monotonic per-node cursors, audit logging, and scope checks
-- Input normalization and memory candidate extraction
-- MCP stdio JSON-RPC server for tool discovery and invocation
-- Axum admin API for organizations, workspaces, projects, agents, devices, and memories
-- Open-core premium extension for weighted verification, relevance compilation, and feature gating
-- PostgreSQL schema with workspace-scoped foreign keys and row-level security policies
-- Docker Compose tooling for PostgreSQL and the admin API
+• Memory plane for candidate, accepted, verified, active, contested, superseded, and archived memories
+• Evidence evaluation and verification runs
+• Graph relationships, contradiction detection, and dependency cycle detection
+• Ranked memory retrieval and task-aware context compilation
+• Sessions and recoverable checkpoints for cross-agent continuity
+• Workspace-scoped sync outbox and monotonic per-node cursors, audit logging, and scope checks
+• Input normalization and memory candidate extraction
+• MCP stdio JSON-RPC server for tool discovery and invocation
+• Axum admin API for organizations, workspaces, projects, agents, devices, and memories
+• Open-core premium extension for weighted verification, relevance compilation, and feature gating
+• PostgreSQL schema with workspace-scoped foreign keys and row-level security policies
+• Docker Compose tooling for PostgreSQL and the admin API
 
 ## Open core
 
-Continuum is open core. The core durability plane — the memory lifecycle, MCP server, Axum admin API, and PostgreSQL schema — is Apache-2.0 forever.
+Continuum is open core. The core durability plane: the memory lifecycle, MCP server, Axum admin API, and PostgreSQL schema: is Apache-2.0 forever.
 
 Premium capabilities (weighted verification, relevance compilation, and feature gating) live in commercial builds. The `crates/premium` crate currently ships in-repo under Apache-2.0 as an unwired placeholder; it is not connected to the MCP server or admin API and carries no behavior yet.
 
@@ -55,9 +55,9 @@ Premium capabilities (weighted verification, relevance compilation, and feature 
 
 ### Prerequisites
 
-- Rust 1.100 or newer
-- PostgreSQL 18 or newer for the database schema
-- Docker and Docker Compose for the containerized stack
+• Rust 1.100 or newer
+• PostgreSQL 18 or newer for the database schema
+• Docker and Docker Compose for the containerized stack
 
 ### Install
 
@@ -83,7 +83,7 @@ export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"wor
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
 
-`DATABASE_URL` is required - the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
+`DATABASE_URL` is required: the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
 
 Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|"...], "workspace_ids": ["uuid|"...], "manage_orgs": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
 
@@ -342,4 +342,4 @@ See [SECURITY.md](SECURITY.md).
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0: see [LICENSE](LICENSE).
