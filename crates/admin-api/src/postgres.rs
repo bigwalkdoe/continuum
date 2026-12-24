@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
@@ -147,6 +148,24 @@ fn local_sync_node() -> Uuid {
     Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("valid local sync node uuid")
 }
 
+/// Computes the cryptographic integrity hash of a serialized event payload.
+///
+/// The hash covers the canonical payload serialization (`payload.to_string()`)
+/// at the current event schema version. SHA-256 is used instead of
+/// `DefaultHasher` so the digest is deterministic across processes and
+/// platforms and any mutation of the covered fields changes the digest.
+///
+/// This is a tamper-detection primitive, not an authenticity or chaining
+/// primitive: it does not bind the event to a key, and it does not form a
+/// hash chain across the event sequence. Callers requiring authenticity or
+/// cross-event tamper evidence must layer a signature or checkpoint design on
+/// top of this digest.
+fn compute_payload_hash(payload_str: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(payload_str.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn record_memory_event(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -189,12 +208,7 @@ async fn record_memory_event(
     .await?;
 
     let payload_str = payload.to_string();
-    let payload_hash = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        payload_str.hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
-    };
+    let payload_hash = compute_payload_hash(&payload_str);
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_hash, occurred_at, recorded_at, schema_version)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10, now(), now(), 1)
@@ -2550,6 +2564,38 @@ mod tests {
     /// A wildcard principal that can access every tenant.
     fn wildcard_principal() -> Principal {
         Principal::wildcard_principal()
+    }
+
+    #[test]
+    fn test_compute_payload_hash_is_deterministic() {
+        let payload = r#"{"memory_id":"00000000-0000-0000-0000-000000000001","content":"hello"}"#;
+        assert_eq!(
+            compute_payload_hash(payload),
+            compute_payload_hash(payload),
+            "identical payloads must produce identical hashes"
+        );
+    }
+
+    #[test]
+    fn test_compute_payload_hash_changes_on_mutation() {
+        let original = r#"{"content":"hello"}"#;
+        let mutated = r#"{"content":"hello!"}"#;
+        assert_ne!(
+            compute_payload_hash(original),
+            compute_payload_hash(mutated),
+            "any payload mutation must change the digest"
+        );
+    }
+
+    #[test]
+    fn test_compute_payload_hash_is_sha256_hex() {
+        let hash = compute_payload_hash("payload");
+        // SHA-256 produces 32 bytes = 64 lowercase hex characters.
+        assert_eq!(hash.len(), 64, "hash must be a 256-bit SHA-256 digest");
+        assert!(
+            hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "hash must be lowercase hexadecimal"
+        );
     }
 
     async fn test_store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
