@@ -623,9 +623,18 @@ pub struct InMemoryState {
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
 fn evidence_from_event(payload: &Value) -> Option<MemoryEvidenceRow> {
-    let id = payload.get("evidence_id")?.as_str()?.parse().ok()?;
-    let memory_id = payload.get("memory_id")?.as_str()?.parse().ok()?;
-    let workspace_id = payload.get("workspace_id")?.as_str()?.parse().ok()?;
+    let id: Uuid = payload
+        .get("evidence_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let memory_id: Uuid = payload
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let workspace_id: Uuid = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
     let evidence_type = payload
         .get("evidence_type")
         .and_then(|v| v.as_str())
@@ -2640,5 +2649,135 @@ mod tests {
             .into_iter()
             .find(|w| w.id == ws1.id);
         assert!(ws1_after.is_none());
+    }
+
+    #[tokio::test]
+    async fn in_memory_sync_ingest_projects_memory_evidence_and_relation() {
+        let store = InMemoryStore::new();
+        let ws = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "sync-ws".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        store
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        let ws_id = ws.id;
+
+        let mem_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let now = Utc::now().to_rfc3339();
+
+        let mem_event_id = Uuid::now_v7();
+        let events = vec![
+            SyncIngestEvent {
+                event_id: mem_event_id,
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replicated fact",
+                    "content": "sync materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id,
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "event_id": null,
+                    "evidence_type": "observation",
+                    "evidence_ref": null,
+                    "evidence_hash": null,
+                    "relationship": "supporting",
+                    "observed_at": null,
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id,
+                    "workspace_id": ws_id,
+                    "source_memory_id": mem_id,
+                    "target_memory_id": mem_id,
+                    "relation_type": "RELATED_TO",
+                    "confidence": 1.0,
+                }),
+            },
+            // Duplicate delivery must be idempotent.
+            SyncIngestEvent {
+                event_id: mem_event_id,
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replicated fact",
+                    "content": "sync materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+        ];
+
+        let response = store
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, 3);
+        assert_eq!(response.skipped, 1);
+
+        let memory = store
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(memory.title, "replicated fact");
+
+        let evidence = store
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].id, ev_id);
+
+        let relations = store
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].id, rel_id);
     }
 }
