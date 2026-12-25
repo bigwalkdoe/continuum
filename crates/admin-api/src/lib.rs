@@ -104,7 +104,7 @@ impl AdminApiServer {
             )
             // Workspaces
             .route("/workspaces", get(list_workspaces).post(create_workspace))
-            .route("/workspaces/:id/merge", post(merge_workspace))
+            .route("/workspaces/{id}/merge", post(merge_workspace))
             // Projects
             .route("/projects", get(list_projects).post(create_project))
             // Agents
@@ -113,37 +113,37 @@ impl AdminApiServer {
             .route("/devices", get(list_devices).post(create_device))
             // Memories
             .route("/memories", get(list_memories).post(create_memory))
-            .route("/memories/:id", get(get_memory).delete(delete_memory))
-            .route("/memories/:id/accept", post(accept_memory))
-            .route("/memories/:id/verify", post(verify_memory))
-            .route("/memories/:id/verify-premium", post(verify_memory_premium))
-            .route("/memories/:id/activate", post(activate_memory))
-            .route("/memories/:id/merge", post(merge_memory))
-            .route("/memories/:id/archive", post(archive_memory))
+            .route("/memories/{id}", get(get_memory).delete(delete_memory))
+            .route("/memories/{id}/accept", post(accept_memory))
+            .route("/memories/{id}/verify", post(verify_memory))
+            .route("/memories/{id}/verify-premium", post(verify_memory_premium))
+            .route("/memories/{id}/activate", post(activate_memory))
+            .route("/memories/{id}/merge", post(merge_memory))
+            .route("/memories/{id}/archive", post(archive_memory))
             .route(
-                "/memories/:id/evidence",
+                "/memories/{id}/evidence",
                 post(add_memory_evidence).get(list_memory_evidence),
             )
             .route(
-                "/memories/:id/verification-runs",
+                "/memories/{id}/verification-runs",
                 get(list_verification_runs),
             )
             // Contradiction resolution
-            .route("/memories/:id/supersede", post(supersede_memory_handler))
-            .route("/memories/:id/contest", post(contest_memory_handler))
+            .route("/memories/{id}/supersede", post(supersede_memory_handler))
+            .route("/memories/{id}/contest", post(contest_memory_handler))
             // Context compiler
             .route("/context", post(compile_context).get(list_context_packages))
-            .route("/context/:id", get(get_context))
+            .route("/context/{id}", get(get_context))
             // Relations and graph analysis
             .route("/relations", get(list_relations).post(create_relation))
-            .route("/relations/:id", axum::routing::delete(delete_relation))
+            .route("/relations/{id}", axum::routing::delete(delete_relation))
             // Sessions / checkpoints (Phase D)
             .route("/sessions", post(start_session))
-            .route("/sessions/:id", get(get_session))
-            .route("/sessions/:id/end", post(end_session))
-            .route("/sessions/:id/checkpoints", post(create_checkpoint))
+            .route("/sessions/{id}", get(get_session))
+            .route("/sessions/{id}/end", post(end_session))
+            .route("/sessions/{id}/checkpoints", post(create_checkpoint))
             .route(
-                "/sessions/:id/checkpoints/latest",
+                "/sessions/{id}/checkpoints/latest",
                 get(get_latest_checkpoint),
             )
             // Extraction/ingest (Phase E)
