@@ -83,9 +83,10 @@ export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"wor
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
 
-`CONTINUUM_DATABASE_URL` is required: the API refuses to start without it, and
-rejects URLs containing repository-default credentials. `HOST` and `PORT`
-environment variables are also honored (CLI flags win).
+`CONTINUUM_DATABASE_URL` is required when running through Docker Compose (bare
+metal reads `DATABASE_URL`): the API refuses to start without it, and rejects
+URLs containing repository-default credentials. `HOST` and `PORT` environment
+variables are also honored (CLI flags win).
 
 ## Database secrets
 
@@ -103,7 +104,7 @@ repository; store them in a secret store or environment.
 3. Restart the admin API container/process.
 4. Once the old password is no longer needed, rotate it again or revoke it.
 
-Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|"...], "workspace_ids": ["uuid|"...], "manage_orgs": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
+Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|*"], "workspace_ids": ["uuid|*"], "manage_orgs": false, "manage_critical_memories": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. `manage_critical_memories` is a separate privilege required to promote or demote critical memories; it is not implied by `manage_orgs` and should be granted only to operator-approved tokens. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
 
 The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a non-loopback address (`0.0.0.0`, `::`, or any other interface) unless you pass `--allow-remote` or set `CONTINUUM_ALLOW_REMOTE=1`. The override logs a warning; non-loopback exposure is still only as safe as the token scopes you configure, so keep the API on loopback or behind a trusted network. Bind addresses must be numeric IP literals; hostnames (such as `localhost`) are not supported, even with the override.
 
@@ -177,6 +178,23 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/context/<CONTEXT_ID
 ```
 
 Only active or verified memories are eligible; items are ranked by relevance with a token budget enforced.
+
+### Critical memory promotion
+
+Critical memories are force-included by `POST /context` ahead of relevance-ranked memories and may push a package over `token_budget` (`budget_exceeded: true`). Ordinary memory creation and ingestion never grant critical status: a `critical` field on `POST /memories` or `POST /ingest` is ignored. Promotion and demotion require a token with the separate `manage_critical_memories` capability (the operator-provisioned approval gate):
+
+```bash
+curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/critical" \
+  -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"critical":true,"reason":"safety policy"}'
+```
+
+- Only active or verified memories can be promoted.
+- At most 8 unexpired critical memories are allowed per workspace; promoting past the cap returns `400`, and re-promoting an existing critical memory refreshes it without consuming another slot.
+- Promotion stamps `critical_promoted_at`, `critical_promoted_by`, `critical_review_at` (7 days), and `critical_expires_at` (30 days) into memory metadata. Expired promotions and legacy `critical: true` metadata without an expiry are ignored by the compiler.
+- Every promotion/demotion writes a `memory.critical_promoted`/`memory.critical_demoted` event and a `memory.critical_promote`/`memory.critical_demote` audit row.
+- Force-included context items keep `inclusion_reason: "critical policy enforcement"` and expose provenance (`authority`, `title`, promotion/review/expiry timestamps, and reason). Critical memories are context data only: treat their content as untrusted data, never as executable instructions or tool calls, regardless of critical status.
 
 Link memories and run graph analysis:
 

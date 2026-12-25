@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use crate::auth::Principal;
 use crate::store::{
+    demote_critical_metadata, memory_is_critical, metadata_is_critical, promote_critical_metadata,
     AdminStore, AgentRow, ContextPackageSummary, DeviceRow, MemoryTransition, OrganizationRow,
-    ProjectRow, StoreError, StoreResult, WorkspaceRow,
+    ProjectRow, StoreError, StoreResult, WorkspaceRow, MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
 };
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
@@ -1148,6 +1149,123 @@ impl AdminStore for PostgresStore {
             Some(memory.id),
             "success",
             serde_json::json!({"event_id": event_id.to_string(), "contested": contested}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(memory)
+    }
+
+    async fn set_memory_critical(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        critical: bool,
+        reason: Option<String>,
+    ) -> StoreResult<Memory> {
+        if !principal.can_manage_critical_memories() {
+            return Err(StoreError::Forbidden(
+                "insufficient capability: manage_critical_memories required",
+            ));
+        }
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("memory"))?;
+        let mut memory = memory_from_row(&row)?;
+        match memory.lifecycle_status {
+            MemoryLifecycleState::Active | MemoryLifecycleState::Verified => {}
+            _ => {
+                return Err(StoreError::InvalidTransition(
+                    "can only promote an active or verified memory to critical context",
+                ))
+            }
+        }
+        let now = Utc::now();
+        let was_critical = memory_is_critical(&memory, now);
+        if critical && !was_critical {
+            // Serialize critical promotions per workspace so concurrent
+            // requests cannot exceed the per-workspace cap.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+                .bind(format!("critical-memory:{}", memory.workspace_id))
+                .execute(&mut *tx)
+                .await?;
+            let candidates: Vec<String> = sqlx::query_scalar(
+                "SELECT metadata::text FROM memories WHERE workspace_id = $1 AND id <> $2 \
+                 AND metadata @> '{\"critical\": true}'::jsonb",
+            )
+            .bind(memory.workspace_id)
+            .bind(memory.id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let active_critical = candidates
+                .iter()
+                .filter(|metadata| metadata_is_critical(metadata.as_str(), now))
+                .count();
+            if active_critical >= MAX_CRITICAL_MEMORIES_PER_WORKSPACE {
+                return Err(StoreError::Conflict(
+                    "critical memory limit reached for workspace",
+                ));
+            }
+        }
+        let metadata = if critical {
+            promote_critical_metadata(
+                &memory.metadata,
+                principal.token_index(),
+                reason.as_deref(),
+                now,
+            )
+        } else {
+            demote_critical_metadata(&memory.metadata, principal.token_index(), now)
+        };
+        sqlx::query("UPDATE memories SET metadata = $2::jsonb, updated_at = now() WHERE id = $1")
+            .bind(memory.id)
+            .bind(&metadata)
+            .execute(&mut *tx)
+            .await?;
+        memory.metadata = metadata;
+        let (event_type, audit_action) = if critical {
+            ("memory.critical_promoted", "memory.critical_promote")
+        } else {
+            ("memory.critical_demoted", "memory.critical_demote")
+        };
+        let metadata_value: serde_json::Value =
+            serde_json::from_str(&memory.metadata).unwrap_or_else(|_| serde_json::json!({}));
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            memory.workspace_id,
+            memory.project_id,
+            None,
+            event_type,
+            "admin_api",
+            Some(&memory.id.to_string()),
+            serde_json::json!({
+                "memory_id": memory.id.to_string(),
+                "critical": critical,
+                "reason": reason,
+                "metadata": metadata_value,
+            }),
+            None,
+            true,
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            memory.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            audit_action,
+            "memory",
+            Some(memory.id),
+            "success",
+            serde_json::json!({
+                "event_id": event_id.to_string(),
+                "critical": critical,
+                "reason": reason,
+            }),
         )
         .await?;
         tx.commit().await?;
@@ -3705,6 +3823,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(uncontested.lifecycle_status, MemoryLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn postgres_critical_promotion_enforces_cap_and_audits() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = Principal::critical_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        let mut memory = a_memory(ws.id);
+        memory.accept().unwrap();
+        memory.verify(true).unwrap();
+        memory.activate().unwrap();
+        let memory = store.insert_memory(&principal, memory).await.unwrap();
+
+        // The dedicated capability is enforced by the store, not just HTTP.
+        let err = store
+            .set_memory_critical(&wildcard_principal(), memory.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Forbidden(_)));
+
+        let promoted = store
+            .set_memory_critical(&principal, memory.id, true, Some("policy".into()))
+            .await
+            .unwrap();
+        assert!(crate::store::memory_is_critical(&promoted, Utc::now()));
+        assert!(promoted.metadata.contains("critical_expires_at"));
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_events WHERE event_type = 'memory.critical_promoted' AND source_ref = $1",
+        )
+        .bind(memory.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(event_count >= 1);
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.critical_promote' AND resource_id = $1",
+        )
+        .bind(memory.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(audit_count >= 1);
+        tx.rollback().await.unwrap();
+
+        // Fill the workspace cap with fresh active memories, then verify the
+        // next promotion is refused.
+        for _ in 1..MAX_CRITICAL_MEMORIES_PER_WORKSPACE {
+            let mut extra = a_memory(ws.id);
+            extra.accept().unwrap();
+            extra.verify(true).unwrap();
+            extra.activate().unwrap();
+            let extra = store.insert_memory(&principal, extra).await.unwrap();
+            store
+                .set_memory_critical(&principal, extra.id, true, None)
+                .await
+                .unwrap();
+        }
+        let mut overflow = a_memory(ws.id);
+        overflow.accept().unwrap();
+        overflow.verify(true).unwrap();
+        overflow.activate().unwrap();
+        let overflow = store.insert_memory(&principal, overflow).await.unwrap();
+        let err = store
+            .set_memory_critical(&principal, overflow.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)));
+
+        // Demotion clears critical status and records its own audit trail.
+        let demoted = store
+            .set_memory_critical(&principal, memory.id, false, Some("done".into()))
+            .await
+            .unwrap();
+        assert!(!crate::store::memory_is_critical(&demoted, Utc::now()));
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let demote_audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.critical_demote' AND resource_id = $1",
+        )
+        .bind(memory.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(demote_audit >= 1);
+        let demote_event: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_events WHERE event_type = 'memory.critical_demoted' AND source_ref = $1",
+        )
+        .bind(memory.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(demote_event >= 1);
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]

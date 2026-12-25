@@ -7,9 +7,12 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use continuum_continuity::{ContextItem, ContextPackage};
-use continuum_core::{AgentId, ContextPackageId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
+use continuum_core::{
+    AgentId, ContextPackageId, MemoryId, MemoryLifecycleState, OrganizationId, ProjectId,
+    WorkspaceId,
+};
 use continuum_memory::{Memory, MemoryRelation};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -17,7 +20,112 @@ use uuid::Uuid;
 use crate::auth;
 use crate::auth::Principal;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+/// Maximum number of unexpired critical memories allowed per workspace.
+/// Bounds how much mandatory context a workspace can force into every
+/// compiled package.
+pub const MAX_CRITICAL_MEMORIES_PER_WORKSPACE: usize = 8;
+
+/// Days after promotion that a critical memory expires unless promoted again.
+pub const CRITICAL_MEMORY_TTL_DAYS: i64 = 30;
+
+/// Days after promotion at which an operator should review the critical flag.
+pub const CRITICAL_MEMORY_REVIEW_DAYS: i64 = 7;
+
+/// Returns true when `metadata` marks a memory critical AND carries a valid,
+/// future `critical_expires_at`. Missing, malformed, or expired metadata fails
+/// closed and is treated as non-critical, so legacy or injected metadata cannot
+/// force mandatory context without an explicit, expiring promotion.
+pub fn metadata_is_critical(metadata: &str, now: DateTime<Utc>) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(metadata) else {
+        return false;
+    };
+    if value.get("critical").and_then(|v| v.as_bool()) != Some(true) {
+        return false;
+    }
+    let Some(expires) = value.get("critical_expires_at").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match DateTime::parse_from_rfc3339(expires) {
+        Ok(expires) => expires.with_timezone(&Utc) > now,
+        Err(_) => false,
+    }
+}
+
+/// Whether a memory is currently critical (unexpired) at `now`.
+pub fn memory_is_critical(memory: &Memory, now: DateTime<Utc>) -> bool {
+    metadata_is_critical(&memory.metadata, now)
+}
+
+fn metadata_object(metadata: &str) -> serde_json::Map<String, Value> {
+    match serde_json::from_str::<Value>(metadata) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Builds the metadata for a promoted critical memory: marks it critical and
+/// stamps promotion, review, and expiry timestamps plus the promoting token
+/// index and optional reason. Those fields are the provenance surfaced by the
+/// context compiler and the audit trail.
+pub fn promote_critical_metadata(
+    metadata: &str,
+    actor_token_index: usize,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    let mut map = metadata_object(metadata);
+    map.insert("critical".to_string(), json!(true));
+    map.insert("critical_promoted_at".to_string(), json!(now.to_rfc3339()));
+    map.insert(
+        "critical_promoted_by".to_string(),
+        json!(format!("token:{actor_token_index}")),
+    );
+    map.insert(
+        "critical_review_at".to_string(),
+        json!((now + Duration::days(CRITICAL_MEMORY_REVIEW_DAYS)).to_rfc3339()),
+    );
+    map.insert(
+        "critical_expires_at".to_string(),
+        json!((now + Duration::days(CRITICAL_MEMORY_TTL_DAYS)).to_rfc3339()),
+    );
+    match reason {
+        Some(reason) => {
+            map.insert("critical_reason".to_string(), json!(reason));
+        }
+        None => {
+            map.remove("critical_reason");
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// Builds the metadata for a demoted memory: strips critical promotion fields
+/// and records who demoted it and when.
+pub fn demote_critical_metadata(
+    metadata: &str,
+    actor_token_index: usize,
+    now: DateTime<Utc>,
+) -> String {
+    let mut map = metadata_object(metadata);
+    for key in [
+        "critical",
+        "critical_reason",
+        "critical_promoted_at",
+        "critical_promoted_by",
+        "critical_review_at",
+        "critical_expires_at",
+    ] {
+        map.remove(key);
+    }
+    map.insert("critical_demoted_at".to_string(), json!(now.to_rfc3339()));
+    map.insert(
+        "critical_demoted_by".to_string(),
+        json!(format!("token:{actor_token_index}")),
+    );
+    Value::Object(map).to_string()
+}
 
 /// Result type for store operations.
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -33,6 +141,8 @@ pub enum StoreError {
     Conflict(&'static str),
     /// The request references a project that belongs to a different workspace.
     CrossWorkspaceProject(String),
+    /// The authenticated principal lacks a capability required for the action.
+    Forbidden(&'static str),
     /// Any database failure, rendered as a 500.
     Database(String),
 }
@@ -46,6 +156,7 @@ impl fmt::Display for StoreError {
             StoreError::InvalidTransition(msg) => write!(f, "invalid transition: {msg}"),
             StoreError::Conflict(msg) => write!(f, "conflict: {msg}"),
             StoreError::CrossWorkspaceProject(msg) => write!(f, "cross-workspace project: {msg}"),
+            StoreError::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             StoreError::Database(msg) => write!(f, "database error: {msg}"),
         }
     }
@@ -141,6 +252,18 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         id: MemoryId,
         contested: bool,
+    ) -> StoreResult<Memory>;
+
+    /// Promote `id` to critical context or demote it. Requires the dedicated
+    /// `manage_critical_memories` capability, refuses memories outside the
+    /// caller's tenant scope, enforces the per-workspace critical limit, and
+    /// records promotion/expiry metadata plus an event and audit row.
+    async fn set_memory_critical(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        critical: bool,
+        reason: Option<String>,
     ) -> StoreResult<Memory>;
 
     async fn insert_context_package(
@@ -874,6 +997,75 @@ impl AdminStore for InMemoryStore {
         Err(StoreError::InvalidTransition("contest not yet implemented"))
     }
 
+    async fn set_memory_critical(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        critical: bool,
+        reason: Option<String>,
+    ) -> StoreResult<Memory> {
+        if !principal.can_manage_critical_memories() {
+            return Err(StoreError::Forbidden(
+                "insufficient capability: manage_critical_memories required",
+            ));
+        }
+        let mut state = self.inner.write().await;
+        let memory = state
+            .memories
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::NotFound("memory"))?;
+        let accessible = state
+            .workspaces
+            .get(&memory.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+        if !accessible {
+            return Err(StoreError::NotFound("memory"));
+        }
+        match memory.lifecycle_status {
+            MemoryLifecycleState::Active | MemoryLifecycleState::Verified => {}
+            _ => {
+                return Err(StoreError::InvalidTransition(
+                    "can only promote an active or verified memory to critical context",
+                ))
+            }
+        }
+        let now = Utc::now();
+        let was_critical = memory_is_critical(&memory, now);
+        if critical && !was_critical {
+            let active_critical = state
+                .memories
+                .values()
+                .filter(|candidate| {
+                    candidate.workspace_id == memory.workspace_id
+                        && candidate.id != memory.id
+                        && memory_is_critical(candidate, now)
+                })
+                .count();
+            if active_critical >= MAX_CRITICAL_MEMORIES_PER_WORKSPACE {
+                return Err(StoreError::Conflict(
+                    "critical memory limit reached for workspace",
+                ));
+            }
+        }
+        let metadata = if critical {
+            promote_critical_metadata(
+                &memory.metadata,
+                principal.token_index(),
+                reason.as_deref(),
+                now,
+            )
+        } else {
+            demote_critical_metadata(&memory.metadata, principal.token_index(), now)
+        };
+        let stored = state
+            .memories
+            .get_mut(&id)
+            .ok_or(StoreError::NotFound("memory"))?;
+        stored.metadata = metadata;
+        Ok(stored.clone())
+    }
+
     async fn insert_context_package(
         &self,
         principal: &Principal,
@@ -1584,6 +1776,55 @@ mod tests {
         (store, workspace.id)
     }
 
+    #[test]
+    fn critical_metadata_requires_unexpired_timestamp() {
+        let now = Utc::now();
+        assert!(!metadata_is_critical("{}", now));
+        // Legacy/injected critical flags without expiry fail closed.
+        assert!(!metadata_is_critical(r#"{"critical":true}"#, now));
+        assert!(!metadata_is_critical(
+            &serde_json::json!({
+                "critical": true,
+                "critical_expires_at": (now - Duration::minutes(1)).to_rfc3339(),
+            })
+            .to_string(),
+            now
+        ));
+        assert!(metadata_is_critical(
+            &serde_json::json!({
+                "critical": true,
+                "critical_expires_at": (now + Duration::minutes(1)).to_rfc3339(),
+            })
+            .to_string(),
+            now
+        ));
+    }
+
+    #[test]
+    fn promote_and_demote_metadata_round_trip() {
+        let now = Utc::now();
+        let promoted = promote_critical_metadata("{}", 3, Some("policy"), now);
+        assert!(metadata_is_critical(&promoted, now));
+        let parsed: Value = serde_json::from_str(&promoted).unwrap();
+        assert_eq!(parsed["critical_promoted_by"], "token:3");
+        assert_eq!(parsed["critical_reason"], "policy");
+        assert_eq!(
+            parsed["critical_review_at"],
+            (now + Duration::days(CRITICAL_MEMORY_REVIEW_DAYS)).to_rfc3339()
+        );
+        assert_eq!(
+            parsed["critical_expires_at"],
+            (now + Duration::days(CRITICAL_MEMORY_TTL_DAYS)).to_rfc3339()
+        );
+
+        let demoted = demote_critical_metadata(&promoted, 4, now);
+        assert!(!metadata_is_critical(&demoted, now));
+        let parsed: Value = serde_json::from_str(&demoted).unwrap();
+        assert!(parsed.get("critical").is_none());
+        assert!(parsed.get("critical_expires_at").is_none());
+        assert_eq!(parsed["critical_demoted_by"], "token:4");
+    }
+
     #[tokio::test]
     async fn in_memory_memory_requires_existing_workspace() {
         let store = InMemoryStore::new();
@@ -1629,6 +1870,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(active.lifecycle_status, MemoryLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn in_memory_critical_promotion_requires_capability_and_eligible_lifecycle() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let mut eligible = candidate(workspace_id);
+        eligible.accept().unwrap();
+        eligible.verify(true).unwrap();
+        eligible.activate().unwrap();
+        let eligible = store.insert_memory(&principal(), eligible).await.unwrap();
+
+        // Authorization is enforced by the store itself, not only the handler.
+        let error = store
+            .set_memory_critical(&principal(), eligible.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Forbidden(_)));
+
+        let critical = Principal::critical_principal();
+        let promoted = store
+            .set_memory_critical(&critical, eligible.id, true, Some("policy".into()))
+            .await
+            .unwrap();
+        assert!(memory_is_critical(&promoted, Utc::now()));
+        let metadata: Value = serde_json::from_str(&promoted.metadata).unwrap();
+        assert_eq!(metadata["critical_reason"], "policy");
+        assert_eq!(metadata["critical_promoted_by"], "token:0");
+        assert!(metadata["critical_review_at"].is_string());
+        assert!(metadata["critical_expires_at"].is_string());
+
+        let demoted = store
+            .set_memory_critical(&critical, eligible.id, false, Some("done".into()))
+            .await
+            .unwrap();
+        assert!(!memory_is_critical(&demoted, Utc::now()));
+
+        // Only active/verified memories may be promoted.
+        let draft = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let error = store
+            .set_memory_critical(&critical, draft.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidTransition(_)));
     }
 
     #[tokio::test]
