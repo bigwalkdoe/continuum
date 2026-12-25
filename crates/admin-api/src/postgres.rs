@@ -1476,17 +1476,21 @@ impl AdminStore for PostgresStore {
              relation_type, confidence::float8";
         let rows = match workspace_id {
             Some(workspace_id) => {
-                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(sqlx::AssertSqlSafe(format!(
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(
+                    sqlx::AssertSqlSafe(format!(
                     "SELECT {COLUMNS} FROM memory_relations WHERE workspace_id = $1 ORDER BY id"
-                )))
+                )),
+                )
                 .bind(workspace_id)
                 .fetch_all(&mut *tx)
                 .await?
             }
             None => {
-                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(sqlx::AssertSqlSafe(format!(
-                    "SELECT {COLUMNS} FROM memory_relations ORDER BY id"
-                )))
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT {COLUMNS} FROM memory_relations ORDER BY id"
+                    )),
+                )
                 .fetch_all(&mut *tx)
                 .await?
             }
