@@ -2595,10 +2595,17 @@ impl AdminStore for PostgresStore {
             }
             _ => error.into(),
         })?;
+        let project_id: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT project_id FROM memories WHERE id = $1",
+        )
+        .bind(inserted.1)
+        .fetch_one(&mut *tx)
+        .await?;
+
         let (sync_event_id, _inserted_event) = record_memory_event(
             &mut tx,
             inserted.2,
-            Some(inserted.1),
+            project_id,
             None,
             "memory_evidence.created",
             "admin_api",
