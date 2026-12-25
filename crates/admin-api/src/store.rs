@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
-    AgentId, ContextPackageId, MemoryId, MemoryLifecycleState, OrganizationId, ProjectId,
-    WorkspaceId,
+    AgentId, ContextPackageId, MemoryId, MemoryLifecycleState, MemoryVerificationStatus,
+    OrganizationId, ProjectId, WorkspaceId,
 };
 use continuum_memory::{Memory, MemoryRelation};
 use tokio::sync::RwLock;
@@ -622,6 +622,64 @@ pub struct InMemoryState {
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
+fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
+    let id = payload.get("memory_id")?.as_str()?.parse().ok()?;
+    let memory_type = payload
+        .get("memory_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fact")
+        .to_string();
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let content = payload
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut memory = Memory::new_candidate(
+        id,
+        workspace_id,
+        payload
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        memory_type,
+        title,
+        content,
+    );
+    memory.subject_key = payload
+        .get("subject_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    memory.predicate = payload
+        .get("predicate")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(status) = payload.get("lifecycle_status").and_then(|v| v.as_str()) {
+        if let Some(parsed) = MemoryLifecycleState::parse(status) {
+            memory.lifecycle_status = parsed;
+        }
+    }
+    if let Some(status) = payload.get("verification_status").and_then(|v| v.as_str()) {
+        if let Some(parsed) = MemoryVerificationStatus::parse(status) {
+            memory.verification_status = parsed;
+        }
+    }
+    memory.authority = payload
+        .get("authority")
+        .and_then(|v| v.as_str())
+        .unwrap_or("admin_api")
+        .to_string();
+    memory.metadata = payload
+        .get("metadata")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    Some(memory)
+}
+
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     inner: RwLock<InMemoryState>,
@@ -1537,6 +1595,12 @@ impl AdminStore for InMemoryStore {
                 },
             );
             accepted += 1;
+            // Phase 1 projection: materialize created memories.
+            if event.event_type == "memory.created" {
+                if let Some(memory) = memory_from_event(&event.payload, workspace_id) {
+                    state.memories.entry(memory.id).or_insert(memory);
+                }
+            }
         }
         Ok(SyncIngestResponse { accepted, skipped })
     }

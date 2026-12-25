@@ -22,6 +22,88 @@ use continuum_core::{
 };
 use continuum_memory::{Memory, MemoryRelation};
 
+/// Projects a `memory.created` event into the local `memories` table.
+/// Idempotent: an existing memory id is left untouched.
+async fn project_memory_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(memory_id) = payload
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let memory_type = payload
+        .get("memory_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fact")
+        .to_string();
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let content = payload
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let lifecycle_status = payload
+        .get("lifecycle_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("candidate");
+    let verification_status = payload
+        .get("verification_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unverified");
+    let authority = payload
+        .get("authority")
+        .and_then(|v| v.as_str())
+        .unwrap_or("admin_api")
+        .to_string();
+    let metadata = payload
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+        .to_string();
+    let project_id = payload
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    sqlx::query(
+        "INSERT INTO memories (id, workspace_id, project_id, memory_type, title, content,          lifecycle_status, verification_status, authority, metadata, created_at)          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)          ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(memory_id)
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(&memory_type)
+    .bind(&title)
+    .bind(&content)
+    .bind(lifecycle_status)
+    .bind(verification_status)
+    .bind(&authority)
+    .bind(&metadata)
+    .bind(created_at)
+     .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
         StoreError::Database(error.to_string())
@@ -755,10 +837,20 @@ impl AdminStore for PostgresStore {
                     serde_json::json!({
                         "memory_id": memory.id.to_string(),
                         "workspace_id": memory.workspace_id.to_string(),
+                        "project_id": memory.project_id.map(|p| p.to_string()),
                         "memory_type": memory.memory_type,
                         "title": memory.title,
+                        "content": memory.content,
+                        "subject_key": memory.subject_key,
+                        "predicate": memory.predicate,
                         "lifecycle_status": memory.lifecycle_status.as_str(),
                         "verification_status": memory.verification_status.as_str(),
+                        "authority": memory.authority,
+                        "confidence": memory.confidence,
+                        "valid_from": memory.valid_from.map(|v| v.to_rfc3339()),
+                        "valid_until": memory.valid_until.map(|v| v.to_rfc3339()),
+                        "metadata": memory.metadata,
+                        "created_at": memory.created_at.to_rfc3339(),
                     }),
                     None,
                     true,
@@ -2657,7 +2749,7 @@ impl AdminStore for PostgresStore {
             // Preserve the originator's event id (dedupe key) but assign a
             // fresh local sequence; inbound events are not enqueued so they
             // cannot ship back to the origin.
-            let (_event_id, inserted) = record_memory_event(
+            let (event_id, inserted) = record_memory_event(
                 &mut tx,
                 workspace_id,
                 None,
@@ -2672,9 +2764,15 @@ impl AdminStore for PostgresStore {
             .await?;
             if inserted {
                 accepted += 1;
+                // Phase 1 projection: materialize created memories so a
+                // receiving node has usable state, not just an event row.
+                if event.event_type == "memory.created" {
+                    project_memory_from_event(&mut tx, &event.payload).await?;
+                }
             } else {
                 skipped += 1;
             }
+            let _ = event_id;
         }
         tx.commit().await?;
         Ok(crate::store::SyncIngestResponse { accepted, skipped })
