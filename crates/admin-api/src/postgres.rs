@@ -746,9 +746,9 @@ impl AdminStore for PostgresStore {
 
     async fn get_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<Option<Memory>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -758,9 +758,9 @@ impl AdminStore for PostgresStore {
 
     async fn list_memories(&self, principal: &Principal) -> StoreResult<Vec<Memory>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories ORDER BY id"
-        ))
+        )))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -773,9 +773,9 @@ impl AdminStore for PostgresStore {
         workspace_id: WorkspaceId,
     ) -> StoreResult<Vec<Memory>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE workspace_id = $1 ORDER BY id"
-        ))
+        )))
         .bind(workspace_id)
         .fetch_all(&mut *tx)
         .await?;
@@ -790,9 +790,9 @@ impl AdminStore for PostgresStore {
         transition: MemoryTransition,
     ) -> StoreResult<Memory> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -923,17 +923,17 @@ impl AdminStore for PostgresStore {
         reason: Option<String>,
     ) -> StoreResult<Memory> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let target_row = sqlx::query(&format!(
+        let target_row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("memory"))?;
         let mut target = memory_from_row(&target_row)?;
-        let winner_row = sqlx::query(&format!(
+        let winner_row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
-        ))
+        )))
         .bind(superseded_by)
         .fetch_optional(&mut *tx)
         .await?
@@ -1032,9 +1032,9 @@ impl AdminStore for PostgresStore {
         contested: bool,
     ) -> StoreResult<Memory> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -1298,9 +1298,9 @@ impl AdminStore for PostgresStore {
 
     async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -1476,17 +1476,17 @@ impl AdminStore for PostgresStore {
              relation_type, confidence::float8";
         let rows = match workspace_id {
             Some(workspace_id) => {
-                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(&format!(
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(sqlx::AssertSqlSafe(format!(
                     "SELECT {COLUMNS} FROM memory_relations WHERE workspace_id = $1 ORDER BY id"
-                ))
+                )))
                 .bind(workspace_id)
                 .fetch_all(&mut *tx)
                 .await?
             }
             None => {
-                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(&format!(
+                sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, String, Option<f64>)>(sqlx::AssertSqlSafe(format!(
                     "SELECT {COLUMNS} FROM memory_relations ORDER BY id"
-                ))
+                )))
                 .fetch_all(&mut *tx)
                 .await?
             }
@@ -1647,9 +1647,9 @@ impl AdminStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
 
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1"
-        ))
+        )))
         .bind(target_id)
         .fetch_one(&mut *tx)
         .await?;
