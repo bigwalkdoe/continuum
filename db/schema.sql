@@ -30,6 +30,16 @@ CREATE TABLE workspaces (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Data integrity: prevent duplicate workspaces. NULL organization_id is
+-- treated as a single "personal/no-org" bucket via a sentinel UUID so the
+-- same name+scope cannot be created twice without an organization.
+CREATE UNIQUE INDEX workspaces_org_name_scope_uidx
+ON workspaces (
+    COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    name,
+    scope
+);
+
 CREATE TABLE projects (
     id UUID PRIMARY KEY,
     workspace_id UUID NOT NULL REFERENCES workspaces(id),
@@ -131,6 +141,16 @@ ON memories(workspace_id, project_id, memory_type);
 
 CREATE INDEX memories_status_idx
 ON memories(workspace_id, lifecycle_status, verification_status);
+
+-- Data integrity: prevent duplicate memories.
+-- 1) Exact content dedupe: same workspace+type+title+content cannot be inserted twice.
+CREATE UNIQUE INDEX memories_exact_dedupe_uidx
+ON memories (workspace_id, memory_type, title, md5(content));
+
+-- 2) Semantic key dedupe: when subject_key+predicate are present, they must be unique per workspace.
+CREATE UNIQUE INDEX memories_subject_predicate_uidx
+ON memories (workspace_id, subject_key, predicate)
+WHERE subject_key IS NOT NULL AND predicate IS NOT NULL;
 
 -- Memory versions
 CREATE TABLE memory_versions (
