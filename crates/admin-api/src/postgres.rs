@@ -246,6 +246,138 @@ async fn project_relation_from_event(
     Ok(())
 }
 
+async fn project_session_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(session_id) = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active")
+        .to_string();
+    let project_id = payload
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let agent_id = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let external_session_id = payload
+        .get("external_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let objective = payload
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let started_at = payload
+        .get("started_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    let ended_at = payload
+        .get("ended_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    sqlx::query(
+        "INSERT INTO sessions (id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at)          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)          ON CONFLICT (id) DO UPDATE SET            status = EXCLUDED.status, project_id = EXCLUDED.project_id, agent_id = EXCLUDED.agent_id,            external_session_id = EXCLUDED.external_session_id, objective = EXCLUDED.objective,            started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at",
+    )
+    .bind(session_id)
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(agent_id)
+    .bind(&external_session_id)
+    .bind(&status)
+    .bind(&objective)
+    .bind(started_at)
+    .bind(ended_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_checkpoint_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(checkpoint_id) = payload
+        .get("checkpoint_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(session_id) = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let sequence_number: i64 = payload
+        .get("sequence_number")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let project_state = payload
+        .get("project_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let task_state = payload
+        .get("task_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let summary = payload
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let source_event_cursor = payload.get("source_event_cursor").and_then(|v| v.as_i64());
+    let checksum = payload
+        .get("checksum")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    sqlx::query(
+        "INSERT INTO checkpoints (id, session_id, sequence_number, project_state, task_state, summary, source_event_cursor, checksum, created_at)          VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9)          ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(checkpoint_id)
+    .bind(session_id)
+    .bind(sequence_number)
+    .bind(&project_state)
+    .bind(&task_state)
+    .bind(&summary)
+    .bind(source_event_cursor)
+    .bind(&checksum)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
         StoreError::Database(error.to_string())
@@ -2499,6 +2631,30 @@ impl AdminStore for PostgresStore {
             serde_json::json!({}),
         )
         .await?;
+        let (se_event_id, _inserted_se) = record_memory_event(
+            &mut tx,
+            r.1,
+            r.2,
+            None,
+            "session.start",
+            "admin_api",
+            Some(&r.0.to_string()),
+            serde_json::json!({
+                "session_id": r.0.to_string(),
+                "workspace_id": r.1.to_string(),
+                "project_id": r.2.map(|p| p.to_string()),
+                "agent_id": r.3.map(|a| a.to_string()),
+                "external_session_id": r.4,
+                "status": r.5,
+                "objective": r.6,
+                "started_at": r.7.to_rfc3339(),
+                "ended_at": r.8.map(|v| v.to_rfc3339()),
+            }),
+            None,
+            true,
+        )
+        .await?;
+        let _ = se_event_id;
         tx.commit().await?;
         Ok(crate::store::SessionRow {
             id: r.0,
@@ -2533,6 +2689,25 @@ impl AdminStore for PostgresStore {
             serde_json::json!({}),
         )
         .await?;
+        let (se_event_id, _inserted_se) = record_memory_event(
+            &mut tx,
+            r.1,
+            None,
+            None,
+            "session.end",
+            "admin_api",
+            Some(&r.0.to_string()),
+            serde_json::json!({
+                "session_id": r.0.to_string(),
+                "workspace_id": r.1.to_string(),
+                "status": r.5,
+                "ended_at": Utc::now().to_rfc3339(),
+            }),
+            None,
+            true,
+        )
+        .await?;
+        let _ = se_event_id;
         tx.commit().await?;
         Ok(crate::store::SessionRow {
             id: r.0,
@@ -2602,6 +2777,31 @@ impl AdminStore for PostgresStore {
                 serde_json::json!({"session_id": r.1.to_string()}),
             )
             .await?;
+            let (cp_event_id, _inserted_cp) = record_memory_event(
+                &mut tx,
+                ws,
+                None,
+                None,
+                "checkpoint.create",
+                "admin_api",
+                Some(&r.0.to_string()),
+                serde_json::json!({
+                    "checkpoint_id": r.0.to_string(),
+                    "workspace_id": ws.to_string(),
+                    "session_id": r.1.to_string(),
+                    "sequence_number": r.2,
+                    "project_state": r.3,
+                    "task_state": r.4,
+                    "summary": r.5,
+                    "source_event_cursor": r.6,
+                    "checksum": r.7,
+                    "created_at": r.8.to_rfc3339(),
+                }),
+                None,
+                true,
+            )
+            .await?;
+            let _ = cp_event_id;
         }
         tx.commit().await?;
         Ok(crate::store::CheckpointRow {
@@ -2939,6 +3139,10 @@ impl AdminStore for PostgresStore {
                     project_evidence_from_event(&mut tx, &event.payload).await?;
                 } else if event.event_type == "relation.created" {
                     project_relation_from_event(&mut tx, &event.payload).await?;
+                } else if event.event_type == "session.start" || event.event_type == "session.end" {
+                    project_session_from_event(&mut tx, &event.payload).await?;
+                } else if event.event_type == "checkpoint.create" {
+                    project_checkpoint_from_event(&mut tx, &event.payload).await?;
                 }
             } else {
                 skipped += 1;

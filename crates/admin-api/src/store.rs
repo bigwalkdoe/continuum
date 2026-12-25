@@ -696,6 +696,100 @@ fn relation_from_event(payload: &Value) -> Option<MemoryRelation> {
     })
 }
 
+fn session_from_event(payload: &Value) -> Option<SessionRow> {
+    let id = payload.get("session_id")?.as_str()?.parse().ok()?;
+    let workspace_id = payload.get("workspace_id")?.as_str()?.parse().ok()?;
+    let project_id = payload
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let agent_id = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let external_session_id = payload
+        .get("external_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active")
+        .to_string();
+    let objective = payload
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let started_at = payload
+        .get("started_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    let ended_at = payload
+        .get("ended_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    Some(SessionRow {
+        id,
+        workspace_id,
+        project_id,
+        agent_id,
+        external_session_id,
+        status,
+        objective,
+        started_at,
+        ended_at,
+    })
+}
+
+fn checkpoint_from_event(payload: &Value) -> Option<CheckpointRow> {
+    let id = payload.get("checkpoint_id")?.as_str()?.parse().ok()?;
+    let session_id = payload.get("session_id")?.as_str()?.parse().ok()?;
+    let sequence_number = payload
+        .get("sequence_number")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let project_state = payload
+        .get("project_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let task_state = payload
+        .get("task_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let summary = payload
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let source_event_cursor = payload.get("source_event_cursor").and_then(|v| v.as_i64());
+    let checksum = payload
+        .get("checksum")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    Some(CheckpointRow {
+        id,
+        session_id,
+        sequence_number,
+        project_state,
+        task_state,
+        summary,
+        source_event_cursor,
+        checksum,
+        created_at,
+    })
+}
+
 fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
     let id = payload.get("memory_id")?.as_str()?.parse().ok()?;
     let memory_type = payload
@@ -1681,6 +1775,28 @@ impl AdminStore for InMemoryStore {
             } else if event.event_type == "relation.created" {
                 if let Some(relation) = relation_from_event(&event.payload) {
                     state.relations.entry(relation.id).or_insert(relation);
+                }
+            } else if event.event_type == "session.start" || event.event_type == "session.end" {
+                if let Some(session) = session_from_event(&event.payload) {
+                    state
+                        .sessions
+                        .entry(session.id)
+                        .and_modify(|cur| {
+                            if event.event_type == "session.end" {
+                                cur.status = session.status.clone();
+                                cur.ended_at = session.ended_at;
+                            } else {
+                                cur.status = session.status.clone();
+                                cur.objective = session.objective.clone();
+                                cur.started_at = session.started_at;
+                                cur.ended_at = session.ended_at;
+                            }
+                        })
+                        .or_insert(session);
+                }
+            } else if event.event_type == "checkpoint.create" {
+                if let Some(checkpoint) = checkpoint_from_event(&event.payload) {
+                    state.checkpoints.entry(checkpoint.id).or_insert(checkpoint);
                 }
             }
         }
