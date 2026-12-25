@@ -13,7 +13,7 @@ continuum-premium = { path = "../premium" }
 
 async-trait = "0.1"
 axum = { workspace = true }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
 bytes = "1"
 tokio = { workspace = true }
 serde = { workspace = true }
