@@ -48,6 +48,22 @@ fn resolve_bind(host: &str, port: u16, allow_remote: bool) -> Result<SocketAddr,
     }
 }
 
+/// Rejects DATABASE_URL values that contain repository-default or weak
+/// credentials, so a clean deployment fails closed instead of starting with
+/// exposed secrets.
+fn validate_database_credentials(database_url: &str) -> anyhow::Result<()> {
+    let weak_patterns = ["continuum_app:continuum_app", "continuum:continuum"];
+    for pattern in &weak_patterns {
+        if database_url.contains(pattern) {
+            return Err(anyhow::anyhow!(
+                "DATABASE_URL contains repository-default credentials ({pattern}); \
+                 set CONTINUUM_DATABASE_URL to a connection string with deployment-specific secrets"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Continuum - Agent Continuity Infrastructure")]
 struct Args {
@@ -102,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
 
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("DATABASE_URL is required (PostgreSQL connection string)"))?;
+    validate_database_credentials(&database_url)?;
     let store =
         std::sync::Arc::new(continuum_admin_api::PostgresStore::connect(&database_url).await?);
     let auth = std::sync::Arc::new(
@@ -140,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback, resolve_bind};
+    use super::{is_loopback, resolve_bind, validate_database_credentials};
 
     #[test]
     fn loopback_allowed_without_opt_in() {
@@ -174,5 +191,31 @@ mod tests {
         // --allow-remote; the API binds numeric addresses only.
         let err = resolve_bind("localhost", 8080, true).unwrap_err();
         assert!(err.contains("hostnames"), "unexpected message: {err}");
+    }
+
+    #[test]
+    fn database_url_with_default_app_credentials_rejected() {
+        let err = validate_database_credentials(
+            "postgres://continuum_app:continuum_app@localhost:15532/continuum",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("continuum_app:continuum_app"));
+    }
+
+    #[test]
+    fn database_url_with_default_postgres_credentials_rejected() {
+        let err = validate_database_credentials(
+            "postgres://continuum:continuum@localhost:15532/continuum",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("continuum:continuum"));
+    }
+
+    #[test]
+    fn database_url_with_strong_credentials_accepted() {
+        assert!(validate_database_credentials(
+            "postgres://continuum_app:S3cr3t!@localhost:15532/continuum",
+        )
+        .is_ok());
     }
 }

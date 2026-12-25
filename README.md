@@ -78,12 +78,30 @@ docker compose up -d --wait postgres
 Then run the admin API against it:
 
 ```bash
-export DATABASE_URL=postgres://continuum_app:continuum_app@localhost:15532/continuum
+export DATABASE_URL='postgres://continuum_app:<strong-secret>@localhost:15532/continuum'
 export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
 
-`DATABASE_URL` is required: the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
+`CONTINUUM_DATABASE_URL` is required: the API refuses to start without it, and
+rejects URLs containing repository-default credentials. `HOST` and `PORT`
+environment variables are also honored (CLI flags win).
+
+## Database secrets
+
+The PostgreSQL `continuum_app` role is created without a password in
+`db/schema.sql`. Before the API can connect, set a strong password on the
+role (for example `ALTER ROLE continuum_app WITH PASSWORD '<strong secret>'`)
+and include it in `CONTINUUM_DATABASE_URL`. Never commit credentials to the
+repository; store them in a secret store or environment.
+
+### Rotation
+
+1. Set a new password on the `continuum_app` role while the old one is still
+   valid (`ALTER ROLE continuum_app WITH PASSWORD '<new secret>'`).
+2. Update `CONTINUUM_DATABASE_URL` to use the new password.
+3. Restart the admin API container/process.
+4. Once the old password is no longer needed, rotate it again or revoke it.
 
 Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|"...], "workspace_ids": ["uuid|"...], "manage_orgs": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
 
@@ -92,10 +110,21 @@ The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a n
 Or start PostgreSQL and the admin API together with Docker Compose:
 
 ```bash
+export CONTINUUM_POSTGRES_PASSWORD='<strong secret>'
+export CONTINUUM_DATABASE_URL='postgres://continuum_app:<strong-secret>@localhost:15532/continuum'
+export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 docker compose up -d --wait
 ```
 
-The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs. Export `CONTINUUM_API_TOKENS` (a JSON array of scoped bearer tokens) before `docker compose up`; the API refuses to start without it.
+The compose stack exposes the admin API at `http://localhost:18081`. PostgreSQL
+is bound to `127.0.0.1:15532` (loopback only) so it is not exposed on
+non-loopback interfaces by default. The API container binds `0.0.0.0` inside
+the container (required for port mapping) and opts in explicitly with
+`CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without
+weakening the loopback default for bare-metal runs. Export
+`CONTINUUM_POSTGRES_PASSWORD`, `CONTINUUM_DATABASE_URL`, and
+`CONTINUUM_API_TOKENS` before `docker compose up`; the stack refuses to start
+without them.
 
 The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migrations in `db/migrations/` in order (for example `psql "$DATABASE_URL" -f db/migrations/002_app_role_and_rls.sql`), or recreate the volume with `docker compose down -v` (this deletes local data). The API connects as the restricted `continuum_app` role (NOBYPASSRLS) so PostgreSQL RLS enforces tenant scope; `schema.sql` and the migration create this role for local dev.
 

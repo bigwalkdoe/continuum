@@ -343,10 +343,14 @@ BEFORE UPDATE OR DELETE ON memory_events
 FOR EACH ROW EXECUTE FUNCTION memory_events_protect();
 
 -- Application role (used by the admin API). NOBYPASSRLS ensures RLS applies.
+-- The role is created without a password; the deployment operator must set
+-- one (e.g. ALTER ROLE continuum_app WITH PASSWORD '<strong secret>') before
+-- the API connects, so a clean deployment never starts with a repository-
+-- default credential.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'continuum_app') THEN
-        CREATE ROLE continuum_app LOGIN PASSWORD 'continuum_app' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+        CREATE ROLE continuum_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
     END IF;
 END
 $$;
