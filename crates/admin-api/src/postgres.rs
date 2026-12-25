@@ -104,6 +104,96 @@ async fn project_memory_from_event(
     Ok(())
 }
 
+async fn project_evidence_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(evidence_id) = payload
+        .get("evidence_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(memory_id) = payload
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let evidence_type = payload
+        .get("evidence_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("observation")
+        .to_string();
+    let relationship = payload
+        .get("relationship")
+        .and_then(|v| v.as_str())
+        .unwrap_or("supporting")
+        .to_string();
+    let metadata = payload
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+        .to_string();
+    let event_id = payload
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let evidence_ref = payload
+        .get("evidence_ref")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let evidence_hash = payload
+        .get("evidence_hash")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let observed_at = payload
+        .get("observed_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    // Only project if the memory exists locally.
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE id=$1)")
+        .bind(memory_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !exists {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO memory_evidence (id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata, created_at)          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(evidence_id)
+    .bind(memory_id)
+    .bind(workspace_id)
+    .bind(event_id)
+    .bind(&evidence_type)
+    .bind(&evidence_ref)
+    .bind(&evidence_hash)
+    .bind(&relationship)
+    .bind(observed_at)
+    .bind(&metadata)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
         StoreError::Database(error.to_string())
@@ -2161,6 +2251,31 @@ impl AdminStore for PostgresStore {
             }
             _ => error.into(),
         })?;
+        let (sync_event_id, _inserted_event) = record_memory_event(
+            &mut tx,
+            inserted.2,
+            Some(inserted.1),
+            None,
+            "memory_evidence.created",
+            "admin_api",
+            Some(&inserted.0.to_string()),
+            serde_json::json!({
+                "evidence_id": inserted.0.to_string(),
+                "memory_id": inserted.1.to_string(),
+                "workspace_id": inserted.2.to_string(),
+                "event_id": inserted.3.map(|e| e.to_string()),
+                "evidence_type": inserted.4,
+                "evidence_ref": inserted.5,
+                "evidence_hash": inserted.6,
+                "relationship": inserted.7,
+                "observed_at": inserted.8.map(|v| v.to_rfc3339()),
+                "metadata": serde_json::from_str::<serde_json::Value>(&inserted.9).unwrap_or_else(|_| serde_json::json!({})),
+                "created_at": inserted.10.to_rfc3339(),
+            }),
+            None,
+            true,
+        )
+        .await?;
         record_audit(
             &mut tx,
             inserted.2,
@@ -2170,7 +2285,7 @@ impl AdminStore for PostgresStore {
             "memory_evidence",
             Some(inserted.0),
             "success",
-            serde_json::json!({"memory_id": inserted.1.to_string()}),
+            serde_json::json!({"event_id": sync_event_id.to_string(), "memory_id": inserted.1.to_string()}),
         )
         .await?;
         tx.commit().await?;
@@ -2768,6 +2883,8 @@ impl AdminStore for PostgresStore {
                 // receiving node has usable state, not just an event row.
                 if event.event_type == "memory.created" {
                     project_memory_from_event(&mut tx, &event.payload).await?;
+                } else if event.event_type == "memory_evidence.created" {
+                    project_evidence_from_event(&mut tx, &event.payload).await?;
                 }
             } else {
                 skipped += 1;

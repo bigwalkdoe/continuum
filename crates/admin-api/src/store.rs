@@ -622,6 +622,62 @@ pub struct InMemoryState {
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
+fn evidence_from_event(payload: &Value) -> Option<MemoryEvidenceRow> {
+    let id = payload.get("evidence_id")?.as_str()?.parse().ok()?;
+    let memory_id = payload.get("memory_id")?.as_str()?.parse().ok()?;
+    let workspace_id = payload.get("workspace_id")?.as_str()?.parse().ok()?;
+    let evidence_type = payload
+        .get("evidence_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("observation")
+        .to_string();
+    let relationship = payload
+        .get("relationship")
+        .and_then(|v| v.as_str())
+        .unwrap_or("supporting")
+        .to_string();
+    let metadata = payload
+        .get("metadata")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    let evidence_ref = payload
+        .get("evidence_ref")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let evidence_hash = payload
+        .get("evidence_hash")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let event_id = payload
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let observed_at = payload
+        .get("observed_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    Some(MemoryEvidenceRow {
+        id,
+        memory_id,
+        workspace_id,
+        event_id,
+        evidence_type,
+        evidence_ref,
+        evidence_hash,
+        relationship,
+        observed_at,
+        metadata,
+        created_at,
+    })
+}
+
 fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
     let id = payload.get("memory_id")?.as_str()?.parse().ok()?;
     let memory_type = payload
@@ -1599,6 +1655,10 @@ impl AdminStore for InMemoryStore {
             if event.event_type == "memory.created" {
                 if let Some(memory) = memory_from_event(&event.payload, workspace_id) {
                     state.memories.entry(memory.id).or_insert(memory);
+                }
+            } else if event.event_type == "memory_evidence.created" {
+                if let Some(evidence) = evidence_from_event(&event.payload) {
+                    state.evidence.entry(evidence.id).or_insert(evidence);
                 }
             }
         }
