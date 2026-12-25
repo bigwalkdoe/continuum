@@ -24,6 +24,7 @@ services:
     # interfaces. External exposure is explicit and documented.
     ports:
       - "127.0.0.1:15532:5432"
+    restart: unless-stopped
     volumes:
       - continuum_pgdata:/var/lib/postgresql
     healthcheck:

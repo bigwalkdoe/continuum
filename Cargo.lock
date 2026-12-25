@@ -353,6 +353,7 @@ dependencies = [
  "continuum-memory",
  "continuum-premium",
  "continuum-retrieval",
+ "continuum-verification",
  "serde",
  "serde_json",
  "sha2",
