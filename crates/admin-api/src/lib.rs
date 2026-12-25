@@ -24,6 +24,8 @@ use continuum_core::{MemoryId, MemoryLifecycleState, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
 use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
+use continuum_verification::VerificationEngine;
+use sha2::Digest;
 use uuid::Uuid;
 
 pub mod auth;
@@ -1133,23 +1135,102 @@ async fn verify_memory(
         Ok(Json(request)) => (request.verified, request.force),
         // An empty body means "verify", so the original no-body call keeps
         // working (with or without a JSON content-type).
-        Err(_rejection) => {
-            // Empty/invalid body defaults to verify=true, force=false for backward compat.
+        Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(_)) => (true, false),
+        Err(axum::extract::rejection::JsonRejection::JsonSyntaxError(rejection))
+            if rejection.body_text().is_empty() =>
+        {
             (true, false)
+        }
+        Err(_) => {
+            return Err(bad_request("invalid verification request"));
         }
     };
     // Ownership is checked before the transition so foreign memories 404.
-    accessible_memory(&state, &principal, memory_id).await?;
-    if verified && !force {
-        let evidence = state
+    let memory = accessible_memory(&state, &principal, memory_id).await?;
+    if verified {
+        let evidence_rows = state
             .store
             .list_memory_evidence(&principal, memory_id)
             .await
             .map_err(store_error)?;
-        if evidence.is_empty() {
-            return Err((StatusCode::CONFLICT, Json(ErrorResponse { error: "cannot verify memory without evidence (pass force=true to mark explicitly unbacked)".to_string() })));
+        let event_ids: Vec<Uuid> = evidence_rows
+            .iter()
+            .filter_map(|row| row.event_id)
+            .collect();
+        if force {
+            // Explicit, human/operator-approved verification without evidence.
+            // It is recorded distinctly from automated evidence verification.
+            let run = continuum_memory::VerificationRun {
+                id: Uuid::now_v7(),
+                memory_id,
+                verifier_type: "manual_force".to_string(),
+                result: "verified".to_string(),
+                score: None,
+                explanation: Some("manual force verification approved".to_string()),
+                evidence_ids: event_ids.clone(),
+                created_at: Utc::now(),
+            };
+            state
+                .store
+                .insert_verification_run(
+                    &principal,
+                    crate::store::VerificationRunRow {
+                        id: run.id,
+                        memory_id: run.memory_id,
+                        verifier_type: run.verifier_type,
+                        result: run.result,
+                        score: run.score,
+                        explanation: run.explanation,
+                        evidence_ids: run.evidence_ids,
+                        created_at: run.created_at,
+                    },
+                )
+                .await
+                .map_err(store_error)?;
+        } else {
+            if evidence_rows.is_empty() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: "cannot verify memory without evidence (pass force=true to mark explicitly unbacked)".to_string(),
+                    }),
+                ));
+            }
+            let evidence: Vec<continuum_memory::MemoryEvidence> = evidence_rows
+                .iter()
+                .map(evidence_row_to_memory_evidence)
+                .collect();
+            let engine = VerificationEngine::default();
+            let run = engine.run_verification(memory_id, &evidence, "admin_api");
+            let meets = run.score.unwrap_or(0.0) >= engine.min_score();
+            state
+                .store
+                .insert_verification_run(
+                    &principal,
+                    crate::store::VerificationRunRow {
+                        id: run.id,
+                        memory_id: run.memory_id,
+                        verifier_type: run.verifier_type,
+                        result: run.result.clone(),
+                        score: run.score,
+                        explanation: run.explanation,
+                        evidence_ids: run.evidence_ids.clone(),
+                        created_at: run.created_at,
+                    },
+                )
+                .await
+                .map_err(store_error)?;
+            if !meets {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: format!("verification did not meet threshold: {}", run.result),
+                    }),
+                ));
+            }
         }
     }
+    let _ = memory;
     let memory = state
         .store
         .transition_memory(&principal, memory_id, MemoryTransition::Verify(verified))
@@ -1977,6 +2058,24 @@ fn accessible_workspace_ids(
         .collect()
 }
 
+fn evidence_row_to_memory_evidence(
+    row: &crate::store::MemoryEvidenceRow,
+) -> continuum_memory::MemoryEvidence {
+    continuum_memory::MemoryEvidence {
+        id: row.id,
+        memory_id: row.memory_id,
+        event_id: row.event_id,
+        evidence_type: row.evidence_type.clone(),
+        evidence_ref: row.evidence_ref.clone(),
+        evidence_hash: row.evidence_hash.clone(),
+        relationship: continuum_core::EvidenceRelationship::parse(&row.relationship)
+            .unwrap_or(continuum_core::EvidenceRelationship::Contextual),
+        confidence: None,
+        observed_at: row.observed_at,
+        metadata: row.metadata.clone(),
+    }
+}
+
 /// The one memory-to-response conversion every memory handler shares.
 /// A memory is "critical" when its metadata flags it as such with an
 /// unexpired `critical_expires_at` promotion timestamp. Critical context is
@@ -2089,6 +2188,15 @@ struct VerificationRunResponse {
     created_at: String,
 }
 
+const ALLOWED_EVIDENCE_TYPES: &[&str] = &[
+    "observation",
+    "document",
+    "test",
+    "human_review",
+    "external_reference",
+    "manual",
+];
+
 async fn add_memory_evidence(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
@@ -2097,22 +2205,46 @@ async fn add_memory_evidence(
 ) -> Result<(StatusCode, Json<EvidenceResponse>), (StatusCode, Json<ErrorResponse>)> {
     let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
     let memory = accessible_memory(&state, &principal, memory_id).await?;
+    if !ALLOWED_EVIDENCE_TYPES.contains(&payload.evidence_type.as_str()) {
+        return Err(bad_request("invalid evidence_type"));
+    }
+    let relationship = payload
+        .relationship
+        .unwrap_or_else(|| "supporting".to_string());
+    if continuum_core::EvidenceRelationship::parse(&relationship).is_none() {
+        return Err(bad_request("invalid relationship"));
+    }
+    let event_id = payload
+        .event_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| bad_request("invalid event_id"))?;
+    let mut evidence_hash = None;
+    if let Some(event_id) = event_id {
+        let event = state
+            .store
+            .get_memory_event(&principal, event_id)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| bad_request("event not found"))?;
+        if event.workspace_id != memory.workspace_id {
+            return Err(bad_request("event does not belong to this workspace"));
+        }
+        evidence_hash = Some(format!(
+            "{:x}",
+            sha2::Sha256::digest(event.payload.to_string().as_bytes())
+        ));
+    }
     let row = crate::store::MemoryEvidenceRow {
         id: Uuid::now_v7(),
         memory_id,
         workspace_id: memory.workspace_id,
-        event_id: payload
-            .event_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|_| bad_request("invalid event_id"))?,
+        event_id,
         evidence_type: payload.evidence_type,
         evidence_ref: payload.evidence_ref,
-        evidence_hash: None,
-        relationship: payload
-            .relationship
-            .unwrap_or_else(|| "supports".to_string()),
+        evidence_hash,
+        relationship,
         observed_at: Some(Utc::now()),
         metadata: payload
             .metadata

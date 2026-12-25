@@ -2125,6 +2125,26 @@ impl AdminStore for PostgresStore {
             .collect())
     }
 
+    async fn get_memory_event(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<crate::store::MemoryEventRecord>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+            "SELECT id, workspace_id, payload::text FROM memory_events WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(|r| crate::store::MemoryEventRecord {
+            id: r.0,
+            workspace_id: r.1,
+            payload: serde_json::from_str(&r.2).unwrap_or_else(|_| serde_json::json!({})),
+        }))
+    }
+
     async fn insert_verification_run(
         &self,
         principal: &Principal,

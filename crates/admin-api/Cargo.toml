@@ -10,6 +10,7 @@ continuum-continuity = { path = "../continuity" }
 continuum-retrieval = { path = "../retrieval" }
 continuum-graph = { path = "../graph" }
 continuum-premium = { path = "../premium" }
+continuum-verification = { path = "../verification" }
 
 async-trait = "0.1"
 axum = { workspace = true }

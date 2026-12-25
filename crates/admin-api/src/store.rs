@@ -333,6 +333,13 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         memory_id: MemoryId,
     ) -> StoreResult<Vec<MemoryEvidenceRow>>;
+
+    /// Fetch one memory event by id within the principal's tenant scope.
+    async fn get_memory_event(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<MemoryEventRecord>>;
     async fn insert_verification_run(
         &self,
         principal: &Principal,
@@ -528,6 +535,13 @@ pub struct MemoryEvidenceRow {
     pub observed_at: Option<DateTime<Utc>>,
     pub metadata: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryEventRecord {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub payload: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -1704,6 +1718,29 @@ impl AdminStore for InMemoryStore {
             .collect();
         out.sort_by_key(|e| e.created_at);
         Ok(out)
+    }
+
+    async fn get_memory_event(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<MemoryEventRecord>> {
+        let state = self.inner.read().await;
+        let Some(event) = state.memory_events.get(&id) else {
+            return Ok(None);
+        };
+        let accessible = state
+            .workspaces
+            .get(&event.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+        if !accessible {
+            return Ok(None);
+        }
+        Ok(Some(MemoryEventRecord {
+            id: event.id,
+            workspace_id: event.workspace_id,
+            payload: event.payload.clone(),
+        }))
     }
 
     async fn insert_verification_run(
