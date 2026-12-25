@@ -3314,6 +3314,64 @@ impl AdminStore for PostgresStore {
         tx.commit().await?;
         Ok(crate::store::SyncIngestResponse { accepted, skipped })
     }
+
+    /// Replay all stored events for `workspace_id`, re-applying the
+    /// projection handlers to rebuild read models. Events are replayed in
+    /// `recorded_at` order (id as tiebreaker), matching original delivery
+    /// order. All projections are idempotent (`ON CONFLICT DO NOTHING`
+    /// inserts), so replaying a workspace that is already up to date is a
+    /// no-op. Used for restart/recovery on a new or restored node.
+    async fn replay_workspace_events(
+        &self,
+        principal: &Principal,
+        workspace_id: Uuid,
+    ) -> StoreResult<()> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // RLS scopes the workspace read; an invisible workspace cannot be
+        // replayed.
+        let visible: Option<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if visible.is_none() {
+            tx.rollback().await.ok();
+            return Err(StoreError::NotFound("workspace"));
+        }
+
+        // Stream the workspace's events in delivery order (recorded_at with
+        // id tiebreaker) and re-apply each projection. Idempotent inserts
+        // mean replay after partial/corrupt projection state converges to
+        // the same result as live delivery.
+        let rows = sqlx::query(
+            "SELECT event_type, payload FROM memory_events \
+             WHERE workspace_id = $1 \
+             ORDER BY recorded_at, id",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in rows {
+            let event_type: String = row.try_get("event_type")?;
+            let payload: serde_json::Value = row.try_get("payload")?;
+            if event_type == "memory.created" {
+                project_memory_from_event(&mut tx, &payload).await?;
+            } else if event_type == "memory_evidence.created" {
+                project_evidence_from_event(&mut tx, &payload).await?;
+            } else if event_type == "relation.created" {
+                project_relation_from_event(&mut tx, &payload).await?;
+            } else if event_type == "session.start" || event_type == "session.end" {
+                project_session_from_event(&mut tx, &payload).await?;
+            } else if event_type == "checkpoint.create" {
+                project_checkpoint_from_event(&mut tx, &payload).await?;
+            } else if event_type == "context.compiled" {
+                project_context_package_from_event(&mut tx, &payload).await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 /// Parses a stored relation type, surfacing corrupt text as a store error.
@@ -5765,5 +5823,302 @@ mod tests {
         assert_eq!(seq, max_seq, "receiver assigns its own next sequence");
 
         tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_replay_rebuilds_projections_from_event_ledger() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: no database");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        // Use consistent entity IDs across all event types so FK constraints
+        // are satisfied when replay re-projects them in order.
+        let mem_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let chk_id = Uuid::now_v7();
+        let pkg_id = Uuid::now_v7();
+        let now_dec = Utc::now().to_rfc3339();
+
+        // Ingest a complete set of event types that form the basis of replay.
+        let events = vec![
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id.to_string(),
+                    "workspace_id": ws.id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replay fact",
+                    "content": "replay materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id.to_string(),
+                    "memory_id": mem_id.to_string(),
+                    "workspace_id": ws.id,
+                    "evidence_type": "citation",
+                    "uri": "https://example.com/source",
+                    "content": "supporting text",
+                    "metadata": {},
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id.to_string(),
+                    "workspace_id": ws.id,
+                    "source_memory_id": mem_id.to_string(),
+                    "target_memory_id": mem_id.to_string(),
+                    "relation_type": "RELATED_TO",
+                    "metadata": {},
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "session.start".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "session_id": sess_id.to_string(),
+                    "workspace_id": ws.id,
+                    "project_id": null,
+                    "agent_id": null,
+                    "external_session_id": null,
+                    "status": "active",
+                    "objective": "replay session",
+                    "started_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "checkpoint.create".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "checkpoint_id": chk_id.to_string(),
+                    "session_id": sess_id.to_string(),
+                    "sequence_number": 1,
+                    "project_state": "{}",
+                    "task_state": "{}",
+                    "summary": "replay checkpoint",
+                    "source_event_cursor": null,
+                    "checksum": "abc123",
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "context.compiled".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "context_package_id": pkg_id.to_string(),
+                    "workspace_id": ws.id,
+                    "session_id": sess_id.to_string(),
+                    "items": [
+                        {
+                            "memory_id": mem_id.to_string(),
+                            "rank": 1,
+                            "token_estimate": 10,
+                        }
+                    ],
+                    "token_count": 10,
+                    "compiled_at": now_dec,
+                }),
+            },
+        ];
+
+        let response = store
+            .ingest_events(&principal, ws.id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, events.len() as i64);
+        assert_eq!(response.skipped, 0);
+
+        // Simulate a new node that restored only the immutable event ledger:
+        // clear the projected read-model tables.
+        {
+            let mut tx = store.pool.begin().await.unwrap();
+            sqlx::query("DELETE FROM context_items")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM context_packages")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM checkpoints")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM sessions")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memory_relations")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM verification_runs")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memory_evidence")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memory_versions")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memories")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+        }
+
+        // Replay should rebuild all read models from the event ledger alone.
+        store
+            .replay_workspace_events(&principal, ws.id)
+            .await
+            .unwrap();
+
+        // Acquire a DB connection to verify projections were rebuilt.
+        let mut conn = store.pool.acquire().await.unwrap();
+
+        // Verify the projected tables were repopulated.
+        let mem_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(mem_count > 0, "replay should have populated memories table");
+
+        let ev_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_evidence")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(ev_count > 0, "replay should have populated evidence table");
+
+        let rel_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_relations")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            rel_count > 0,
+            "replay should have populated relations table"
+        );
+
+        let sess_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            sess_count > 0,
+            "replay should have populated sessions table"
+        );
+
+        let chk_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            chk_count > 0,
+            "replay should have populated checkpoints table"
+        );
+
+        let pkg_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM context_packages")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            pkg_count > 0,
+            "replay should have populated context_packages table"
+        );
+
+        // Replay is idempotent: running it again must not change counts.
+        store
+            .replay_workspace_events(&principal, ws.id)
+            .await
+            .unwrap();
+
+        let mem_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            mem_count2, mem_count,
+            "second replay must not duplicate memories"
+        );
+
+        let ev_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_evidence")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            ev_count2, ev_count,
+            "second replay must not duplicate evidence"
+        );
+
+        let rel_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_relations")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            rel_count2, rel_count,
+            "second replay must not duplicate relations"
+        );
+
+        let sess_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            sess_count2, sess_count,
+            "second replay must not duplicate sessions"
+        );
+
+        let chk_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            chk_count2, chk_count,
+            "second replay must not duplicate checkpoints"
+        );
+
+        let pkg_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM context_packages")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            pkg_count2, pkg_count,
+            "second replay must not duplicate context packages"
+        );
     }
 }

@@ -443,6 +443,16 @@ pub trait AdminStore: Send + Sync {
         workspace_id: WorkspaceId,
         events: &[SyncIngestEvent],
     ) -> StoreResult<SyncIngestResponse>;
+    /// Replay all ingested events for `workspace_id`, re-applying the
+    /// projection handlers in delivery order to rebuild read models
+    /// (memories, evidence, relations, sessions, checkpoints, context
+    /// packages). Idempotent: existing rows are left untouched. Used for
+    /// restart/recovery on a new or restored node.
+    async fn replay_workspace_events(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -872,6 +882,62 @@ fn context_package_from_event(payload: &Value) -> Option<(ContextPackage, Vec<Co
         })
         .unwrap_or_default();
     Some((package, items))
+}
+
+/// Apply one event's projection to the in-memory state: materialize
+/// memories, evidence, relations, sessions, checkpoints, and context
+/// packages from enriched event payloads. Shared by `ingest_events`
+/// (live delivery) and `replay_workspace_events` (restart/recovery) so
+/// both paths produce identical state. All inserts are idempotent.
+fn apply_event_projection(
+    state: &mut InMemoryState,
+    event_type: &str,
+    payload: &Value,
+    workspace_id: WorkspaceId,
+) {
+    if event_type == "memory.created" {
+        if let Some(memory) = memory_from_event(payload, workspace_id) {
+            state.memories.entry(memory.id).or_insert(memory);
+        }
+    } else if event_type == "memory_evidence.created" {
+        if let Some(evidence) = evidence_from_event(payload) {
+            state.evidence.entry(evidence.id).or_insert(evidence);
+        }
+    } else if event_type == "relation.created" {
+        if let Some(relation) = relation_from_event(payload) {
+            state.relations.entry(relation.id).or_insert(relation);
+        }
+    } else if event_type == "session.start" || event_type == "session.end" {
+        if let Some(session) = session_from_event(payload) {
+            state
+                .sessions
+                .entry(session.id)
+                .and_modify(|cur| {
+                    if event_type == "session.end" {
+                        cur.status = session.status.clone();
+                        cur.ended_at = session.ended_at;
+                    } else {
+                        cur.status = session.status.clone();
+                        cur.objective = session.objective.clone();
+                        cur.started_at = session.started_at;
+                        cur.ended_at = session.ended_at;
+                    }
+                })
+                .or_insert(session);
+        }
+    } else if event_type == "checkpoint.create" {
+        if let Some(checkpoint) = checkpoint_from_event(payload) {
+            state.checkpoints.entry(checkpoint.id).or_insert(checkpoint);
+        }
+    } else if event_type == "context.compiled" {
+        // Context item memories may not have been replicated yet;
+        // keep the package but only attach items whose memory exists.
+        if let Some((package, items)) = context_package_from_event(payload) {
+            state
+                .context_packages
+                .insert(package.id, (package.clone(), items.clone()));
+        }
+    }
 }
 
 fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
@@ -1847,52 +1913,51 @@ impl AdminStore for InMemoryStore {
                 },
             );
             accepted += 1;
-            // Phase 1 projection: materialize created memories.
-            if event.event_type == "memory.created" {
-                if let Some(memory) = memory_from_event(&event.payload, workspace_id) {
-                    state.memories.entry(memory.id).or_insert(memory);
-                }
-            } else if event.event_type == "memory_evidence.created" {
-                if let Some(evidence) = evidence_from_event(&event.payload) {
-                    state.evidence.entry(evidence.id).or_insert(evidence);
-                }
-            } else if event.event_type == "relation.created" {
-                if let Some(relation) = relation_from_event(&event.payload) {
-                    state.relations.entry(relation.id).or_insert(relation);
-                }
-            } else if event.event_type == "session.start" || event.event_type == "session.end" {
-                if let Some(session) = session_from_event(&event.payload) {
-                    state
-                        .sessions
-                        .entry(session.id)
-                        .and_modify(|cur| {
-                            if event.event_type == "session.end" {
-                                cur.status = session.status.clone();
-                                cur.ended_at = session.ended_at;
-                            } else {
-                                cur.status = session.status.clone();
-                                cur.objective = session.objective.clone();
-                                cur.started_at = session.started_at;
-                                cur.ended_at = session.ended_at;
-                            }
-                        })
-                        .or_insert(session);
-                }
-            } else if event.event_type == "checkpoint.create" {
-                if let Some(checkpoint) = checkpoint_from_event(&event.payload) {
-                    state.checkpoints.entry(checkpoint.id).or_insert(checkpoint);
-                }
-            } else if event.event_type == "context.compiled" {
-                // Context item memories may not have been replicated yet;
-                // keep the package but only attach items whose memory exists.
-                if let Some((package, items)) = context_package_from_event(&event.payload) {
-                    state
-                        .context_packages
-                        .insert(package.id, (package.clone(), items.clone()));
-                }
-            }
+            apply_event_projection(&mut state, &event.event_type, &event.payload, workspace_id);
         }
         Ok(SyncIngestResponse { accepted, skipped })
+    }
+
+    /// Replay all ingested events for `workspace_id`, re-applying the
+    /// projection handlers to rebuild read models. Events are replayed in
+    /// event id order: event ids are v7 UUIDs, which are time-ordered, so
+    /// this matches original delivery order. All projections are
+    /// idempotent (insert-or-keep / upsert), so replaying a workspace
+    /// that is already up to date is a no-op. Used for restart/recovery
+    /// on a new or restored node.
+    async fn replay_workspace_events(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<()> {
+        let mut events: Vec<InMemoryEvent> = {
+            let state = self.inner.read().await;
+            let workspace = state
+                .workspaces
+                .get(&workspace_id)
+                .ok_or(StoreError::NotFound("workspace"))?;
+            if !auth::workspace_accessible(principal, workspace) {
+                return Err(StoreError::NotFound("workspace"));
+            }
+            state
+                .memory_events
+                .values()
+                .filter(|event| event.workspace_id == workspace_id)
+                .cloned()
+                .collect()
+        };
+        // v7 UUIDs are time-ordered, so sorting by id gives delivery order.
+        events.sort_by_key(|event| event.id);
+        let mut state = self.inner.write().await;
+        for event in &events {
+            apply_event_projection(
+                &mut state,
+                &event.event_type,
+                &event.payload,
+                event.workspace_id,
+            );
+        }
+        Ok(())
     }
 
     async fn merge_memory(
@@ -2862,5 +2927,550 @@ mod tests {
             .unwrap();
         assert_eq!(relations.len(), 1);
         assert_eq!(relations[0].id, rel_id);
+    }
+
+    /// Replay must rebuild read models from the event ledger alone: ingest
+    /// events, wipe the projections (simulating a new node that restored
+    /// only the immutable event log), then replay and verify the workspace
+    /// is usable again. Also verifies replay is idempotent: a second
+    /// replay of an already-projected workspace changes nothing.
+    #[tokio::test]
+    async fn in_memory_replay_rebuilds_projections_from_event_ledger() {
+        let store = InMemoryStore::new();
+        let ws = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "replay-ws".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        store
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        let ws_id = ws.id;
+
+        let mem_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let chk_id = Uuid::now_v7();
+        let pkg_id = Uuid::now_v7();
+        let now = Utc::now().to_rfc3339();
+
+        let events = vec![
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replay fact",
+                    "content": "replay materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id,
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "evidence_type": "citation",
+                    "uri": "https://example.com/source",
+                    "content": "supporting text",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id,
+                    "workspace_id": ws_id,
+                    "source_memory_id": mem_id,
+                    "target_memory_id": mem_id,
+                    "relation_type": "RELATED_TO",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "session.start".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "session_id": sess_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "agent_id": null,
+                    "external_session_id": null,
+                    "status": "active",
+                    "objective": "replay session",
+                    "started_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "checkpoint.create".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "checkpoint_id": chk_id,
+                    "session_id": sess_id,
+                    "sequence_number": 1,
+                    "project_state": "{}",
+                    "task_state": "{}",
+                    "summary": "replay checkpoint",
+                    "source_event_cursor": null,
+                    "checksum": "abc123",
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "context.compiled".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "context_package_id": pkg_id,
+                    "workspace_id": ws_id,
+                    "session_id": sess_id,
+                    "items": [
+                        {
+                            "memory_id": mem_id,
+                            "rank": 1,
+                            "token_estimate": 10,
+                        }
+                    ],
+                    "token_count": 10,
+                    "compiled_at": now,
+                }),
+            },
+        ];
+
+        // Live ingest: records the ledger AND projects.
+        let response = store
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, events.len() as i64);
+        assert_eq!(response.skipped, 0);
+
+        // Simulate a new node that restored only the immutable event
+        // ledger: wipe every projected read model.
+        {
+            let mut state = store.inner.write().await;
+            state.memories.clear();
+            state.evidence.clear();
+            state.relations.clear();
+            state.sessions.clear();
+            state.checkpoints.clear();
+            state.context_packages.clear();
+        }
+
+        // Replay rebuilds all read models from the ledger alone.
+        store
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+
+        let memory = store
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .expect("memory rebuilt by replay");
+        assert_eq!(memory.title, "replay fact");
+
+        let evidence = store
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].id, ev_id);
+
+        let relations = store
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].id, rel_id);
+
+        let session = store
+            .get_session(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("session rebuilt by replay");
+        assert_eq!(session.objective.as_deref(), Some("replay session"));
+
+        let checkpoint = store
+            .latest_checkpoint(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("checkpoint rebuilt by replay");
+        assert_eq!(checkpoint.id, chk_id);
+
+        let packages = store
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].package.id, pkg_id);
+
+        // Replay is idempotent: running it again on a fully projected
+        // workspace must not duplicate or corrupt state.
+        store
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+
+        let memories = store
+            .list_memories_in_workspace(&principal(), ws_id)
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        let evidence = store
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        let relations = store
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        let packages = store
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages.len(), 1);
+    }
+
+    /// Two-node integration test for #16: events created on node A are
+    /// ingested by node B (the ship loop); both nodes converge to the same
+    /// state; and when node B loses its projections (restart/restore of the
+    /// event ledger only), `replay_workspace_events` rebuilds identical,
+    /// usable state — without duplicating or corrupting anything.
+    #[tokio::test]
+    async fn two_nodes_converge_and_node_b_recovers_via_replay() {
+        let node_a = InMemoryStore::new();
+        let node_b = InMemoryStore::new();
+
+        // Both nodes know about the workspace (provisioned out of band).
+        let ws = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "two-node-ws".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        node_a
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        node_b
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        let ws_id = ws.id;
+
+        let mem_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let chk_id = Uuid::now_v7();
+        let pkg_id = Uuid::now_v7();
+        let now = Utc::now().to_rfc3339();
+
+        // A batch of enriched events as shipped from node A to node B.
+        let events = vec![
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "two-node fact",
+                    "content": "replicated across nodes",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id,
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "evidence_type": "citation",
+                    "uri": "https://example.com/source",
+                    "content": "supporting text",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id,
+                    "workspace_id": ws_id,
+                    "source_memory_id": mem_id,
+                    "target_memory_id": mem_id,
+                    "relation_type": "RELATED_TO",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "session.start".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "session_id": sess_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "agent_id": null,
+                    "external_session_id": null,
+                    "status": "active",
+                    "objective": "two-node session",
+                    "started_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "checkpoint.create".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "checkpoint_id": chk_id,
+                    "session_id": sess_id,
+                    "sequence_number": 1,
+                    "project_state": "{}",
+                    "task_state": "{}",
+                    "summary": "two-node checkpoint",
+                    "source_event_cursor": null,
+                    "checksum": "abc123",
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "context.compiled".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "context_package_id": pkg_id,
+                    "workspace_id": ws_id,
+                    "session_id": sess_id,
+                    "items": [
+                        {
+                            "memory_id": mem_id,
+                            "rank": 1,
+                            "token_estimate": 10,
+                        }
+                    ],
+                    "token_count": 10,
+                    "compiled_at": now,
+                }),
+            },
+        ];
+
+        // Node A ingests first (live delivery on the origin node).
+        let response_a = node_a
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response_a.accepted, events.len() as i64);
+        assert_eq!(response_a.skipped, 0);
+
+        // Node B receives the same batch (the ship loop delivers it).
+        let response_b = node_b
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response_b.accepted, events.len() as i64);
+        assert_eq!(response_b.skipped, 0);
+
+        // Redelivery to node B is idempotent (at-least-once shipping).
+        let response_b2 = node_b
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response_b2.accepted, 0);
+        assert_eq!(response_b2.skipped, events.len() as i64);
+
+        // Both nodes converged: same memory, evidence, relation, session,
+        // checkpoint, and context package.
+        for store in [&node_a, &node_b] {
+            let memory = store
+                .get_memory(&principal(), mem_id)
+                .await
+                .unwrap()
+                .expect("memory must exist on both nodes");
+            assert_eq!(memory.title, "two-node fact");
+
+            let evidence = store
+                .list_memory_evidence(&principal(), mem_id)
+                .await
+                .unwrap();
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].id, ev_id);
+
+            let relations = store
+                .list_relations(&principal(), Some(ws_id))
+                .await
+                .unwrap();
+            assert_eq!(relations.len(), 1);
+            assert_eq!(relations[0].id, rel_id);
+
+            let session = store
+                .get_session(&principal(), sess_id)
+                .await
+                .unwrap()
+                .expect("session must exist on both nodes");
+            assert_eq!(session.objective.as_deref(), Some("two-node session"));
+
+            let checkpoint = store
+                .latest_checkpoint(&principal(), sess_id)
+                .await
+                .unwrap()
+                .expect("checkpoint must exist on both nodes");
+            assert_eq!(checkpoint.id, chk_id);
+
+            let packages = store
+                .list_context_packages(&principal(), ws_id, 10)
+                .await
+                .unwrap();
+            assert_eq!(packages.len(), 1);
+            assert_eq!(packages[0].package.id, pkg_id);
+        }
+
+        // Node B restarts and restores only the immutable event ledger:
+        // every projection is lost.
+        {
+            let mut state = node_b.inner.write().await;
+            state.memories.clear();
+            state.evidence.clear();
+            state.relations.clear();
+            state.sessions.clear();
+            state.checkpoints.clear();
+            state.context_packages.clear();
+        }
+
+        // Node B is unusable before recovery.
+        assert!(node_b
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Recovery: replay rebuilds usable state from the ledger alone.
+        node_b
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+
+        // Node B's recovered state is identical to node A's.
+        let memory_b = node_b
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .expect("memory rebuilt by replay");
+        assert_eq!(memory_b.title, "two-node fact");
+
+        let evidence_b = node_b
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence_b.len(), 1);
+        assert_eq!(evidence_b[0].id, ev_id);
+
+        let relations_b = node_b
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations_b.len(), 1);
+        assert_eq!(relations_b[0].id, rel_id);
+
+        let session_b = node_b
+            .get_session(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("session rebuilt by replay");
+        assert_eq!(session_b.objective.as_deref(), Some("two-node session"));
+
+        let checkpoint_b = node_b
+            .latest_checkpoint(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("checkpoint rebuilt by replay");
+        assert_eq!(checkpoint_b.id, chk_id);
+
+        let packages_b = node_b
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages_b.len(), 1);
+        assert_eq!(packages_b[0].package.id, pkg_id);
+
+        // Replaying node B again is a no-op: no duplicates, no corruption.
+        node_b
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+        let memories_b = node_b
+            .list_memories_in_workspace(&principal(), ws_id)
+            .await
+            .unwrap();
+        assert_eq!(memories_b.len(), 1);
+        assert_eq!(memories_b[0].id, mem_id);
+        let evidence_b = node_b
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence_b.len(), 1);
+        let relations_b = node_b
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations_b.len(), 1);
+        let packages_b = node_b
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages_b.len(), 1);
     }
 }
