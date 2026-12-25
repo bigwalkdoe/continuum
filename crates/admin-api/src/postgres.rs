@@ -378,6 +378,130 @@ async fn project_checkpoint_from_event(
     Ok(())
 }
 
+/// Projects a `context.compiled` event into the local `context_packages`
+/// and `context_items` tables. Idempotent by package id; items reference
+/// memories that may not have been replicated yet, so missing targets are
+/// skipped without failing the batch (replay recovery re-materializes
+/// them once the memories arrive).
+async fn project_context_package_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(package_id) = payload
+        .get("context_package_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let task_description = payload
+        .get("task_description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let policy_version = payload
+        .get("policy_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let compiler_version = payload
+        .get("compiler_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let token_budget: i64 = payload
+        .get("token_budget")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let token_count: i64 = payload
+        .get("token_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let manifest_hash = payload
+        .get("manifest_hash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+
+    sqlx::query(
+        "INSERT INTO context_packages (id, workspace_id, session_id, task_description, \
+             policy_version, compiler_version, token_budget, token_count, manifest_hash, created_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7::bigint,$8::bigint,$9,$10) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(package_id)
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(&task_description)
+    .bind(&policy_version)
+    .bind(&compiler_version)
+    .bind(token_budget)
+    .bind(token_count)
+    .bind(&manifest_hash)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+
+    if let Some(items) = payload.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(memory_id) = item
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            // Skip items whose memory has not been replicated yet; a later
+            // replay of this event restores them once the memory exists.
+            let memory_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE id = $1)")
+                    .bind(memory_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            if !memory_exists {
+                continue;
+            }
+            let rank: i64 = item.get("rank").and_then(|v| v.as_i64()).unwrap_or(0);
+            let relevance_score = item.get("relevance_score").and_then(|v| v.as_f64());
+            let inclusion_reason = item
+                .get("inclusion_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            sqlx::query(
+                "INSERT INTO context_items (context_id, memory_id, rank, relevance_score, inclusion_reason) \
+                 VALUES ($1,$2,$3::bigint,$4::float8::numeric,$5) \
+                 ON CONFLICT (context_id, memory_id) DO NOTHING",
+            )
+            .bind(package_id)
+            .bind(memory_id)
+            .bind(rank)
+            .bind(relevance_score)
+            .bind(&inclusion_reason)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
         StoreError::Database(error.to_string())
@@ -1675,7 +1799,43 @@ impl AdminStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
-        let (event_id, _inserted) = record_memory_event(&mut tx, package.workspace_id, None, None, "context.compiled", "admin_api", Some(&package.id.to_string()), serde_json::json!({"context_package_id": package.id.to_string(), "item_count": items.len(), "compiler_version": package.compiler_version}), None, true).await?;
+        let item_payloads: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "memory_id": item.memory_id.to_string(),
+                    "rank": item.rank,
+                    "relevance_score": item.relevance_score,
+                    "inclusion_reason": item.inclusion_reason,
+                })
+            })
+            .collect();
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            package.workspace_id,
+            None,
+            None,
+            "context.compiled",
+            "admin_api",
+            Some(&package.id.to_string()),
+            serde_json::json!({
+                "context_package_id": package.id.to_string(),
+                "workspace_id": package.workspace_id.to_string(),
+                "session_id": package.session_id.map(|s| s.to_string()),
+                "task_description": package.task_description,
+                "policy_version": package.policy_version,
+                "compiler_version": package.compiler_version,
+                "token_budget": package.token_budget,
+                "token_count": package.token_count,
+                "manifest_hash": package.manifest_hash,
+                "item_count": items.len(),
+                "items": item_payloads,
+                "created_at": Utc::now().to_rfc3339(),
+            }),
+            None,
+            true,
+        )
+        .await?;
         record_audit(
             &mut tx,
             package.workspace_id,
@@ -3143,6 +3303,8 @@ impl AdminStore for PostgresStore {
                     project_session_from_event(&mut tx, &event.payload).await?;
                 } else if event.event_type == "checkpoint.create" {
                     project_checkpoint_from_event(&mut tx, &event.payload).await?;
+                } else if event.event_type == "context.compiled" {
+                    project_context_package_from_event(&mut tx, &event.payload).await?;
                 }
             } else {
                 skipped += 1;

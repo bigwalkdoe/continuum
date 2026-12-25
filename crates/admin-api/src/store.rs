@@ -799,6 +799,81 @@ fn checkpoint_from_event(payload: &Value) -> Option<CheckpointRow> {
     })
 }
 
+fn context_package_from_event(payload: &Value) -> Option<(ContextPackage, Vec<ContextItem>)> {
+    let id: Uuid = payload
+        .get("context_package_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let workspace_id: Uuid = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let package = ContextPackage {
+        id,
+        workspace_id,
+        session_id,
+        task_description: payload
+            .get("task_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        policy_version: payload
+            .get("policy_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        compiler_version: payload
+            .get("compiler_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        token_budget: payload
+            .get("token_budget")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        token_count: payload
+            .get("token_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        manifest_hash: payload
+            .get("manifest_hash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    let items = payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let memory_id: Uuid = item
+                        .get("memory_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())?;
+                    Some(ContextItem {
+                        context_id: id,
+                        memory_id,
+                        rank: item.get("rank").and_then(|v| v.as_i64()).unwrap_or(0),
+                        relevance_score: item.get("relevance_score").and_then(|v| v.as_f64()),
+                        inclusion_reason: item
+                            .get("inclusion_reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((package, items))
+}
+
 fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
     let id = payload.get("memory_id")?.as_str()?.parse().ok()?;
     let memory_type = payload
@@ -1806,6 +1881,14 @@ impl AdminStore for InMemoryStore {
             } else if event.event_type == "checkpoint.create" {
                 if let Some(checkpoint) = checkpoint_from_event(&event.payload) {
                     state.checkpoints.entry(checkpoint.id).or_insert(checkpoint);
+                }
+            } else if event.event_type == "context.compiled" {
+                // Context item memories may not have been replicated yet;
+                // keep the package but only attach items whose memory exists.
+                if let Some((package, items)) = context_package_from_event(&event.payload) {
+                    state
+                        .context_packages
+                        .insert(package.id, (package.clone(), items.clone()));
                 }
             }
         }
