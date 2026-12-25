@@ -111,8 +111,12 @@ async fn main() -> anyhow::Result<()> {
     let state = continuum_admin_api::AppState::with_auth(store.clone(), auth);
     let app = continuum_admin_api::AdminApiServer::router(state);
 
-    if let Some(config) = sync_consumer::SyncConfig::from_env() {
-        tracing::info!(remote_url = %config.remote_url, "sync consumer enabled");
+    // Resolve the installation's persistent node ID before starting the sync
+    // consumer so outbox rows and cursors carry the correct origin identity.
+    let node_id = store.resolve_node_id().await?;
+
+    if let Some(config) = sync_consumer::SyncConfig::from_env(Some(node_id)) {
+        tracing::info!(remote_url = %config.remote_url, node_id = %config.node_id, "sync consumer enabled");
         let consumer_store: std::sync::Arc<dyn continuum_admin_api::store::AdminStore> =
             store.clone();
         tokio::spawn(sync_consumer::run(consumer_store, config));

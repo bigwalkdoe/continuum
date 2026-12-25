@@ -17,9 +17,8 @@ use continuum_admin_api::store::{AdminStore, SyncIngestEvent, SyncOutboxRow};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// Producer node id stamped on locally created outbox rows. Must match
-/// `local_sync_node()` in the admin API and migration 004.
-pub const LOCAL_NODE_ID: &str = "00000000-0000-4000-8000-000000000001";
+/// Producer node id stamped on locally created outbox rows.
+pub const DEFAULT_NODE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// Configuration for the replication consumer. All fields have defaults; the
 /// consumer is enabled by setting `remote_url`.
@@ -42,11 +41,14 @@ pub struct SyncConfig {
 
 impl SyncConfig {
     /// Builds a config with production defaults; only `remote_url` is set by
-    /// the caller.
-    pub fn new(remote_url: impl Into<String>) -> Self {
+    /// the caller. When `node_id` is `None`, the legacy shared default node
+    /// identity is used.
+    pub fn new(remote_url: impl Into<String>, node_id: Option<Uuid>) -> Self {
+        let node_id =
+            node_id.unwrap_or_else(|| Uuid::parse_str(DEFAULT_NODE_ID).expect("valid node uuid"));
         Self {
             remote_url: remote_url.into(),
-            node_id: Uuid::parse_str(LOCAL_NODE_ID).expect("valid local sync node uuid"),
+            node_id,
             workspace_id: None,
             poll_interval_secs: 5,
             batch_size: 50,
@@ -58,7 +60,9 @@ impl SyncConfig {
 
     /// Reads the consumer configuration from environment variables. Returns
     /// `None` when `CONTINUUM_SYNC_REMOTE_URL` is unset (local-only mode).
-    pub fn from_env() -> Option<Self> {
+    /// `fallback_node_id` is used when `CONTINUUM_SYNC_NODE_ID` is not set;
+    /// it defaults to the legacy shared identity when `None`.
+    pub fn from_env(fallback_node_id: Option<Uuid>) -> Option<Self> {
         let pairs = [
             (
                 "CONTINUUM_SYNC_REMOTE_URL",
@@ -97,12 +101,14 @@ impl SyncConfig {
             pairs
                 .into_iter()
                 .filter_map(|(key, value)| value.map(|value| (key, value))),
+            fallback_node_id,
         )
     }
 
     /// Pure environment parsing (exposed for tests without touching process
     /// env). Returns `None` when no remote URL is configured.
-    fn from_env_map<I>(env: I) -> Option<Self>
+    /// `fallback_node_id` is used when `CONTINUUM_SYNC_NODE_ID` is not set.
+    fn from_env_map<I>(env: I, fallback_node_id: Option<Uuid>) -> Option<Self>
     where
         I: IntoIterator<Item = (&'static str, String)>,
     {
@@ -130,7 +136,7 @@ impl SyncConfig {
         }
 
         let remote_url = remote_url?;
-        let mut config = Self::new(remote_url);
+        let mut config = Self::new(remote_url, fallback_node_id);
         if let Some(node) = node_id {
             if let Ok(id) = Uuid::parse_str(&node) {
                 config.node_id = id;
@@ -299,9 +305,9 @@ mod tests {
 
     #[test]
     fn config_defaults() {
-        let config = SyncConfig::new("http://remote:8080");
+        let config = SyncConfig::new("http://remote:8080", None);
         assert_eq!(config.remote_url, "http://remote:8080");
-        assert_eq!(config.node_id.to_string(), LOCAL_NODE_ID);
+        assert_eq!(config.node_id.to_string(), DEFAULT_NODE_ID);
         assert_eq!(config.workspace_id, None);
         assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.batch_size, 50);
@@ -311,26 +317,46 @@ mod tests {
     }
 
     #[test]
+    fn config_defaults_uses_explicit_node_id() {
+        let node_id = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+        let config = SyncConfig::new("http://remote:8080", Some(node_id));
+        assert_eq!(config.node_id, node_id);
+    }
+
+    #[test]
+    fn config_defaults_uses_legacy_node_id_when_none() {
+        let config = SyncConfig::new("http://remote:8080", None);
+        assert_eq!(
+            config.node_id.to_string(),
+            DEFAULT_NODE_ID,
+            "no node id falls back to the legacy shared identity"
+        );
+    }
+
+    #[test]
     fn config_from_env_parses_overrides() {
-        let config = SyncConfig::from_env_map([
-            (
-                "CONTINUUM_SYNC_REMOTE_URL",
-                "http://remote:8080".to_string(),
-            ),
-            (
-                "CONTINUUM_SYNC_NODE_ID",
-                "55555555-5555-4555-8555-555555555555".to_string(),
-            ),
-            (
-                "CONTINUUM_SYNC_WORKSPACE_ID",
-                "66666666-6666-4666-8666-666666666666".to_string(),
-            ),
-            ("CONTINUUM_SYNC_POLL_INTERVAL_SECS", "2".to_string()),
-            ("CONTINUUM_SYNC_BATCH_SIZE", "7".to_string()),
-            ("CONTINUUM_SYNC_CLAIM_TTL_SECS", "60".to_string()),
-            ("CONTINUUM_SYNC_MAX_ATTEMPTS", "3".to_string()),
-            ("CONTINUUM_SYNC_AUTH_TOKEN", "tok".to_string()),
-        ])
+        let config = SyncConfig::from_env_map(
+            [
+                (
+                    "CONTINUUM_SYNC_REMOTE_URL",
+                    "http://remote:8080".to_string(),
+                ),
+                (
+                    "CONTINUUM_SYNC_NODE_ID",
+                    "55555555-5555-4555-8555-555555555555".to_string(),
+                ),
+                (
+                    "CONTINUUM_SYNC_WORKSPACE_ID",
+                    "66666666-6666-4666-8666-666666666666".to_string(),
+                ),
+                ("CONTINUUM_SYNC_POLL_INTERVAL_SECS", "2".to_string()),
+                ("CONTINUUM_SYNC_BATCH_SIZE", "7".to_string()),
+                ("CONTINUUM_SYNC_CLAIM_TTL_SECS", "60".to_string()),
+                ("CONTINUUM_SYNC_MAX_ATTEMPTS", "3".to_string()),
+                ("CONTINUUM_SYNC_AUTH_TOKEN", "tok".to_string()),
+            ],
+            None,
+        )
         .unwrap();
         assert_eq!(config.remote_url, "http://remote:8080");
         assert_eq!(
@@ -354,7 +380,8 @@ mod tests {
     #[test]
     fn config_disabled_without_remote_url() {
         assert!(
-            SyncConfig::from_env_map([("CONTINUUM_SYNC_BATCH_SIZE", "7".to_string())]).is_none()
+            SyncConfig::from_env_map([("CONTINUUM_SYNC_BATCH_SIZE", "7".to_string())], None)
+                .is_none()
         );
     }
 

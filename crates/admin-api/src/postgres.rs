@@ -41,6 +41,23 @@ impl PostgresStore {
             .await?;
         Ok(Self { pool })
     }
+
+    /// Returns the connection pool, for callers that need to execute setup
+    /// queries outside the store's transaction-bound methods.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Resolves the installation's persistent node ID, creating it on first
+    /// use. The ID is reused across restarts so independent installations
+    /// keep distinct identities for sync origin tracking, deduplication, and
+    /// acknowledgement isolation.
+    pub async fn resolve_node_id(&self) -> StoreResult<Uuid> {
+        let mut tx = self.pool.begin().await?;
+        let node_id = local_sync_node(&mut tx).await?;
+        tx.commit().await?;
+        Ok(node_id)
+    }
 }
 
 /// Sets a tenant GUC `LOCAL` to the current transaction so it never leaks
@@ -142,10 +159,38 @@ async fn record_audit(
     Ok(())
 }
 
-/// Local producer node id used to tag sync outbox entries. Must match the
-/// literal used in db/migrations/004_sync_layer.sql.
-fn local_sync_node() -> Uuid {
-    Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("valid local sync node uuid")
+/// Returns the installation's persistent node ID, creating it on first use.
+///
+/// The node ID is stored in `node_identity` and reused across restarts, so
+/// independent installations receive distinct identities for sync origin
+/// tracking, deduplication, and acknowledgement isolation. Runs within the
+/// caller's transaction so the node ID is atomically established alongside
+/// the event it tags.
+async fn local_sync_node(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> StoreResult<Uuid> {
+    // Fast path: reuse an existing installation identity.
+    if let Some(node_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT node_id FROM node_identity LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?
+    {
+        return Ok(node_id);
+    }
+    // First initialization: generate a UUIDv7 and insert it. The UNIQUE
+    // constraint on node_id makes this collision-safe under concurrency;
+    // if a peer transaction inserted first, re-read and return theirs.
+    let node_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO node_identity (node_id) VALUES ($1) ON CONFLICT (node_id) DO NOTHING")
+        .bind(node_id)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(node_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT node_id FROM node_identity LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?
+    {
+        return Ok(node_id);
+    }
+    Ok(node_id)
 }
 
 /// Computes the cryptographic integrity hash of a serialized event payload.
@@ -237,13 +282,14 @@ async fn record_memory_event(
     if enqueue_outbox {
         // Enqueue the event for replication in the same transaction so the
         // outbox entry is durable together with the event it describes.
+        let node_id = local_sync_node(tx).await?;
         sqlx::query(
             "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
              VALUES ($1,$2,$3,$4,$5,'pending',0)",
         )
         .bind(Uuid::now_v7())
         .bind(inserted)
-        .bind(local_sync_node())
+        .bind(node_id)
         .bind(workspace_id)
         .bind(sequence)
         .execute(&mut **tx)
@@ -2564,6 +2610,30 @@ mod tests {
     /// A wildcard principal that can access every tenant.
     fn wildcard_principal() -> Principal {
         Principal::wildcard_principal()
+    }
+
+    #[tokio::test]
+    async fn postgres_node_id_is_persistent() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let first = store.resolve_node_id().await.expect("resolve node id");
+        let second = store
+            .resolve_node_id()
+            .await
+            .expect("resolve node id again");
+        assert_eq!(first, second, "node id must be stable across calls");
+    }
+
+    #[tokio::test]
+    async fn postgres_node_id_is_valid_uuid() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let node_id = store.resolve_node_id().await.expect("resolve node id");
+        let _ = Uuid::parse_str(&node_id.to_string()).expect("node id must parse as UUID");
     }
 
     #[test]

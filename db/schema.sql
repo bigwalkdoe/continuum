@@ -301,6 +301,16 @@ CREATE TABLE sync_cursors (
     PRIMARY KEY(node_id, workspace_id)
 );
 
+-- Persistent node identity for this installation. Used to tag sync outbox
+-- entries and track sync acknowledgements across restarts. Generated once on
+-- first initialization and reused thereafter; independent installations
+-- receive distinct IDs so origin attribution and dedup remain correct.
+CREATE TABLE node_identity (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    node_id UUID NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE audit_logs (
     id UUID PRIMARY KEY,
     workspace_id UUID NOT NULL REFERENCES workspaces(id),
