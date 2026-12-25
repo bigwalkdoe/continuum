@@ -678,6 +678,24 @@ fn evidence_from_event(payload: &Value) -> Option<MemoryEvidenceRow> {
     })
 }
 
+fn relation_from_event(payload: &Value) -> Option<MemoryRelation> {
+    let id = payload.get("relation_id")?.as_str()?.parse().ok()?;
+    let workspace_id = payload.get("workspace_id")?.as_str()?.parse().ok()?;
+    let source_memory_id = payload.get("source_memory_id")?.as_str()?.parse().ok()?;
+    let target_memory_id = payload.get("target_memory_id")?.as_str()?.parse().ok()?;
+    let relation_type =
+        continuum_core::RelationType::parse(payload.get("relation_type")?.as_str()?)?;
+    let confidence = payload.get("confidence").and_then(|v| v.as_f64());
+    Some(MemoryRelation {
+        id,
+        workspace_id,
+        source_memory_id,
+        target_memory_id,
+        relation_type,
+        confidence,
+    })
+}
+
 fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
     let id = payload.get("memory_id")?.as_str()?.parse().ok()?;
     let memory_type = payload
@@ -1659,6 +1677,10 @@ impl AdminStore for InMemoryStore {
             } else if event.event_type == "memory_evidence.created" {
                 if let Some(evidence) = evidence_from_event(&event.payload) {
                     state.evidence.entry(evidence.id).or_insert(evidence);
+                }
+            } else if event.event_type == "relation.created" {
+                if let Some(relation) = relation_from_event(&event.payload) {
+                    state.relations.entry(relation.id).or_insert(relation);
                 }
             }
         }

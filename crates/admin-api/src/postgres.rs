@@ -194,6 +194,58 @@ async fn project_evidence_from_event(
     Ok(())
 }
 
+async fn project_relation_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(relation_id) = payload
+        .get("relation_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(source_memory_id) = payload
+        .get("source_memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(target_memory_id) = payload
+        .get("target_memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let relation_type = payload
+        .get("relation_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("related_to")
+        .to_string();
+    let confidence = payload.get("confidence").and_then(|v| v.as_f64());
+    sqlx::query(
+        "INSERT INTO memory_relations (id, workspace_id, source_memory_id, target_memory_id, relation_type, confidence)          VALUES ($1,$2,$3,$4,$5,$6::float8::numeric) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(relation_id)
+    .bind(workspace_id)
+    .bind(source_memory_id)
+    .bind(target_memory_id)
+    .bind(&relation_type)
+    .bind(confidence)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
         StoreError::Database(error.to_string())
@@ -1788,7 +1840,7 @@ impl AdminStore for PostgresStore {
                 relation_type,
                 confidence,
             )) => {
-                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type}), None, true).await?;
+                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "workspace_id": workspace_id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type, "confidence": confidence}), None, true).await?;
                 record_audit(
                     &mut tx,
                     workspace_id,
@@ -2885,6 +2937,8 @@ impl AdminStore for PostgresStore {
                     project_memory_from_event(&mut tx, &event.payload).await?;
                 } else if event.event_type == "memory_evidence.created" {
                     project_evidence_from_event(&mut tx, &event.payload).await?;
+                } else if event.event_type == "relation.created" {
+                    project_relation_from_event(&mut tx, &event.payload).await?;
                 }
             } else {
                 skipped += 1;
