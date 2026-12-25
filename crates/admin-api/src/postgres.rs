@@ -873,6 +873,27 @@ impl AdminStore for PostgresStore {
         row: WorkspaceRow,
     ) -> StoreResult<WorkspaceRow> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // The creating token is granted this workspace after insert, so
+        // include its id in the tenant scope for this transaction. Otherwise
+        // the new row's id is not in app.workspace_ids and RLS rejects the
+        // insert (and the workspace.created event that references it).
+        if !principal.all_workspaces() {
+            let mut ws_ids: Vec<Uuid> = principal.workspace_ids().iter().copied().collect();
+            if !ws_ids.contains(&row.id) {
+                ws_ids.push(row.id);
+                ws_ids.sort_unstable();
+                ws_ids.dedup();
+                let s = format!(
+                    "{{{}}}",
+                    ws_ids
+                        .iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                set_guc(&mut tx, "app.workspace_ids", Some(s)).await?;
+            }
+        }
         let result =
             sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
                 "INSERT INTO workspaces (id, organization_id, name, scope, created_at) \
@@ -4704,6 +4725,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn postgres_workspace_create_scoped_principal_succeeds() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        // A non-wildcard principal with no workspace scope can still create a
+        // personal workspace: the new workspace id is added to the tenant GUC
+        // for the creation transaction, otherwise RLS rejects the new row
+        // (its id is not yet in app.workspace_ids).
+        let principal = scoped_principal(None, None);
+        let row = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: format!("scoped-create-{}", Uuid::now_v7()),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        let inserted = store
+            .insert_workspace(&principal, row.clone())
+            .await
+            .expect("create should succeed for a scoped principal");
+        assert_eq!(inserted.id, row.id);
+        assert_eq!(inserted.name, row.name);
     }
 
     #[tokio::test]
