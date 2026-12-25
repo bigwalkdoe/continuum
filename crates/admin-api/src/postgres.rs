@@ -2450,6 +2450,31 @@ impl AdminStore for PostgresStore {
         Ok(failed)
     }
 
+    async fn park_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+        max_attempts: i64,
+    ) -> StoreResult<u64> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let parked: u64 = if event_ids.is_empty() {
+            0
+        } else {
+            let r = sqlx::query(
+                "UPDATE sync_outbox
+                 SET sync_status = 'pending', locked_at = NULL, attempts = $2
+                 WHERE event_id = ANY($1)",
+            )
+            .bind(event_ids)
+            .bind(max_attempts)
+            .execute(&mut *tx)
+            .await?;
+            r.rows_affected()
+        };
+        tx.commit().await?;
+        Ok(parked)
+    }
+
     async fn reclaim_stale_sync_outbox(
         &self,
         principal: &Principal,

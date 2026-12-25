@@ -115,11 +115,17 @@ async fn main() -> anyhow::Result<()> {
     // consumer so outbox rows and cursors carry the correct origin identity.
     let node_id = store.resolve_node_id().await?;
 
+    let sync_auth_token = std::env::var("CONTINUUM_SYNC_AUTH_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+
     if let Some(config) = sync_consumer::SyncConfig::from_env(Some(node_id)) {
         tracing::info!(remote_url = %config.remote_url, node_id = %config.node_id, "sync consumer enabled");
         let consumer_store: std::sync::Arc<dyn continuum_admin_api::store::AdminStore> =
             store.clone();
         tokio::spawn(sync_consumer::run(consumer_store, config));
+    } else if sync_auth_token.is_some() {
+        tracing::warn!("CONTINUUM_SYNC_AUTH_TOKEN set without CONTINUUM_SYNC_REMOTE_URL; sync consumer disabled");
     } else {
         tracing::info!("sync consumer disabled (local-only)");
     }

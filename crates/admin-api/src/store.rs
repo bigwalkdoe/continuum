@@ -287,6 +287,16 @@ pub trait AdminStore: Send + Sync {
     /// retry on the next poll cycle.
     async fn fail_sync_outbox(&self, principal: &Principal, event_ids: &[Uuid])
         -> StoreResult<u64>;
+    /// Park claimed rows permanently: set `attempts` to `max_attempts` so the
+    /// claim loop never re-claims them. Used for unrecoverable remote errors
+    /// (permanent auth/TLS failures) so they don't poison the queue with
+    /// endless retries.
+    async fn park_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+        max_attempts: i64,
+    ) -> StoreResult<u64>;
     /// Return `sending` rows whose lock is older than `older_than_secs` back
     /// to `pending` (reclaim after a consumer crash).
     async fn reclaim_stale_sync_outbox(
@@ -1248,6 +1258,23 @@ impl AdminStore for InMemoryStore {
             }
         }
         Ok(failed)
+    }
+
+    async fn park_sync_outbox(
+        &self,
+        _principal: &Principal,
+        event_ids: &[Uuid],
+        max_attempts: i64,
+    ) -> StoreResult<u64> {
+        let mut state = self.inner.write().await;
+        let mut parked: u64 = 0;
+        for id in event_ids {
+            if let Some(row) = state.sync_outbox.get_mut(id) {
+                row.attempts = max_attempts;
+                parked += 1;
+            }
+        }
+        Ok(parked)
     }
 
     async fn reclaim_stale_sync_outbox(

@@ -20,6 +20,16 @@ use uuid::Uuid;
 /// Producer node id stamped on locally created outbox rows.
 pub const DEFAULT_NODE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
+/// Splits a remote URL into `(scheme, host)`. Returns `( "", "" )` when the
+/// URL is malformed.
+fn parse_remote_url(url: &str) -> (&str, &str) {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    let scheme = url.split_once("://").map(|(s, _)| s).unwrap_or("");
+    (scheme, host)
+}
+
 /// Configuration for the replication consumer. All fields have defaults; the
 /// consumer is enabled by setting `remote_url`.
 #[derive(Debug, Clone)]
@@ -35,15 +45,19 @@ pub struct SyncConfig {
     /// Rows at or beyond this many failed attempts are parked (never
     /// re-claimed) so a persistently failing remote cannot poison the queue.
     pub max_attempts: i64,
-    /// Bearer token presented to the remote `/sync/ingest` endpoint.
-    pub auth_token: Option<String>,
+    /// Bearer token presented to the remote `/sync/ingest` endpoint. Required
+    /// for remote sync; missing credentials prevent the consumer from starting.
+    pub auth_token: String,
 }
 
 impl SyncConfig {
     /// Builds a config with production defaults; only `remote_url` is set by
-    /// the caller. When `node_id` is `None`, the legacy shared default node
-    /// identity is used.
-    pub fn new(remote_url: impl Into<String>, node_id: Option<Uuid>) -> Self {
+    /// the caller. `auth_token` is required for remote sync.
+    pub fn new(
+        remote_url: impl Into<String>,
+        node_id: Option<Uuid>,
+        auth_token: impl Into<String>,
+    ) -> Self {
         let node_id =
             node_id.unwrap_or_else(|| Uuid::parse_str(DEFAULT_NODE_ID).expect("valid node uuid"));
         Self {
@@ -54,7 +68,7 @@ impl SyncConfig {
             batch_size: 50,
             claim_ttl_secs: 300,
             max_attempts: 10,
-            auth_token: None,
+            auth_token: auth_token.into(),
         }
     }
 
@@ -136,7 +150,29 @@ impl SyncConfig {
         }
 
         let remote_url = remote_url?;
-        let mut config = Self::new(remote_url, fallback_node_id);
+        // Remote sync requires credentials and (except for explicit local
+        // loopback development) HTTPS.
+        let auth_token = match auth_token {
+            Some(t) if !t.is_empty() => t,
+            _ => {
+                tracing::warn!(
+                    "remote sync configured without CONTINUUM_SYNC_AUTH_TOKEN; refusing to start"
+                );
+                return None;
+            }
+        };
+        let (scheme, host) = parse_remote_url(&remote_url);
+        let is_https = scheme == "https";
+        let is_loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
+        if !is_https && !is_loopback {
+            tracing::warn!(
+                remote_url = %remote_url,
+                "remote sync over plain HTTP to a non-loopback host is refused; use HTTPS or a loopback address"
+            );
+            return None;
+        }
+
+        let mut config = Self::new(remote_url, fallback_node_id, auth_token);
         if let Some(node) = node_id {
             if let Ok(id) = Uuid::parse_str(&node) {
                 config.node_id = id;
@@ -161,7 +197,6 @@ impl SyncConfig {
         if let Some(max) = max_attempts {
             config.max_attempts = max.max(1);
         }
-        config.auth_token = auth_token;
         Some(config)
     }
 }
@@ -225,9 +260,7 @@ async fn ship_once(
             "workspace_id": workspace_id,
             "events": events,
         }));
-        if let Some(token) = &config.auth_token {
-            request = request.bearer_auth(token);
-        }
+        request = request.bearer_auth(&config.auth_token);
         let ids: Vec<Uuid> = rows.iter().map(|row| row.event_id).collect();
         match request.send().await {
             Ok(response) if response.status().is_success() => {
@@ -244,15 +277,31 @@ async fn ship_once(
             }
             Ok(response) => {
                 let status = response.status();
-                store.fail_sync_outbox(&principal, &ids).await?;
-                tracing::warn!(
-                    %status,
-                    %workspace_id,
-                    count = rows.len(),
-                    "sync ship rejected; will retry"
-                );
+                if status == 401 || status == 403 {
+                    // Permanent auth failure: park rows so they are never
+                    // re-claimed, and log distinctly from transient errors.
+                    store
+                        .park_sync_outbox(&principal, &ids, config.max_attempts)
+                        .await?;
+                    tracing::error!(
+                        %status,
+                        %workspace_id,
+                        count = rows.len(),
+                        "sync rejected with permanent auth failure; events parked"
+                    );
+                } else {
+                    // Transient delivery failure: increment attempts for retry.
+                    store.fail_sync_outbox(&principal, &ids).await?;
+                    tracing::warn!(
+                        %status,
+                        %workspace_id,
+                        count = rows.len(),
+                        "sync ship rejected; will retry"
+                    );
+                }
             }
             Err(err) => {
+                // Transient transport failure: increment attempts for retry.
                 store.fail_sync_outbox(&principal, &ids).await?;
                 tracing::warn!(error = %err, %workspace_id, count = rows.len(), "sync ship failed; will retry");
             }
@@ -305,7 +354,7 @@ mod tests {
 
     #[test]
     fn config_defaults() {
-        let config = SyncConfig::new("http://remote:8080", None);
+        let config = SyncConfig::new("http://remote:8080", None, "test-token");
         assert_eq!(config.remote_url, "http://remote:8080");
         assert_eq!(config.node_id.to_string(), DEFAULT_NODE_ID);
         assert_eq!(config.workspace_id, None);
@@ -313,24 +362,75 @@ mod tests {
         assert_eq!(config.batch_size, 50);
         assert_eq!(config.claim_ttl_secs, 300);
         assert_eq!(config.max_attempts, 10);
-        assert_eq!(config.auth_token, None);
+        assert_eq!(config.auth_token, "test-token");
     }
 
     #[test]
     fn config_defaults_uses_explicit_node_id() {
         let node_id = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
-        let config = SyncConfig::new("http://remote:8080", Some(node_id));
+        let config = SyncConfig::new("http://remote:8080", Some(node_id), "test-token");
         assert_eq!(config.node_id, node_id);
+        assert_eq!(config.auth_token, "test-token");
     }
 
     #[test]
     fn config_defaults_uses_legacy_node_id_when_none() {
-        let config = SyncConfig::new("http://remote:8080", None);
+        let config = SyncConfig::new("http://remote:8080", None, "test-token");
         assert_eq!(
             config.node_id.to_string(),
             DEFAULT_NODE_ID,
             "no node id falls back to the legacy shared identity"
         );
+        assert_eq!(config.auth_token, "test-token");
+    }
+
+    #[test]
+    fn config_from_env_requires_auth_token() {
+        assert!(
+            SyncConfig::from_env_map(
+                [(
+                    "CONTINUUM_SYNC_REMOTE_URL",
+                    "https://remote:8080".to_string()
+                )],
+                None,
+            )
+            .is_none(),
+            "remote sync without auth token must not start"
+        );
+    }
+
+    #[test]
+    fn config_from_env_rejects_http_non_loopback() {
+        assert!(
+            SyncConfig::from_env_map(
+                [
+                    (
+                        "CONTINUUM_SYNC_REMOTE_URL",
+                        "http://192.168.1.10:8080".to_string()
+                    ),
+                    ("CONTINUUM_SYNC_AUTH_TOKEN", "tok".to_string()),
+                ],
+                None,
+            )
+            .is_none(),
+            "plain HTTP to a non-loopback host must be refused"
+        );
+    }
+
+    #[test]
+    fn config_from_env_allows_http_loopback() {
+        let config = SyncConfig::from_env_map(
+            [
+                (
+                    "CONTINUUM_SYNC_REMOTE_URL",
+                    "http://127.0.0.1:8080".to_string(),
+                ),
+                ("CONTINUUM_SYNC_AUTH_TOKEN", "tok".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.auth_token, "tok");
     }
 
     #[test]
@@ -339,7 +439,7 @@ mod tests {
             [
                 (
                     "CONTINUUM_SYNC_REMOTE_URL",
-                    "http://remote:8080".to_string(),
+                    "https://remote:8080".to_string(),
                 ),
                 (
                     "CONTINUUM_SYNC_NODE_ID",
@@ -358,7 +458,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(config.remote_url, "http://remote:8080");
+        assert_eq!(config.remote_url, "https://remote:8080");
         assert_eq!(
             config.node_id.to_string(),
             "55555555-5555-4555-8555-555555555555"
@@ -374,7 +474,7 @@ mod tests {
         assert_eq!(config.batch_size, 7);
         assert_eq!(config.claim_ttl_secs, 60);
         assert_eq!(config.max_attempts, 3);
-        assert_eq!(config.auth_token.as_deref(), Some("tok"));
+        assert_eq!(config.auth_token, "tok");
     }
 
     #[test]
