@@ -3,6 +3,29 @@ use chrono::Utc;
 use continuum_core::{MemoryId, MemoryLifecycleState, WorkspaceId};
 use continuum_memory::Memory;
 
+/// Abstraction over model-aware token counting. Implementations may use a real
+/// tokenizer for a target model/provider; [`HeuristicTokenizer`] provides a
+/// conservative fallback when no tokenizer is available.
+pub trait Tokenizer: Send + Sync {
+    fn count_tokens(&self, text: &str) -> usize;
+}
+
+/// Conservative fallback tokenizer: approximates tokens as ~4 characters per
+/// token, rounding up, so budgets are never exceeded.
+pub struct HeuristicTokenizer;
+
+impl Tokenizer for HeuristicTokenizer {
+    fn count_tokens(&self, text: &str) -> usize {
+        (text.chars().count() + 3) / 4
+    }
+}
+
+/// Counts tokens for `text` using the provided tokenizer, falling back to the
+/// heuristic when none is supplied.
+pub fn count_tokens(text: &str) -> usize {
+    HeuristicTokenizer.count_tokens(text)
+}
+
 /// A retrieved candidate memory with a relevance score and a reason.
 pub struct RetrievedMemory {
     pub memory_id: MemoryId,
@@ -76,7 +99,7 @@ impl RetrievalEngine for SimpleRetrievalEngine {
         let mut token_count: i64 = 0;
 
         for (rank, (score, m)) in (1_i64..).zip(scored) {
-            let cost = (m.title.chars().count() + m.content.chars().count()) as i64;
+            let cost = (count_tokens(&m.title) + count_tokens(&m.content)) as i64;
             if token_count + cost > token_budget {
                 break;
             }

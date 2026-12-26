@@ -2491,12 +2491,7 @@ async fn create_checkpoint(
             obj.insert("context_package_id".into(), serde_json::json!(cp));
         }
     }
-    let checksum = format!("{:016x}", {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        ps.to_string().hash(&mut h);
-        h.finish()
-    });
+    let checksum = format!("{:x}", sha2::Sha256::digest(ps.to_string().as_bytes()));
     let row = crate::store::CheckpointRow {
         id: Uuid::now_v7(),
         session_id,
