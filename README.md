@@ -277,7 +277,7 @@ Cursors never move backwards when acknowledged with a lower sequence. Delivery i
 
 ### MCP quickstart: a verified agent flow
 
-The MCP server is a stdio JSON-RPC 2.0 program that proxies 22 tools to the admin API across workspaces, memories, lifecycle transitions, evidence, verification, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
+The MCP server is a stdio JSON-RPC 2.0 program that proxies 23 tools to the admin API across workspaces, memories, lifecycle transitions, evidence, verification, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
 
 Start the admin API, then point an MCP client at the binary:
 
@@ -309,7 +309,7 @@ Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run
 
 # Setup: tools/list
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces, continuum_merge_memory, continuum_merge_workspace, continuum_premium_status, continuum_compile_context, continuum_create_relation, continuum_list_relations, continuum_delete_relation, continuum_start_session, continuum_end_session, continuum_create_checkpoint, continuum_latest_checkpoint, continuum_ingest_memory, continuum_sync_outbox, continuum_ack_sync]}}
+=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_add_memory_evidence, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces, continuum_merge_memory, continuum_merge_workspace, continuum_premium_status, continuum_compile_context, continuum_create_relation, continuum_list_relations, continuum_delete_relation, continuum_start_session, continuum_end_session, continuum_create_checkpoint, continuum_latest_checkpoint, continuum_ingest_memory, continuum_sync_outbox, continuum_ack_sync]}}
 
 # 1. create workspace   (capture <WORKSPACE_ID> from the returned text)
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"continuum_create_workspace","arguments":{"name":"ws1"}}}
