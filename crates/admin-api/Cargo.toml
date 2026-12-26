@@ -10,6 +10,7 @@ continuum-continuity = { path = "../continuity" }
 continuum-retrieval = { path = "../retrieval" }
 continuum-graph = { path = "../graph" }
 continuum-premium = { path = "../premium" }
+continuum-verification = { path = "../verification" }
 
 async-trait = "0.1"
 axum = { workspace = true }
@@ -20,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 chrono = { workspace = true }
+sha2 = "0.10"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

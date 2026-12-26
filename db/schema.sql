@@ -30,6 +30,16 @@ CREATE TABLE workspaces (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Data integrity: prevent duplicate workspaces. NULL organization_id is
+-- treated as a single "personal/no-org" bucket via a sentinel UUID so the
+-- same name+scope cannot be created twice without an organization.
+CREATE UNIQUE INDEX workspaces_org_name_scope_uidx
+ON workspaces (
+    COALESCE(organization_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    name,
+    scope
+);
+
 CREATE TABLE projects (
     id UUID PRIMARY KEY,
     workspace_id UUID NOT NULL REFERENCES workspaces(id),
@@ -131,6 +141,16 @@ ON memories(workspace_id, project_id, memory_type);
 
 CREATE INDEX memories_status_idx
 ON memories(workspace_id, lifecycle_status, verification_status);
+
+-- Data integrity: prevent duplicate memories.
+-- 1) Exact content dedupe: same workspace+type+title+content cannot be inserted twice.
+CREATE UNIQUE INDEX memories_exact_dedupe_uidx
+ON memories (workspace_id, memory_type, title, md5(content));
+
+-- 2) Semantic key dedupe: when subject_key+predicate are present, they must be unique per workspace.
+CREATE UNIQUE INDEX memories_subject_predicate_uidx
+ON memories (workspace_id, subject_key, predicate)
+WHERE subject_key IS NOT NULL AND predicate IS NOT NULL;
 
 -- Memory versions
 CREATE TABLE memory_versions (
@@ -301,6 +321,16 @@ CREATE TABLE sync_cursors (
     PRIMARY KEY(node_id, workspace_id)
 );
 
+-- Persistent node identity for this installation. Used to tag sync outbox
+-- entries and track sync acknowledgements across restarts. Generated once on
+-- first initialization and reused thereafter; independent installations
+-- receive distinct IDs so origin attribution and dedup remain correct.
+CREATE TABLE node_identity (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    node_id UUID NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE audit_logs (
     id UUID PRIMARY KEY,
     workspace_id UUID NOT NULL REFERENCES workspaces(id),
@@ -333,10 +363,14 @@ BEFORE UPDATE OR DELETE ON memory_events
 FOR EACH ROW EXECUTE FUNCTION memory_events_protect();
 
 -- Application role (used by the admin API). NOBYPASSRLS ensures RLS applies.
+-- The role is created without a password; the deployment operator must set
+-- one (e.g. ALTER ROLE continuum_app WITH PASSWORD '<strong secret>') before
+-- the API connects, so a clean deployment never starts with a repository-
+-- default credential.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'continuum_app') THEN
-        CREATE ROLE continuum_app LOGIN PASSWORD 'continuum_app' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+        CREATE ROLE continuum_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
     END IF;
 END
 $$;
