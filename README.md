@@ -72,6 +72,7 @@ cargo build --workspace
 The admin API persists to PostgreSQL, so start the database first:
 
 ```bash
+export CONTINUUM_POSTGRES_PASSWORD='<strong secret>'
 docker compose up -d --wait postgres
 ```
 
