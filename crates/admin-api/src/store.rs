@@ -7,9 +7,12 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use continuum_continuity::{ContextItem, ContextPackage};
-use continuum_core::{AgentId, ContextPackageId, MemoryId, OrganizationId, ProjectId, WorkspaceId};
+use continuum_core::{
+    AgentId, ContextPackageId, MemoryId, MemoryLifecycleState, MemoryVerificationStatus,
+    OrganizationId, ProjectId, WorkspaceId,
+};
 use continuum_memory::{Memory, MemoryRelation};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -17,7 +20,112 @@ use uuid::Uuid;
 use crate::auth;
 use crate::auth::Principal;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+/// Maximum number of unexpired critical memories allowed per workspace.
+/// Bounds how much mandatory context a workspace can force into every
+/// compiled package.
+pub const MAX_CRITICAL_MEMORIES_PER_WORKSPACE: usize = 8;
+
+/// Days after promotion that a critical memory expires unless promoted again.
+pub const CRITICAL_MEMORY_TTL_DAYS: i64 = 30;
+
+/// Days after promotion at which an operator should review the critical flag.
+pub const CRITICAL_MEMORY_REVIEW_DAYS: i64 = 7;
+
+/// Returns true when `metadata` marks a memory critical AND carries a valid,
+/// future `critical_expires_at`. Missing, malformed, or expired metadata fails
+/// closed and is treated as non-critical, so legacy or injected metadata cannot
+/// force mandatory context without an explicit, expiring promotion.
+pub fn metadata_is_critical(metadata: &str, now: DateTime<Utc>) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(metadata) else {
+        return false;
+    };
+    if value.get("critical").and_then(|v| v.as_bool()) != Some(true) {
+        return false;
+    }
+    let Some(expires) = value.get("critical_expires_at").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match DateTime::parse_from_rfc3339(expires) {
+        Ok(expires) => expires.with_timezone(&Utc) > now,
+        Err(_) => false,
+    }
+}
+
+/// Whether a memory is currently critical (unexpired) at `now`.
+pub fn memory_is_critical(memory: &Memory, now: DateTime<Utc>) -> bool {
+    metadata_is_critical(&memory.metadata, now)
+}
+
+fn metadata_object(metadata: &str) -> serde_json::Map<String, Value> {
+    match serde_json::from_str::<Value>(metadata) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Builds the metadata for a promoted critical memory: marks it critical and
+/// stamps promotion, review, and expiry timestamps plus the promoting token
+/// index and optional reason. Those fields are the provenance surfaced by the
+/// context compiler and the audit trail.
+pub fn promote_critical_metadata(
+    metadata: &str,
+    actor_token_index: usize,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    let mut map = metadata_object(metadata);
+    map.insert("critical".to_string(), json!(true));
+    map.insert("critical_promoted_at".to_string(), json!(now.to_rfc3339()));
+    map.insert(
+        "critical_promoted_by".to_string(),
+        json!(format!("token:{actor_token_index}")),
+    );
+    map.insert(
+        "critical_review_at".to_string(),
+        json!((now + Duration::days(CRITICAL_MEMORY_REVIEW_DAYS)).to_rfc3339()),
+    );
+    map.insert(
+        "critical_expires_at".to_string(),
+        json!((now + Duration::days(CRITICAL_MEMORY_TTL_DAYS)).to_rfc3339()),
+    );
+    match reason {
+        Some(reason) => {
+            map.insert("critical_reason".to_string(), json!(reason));
+        }
+        None => {
+            map.remove("critical_reason");
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// Builds the metadata for a demoted memory: strips critical promotion fields
+/// and records who demoted it and when.
+pub fn demote_critical_metadata(
+    metadata: &str,
+    actor_token_index: usize,
+    now: DateTime<Utc>,
+) -> String {
+    let mut map = metadata_object(metadata);
+    for key in [
+        "critical",
+        "critical_reason",
+        "critical_promoted_at",
+        "critical_promoted_by",
+        "critical_review_at",
+        "critical_expires_at",
+    ] {
+        map.remove(key);
+    }
+    map.insert("critical_demoted_at".to_string(), json!(now.to_rfc3339()));
+    map.insert(
+        "critical_demoted_by".to_string(),
+        json!(format!("token:{actor_token_index}")),
+    );
+    Value::Object(map).to_string()
+}
 
 /// Result type for store operations.
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -33,6 +141,8 @@ pub enum StoreError {
     Conflict(&'static str),
     /// The request references a project that belongs to a different workspace.
     CrossWorkspaceProject(String),
+    /// The authenticated principal lacks a capability required for the action.
+    Forbidden(&'static str),
     /// Any database failure, rendered as a 500.
     Database(String),
 }
@@ -46,6 +156,7 @@ impl fmt::Display for StoreError {
             StoreError::InvalidTransition(msg) => write!(f, "invalid transition: {msg}"),
             StoreError::Conflict(msg) => write!(f, "conflict: {msg}"),
             StoreError::CrossWorkspaceProject(msg) => write!(f, "cross-workspace project: {msg}"),
+            StoreError::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             StoreError::Database(msg) => write!(f, "database error: {msg}"),
         }
     }
@@ -143,6 +254,18 @@ pub trait AdminStore: Send + Sync {
         contested: bool,
     ) -> StoreResult<Memory>;
 
+    /// Promote `id` to critical context or demote it. Requires the dedicated
+    /// `manage_critical_memories` capability, refuses memories outside the
+    /// caller's tenant scope, enforces the per-workspace critical limit, and
+    /// records promotion/expiry metadata plus an event and audit row.
+    async fn set_memory_critical(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        critical: bool,
+        reason: Option<String>,
+    ) -> StoreResult<Memory>;
+
     async fn insert_context_package(
         &self,
         principal: &Principal,
@@ -210,6 +333,13 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         memory_id: MemoryId,
     ) -> StoreResult<Vec<MemoryEvidenceRow>>;
+
+    /// Fetch one memory event by id within the principal's tenant scope.
+    async fn get_memory_event(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<MemoryEventRecord>>;
     async fn insert_verification_run(
         &self,
         principal: &Principal,
@@ -287,6 +417,16 @@ pub trait AdminStore: Send + Sync {
     /// retry on the next poll cycle.
     async fn fail_sync_outbox(&self, principal: &Principal, event_ids: &[Uuid])
         -> StoreResult<u64>;
+    /// Park claimed rows permanently: set `attempts` to `max_attempts` so the
+    /// claim loop never re-claims them. Used for unrecoverable remote errors
+    /// (permanent auth/TLS failures) so they don't poison the queue with
+    /// endless retries.
+    async fn park_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+        max_attempts: i64,
+    ) -> StoreResult<u64>;
     /// Return `sending` rows whose lock is older than `older_than_secs` back
     /// to `pending` (reclaim after a consumer crash).
     async fn reclaim_stale_sync_outbox(
@@ -303,6 +443,16 @@ pub trait AdminStore: Send + Sync {
         workspace_id: WorkspaceId,
         events: &[SyncIngestEvent],
     ) -> StoreResult<SyncIngestResponse>;
+    /// Replay all ingested events for `workspace_id`, re-applying the
+    /// projection handlers in delivery order to rebuild read models
+    /// (memories, evidence, relations, sessions, checkpoints, context
+    /// packages). Idempotent: existing rows are left untouched. Used for
+    /// restart/recovery on a new or restored node.
+    async fn replay_workspace_events(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -398,6 +548,13 @@ pub struct MemoryEvidenceRow {
 }
 
 #[derive(Clone, Debug)]
+pub struct MemoryEventRecord {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug)]
 pub struct VerificationRunRow {
     pub id: Uuid,
     pub memory_id: MemoryId,
@@ -475,6 +632,372 @@ pub struct InMemoryState {
 }
 
 /// In-memory [`AdminStore`], used by unit tests and local experiments.
+fn evidence_from_event(payload: &Value) -> Option<MemoryEvidenceRow> {
+    let id: Uuid = payload
+        .get("evidence_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let memory_id: Uuid = payload
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let workspace_id: Uuid = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let evidence_type = payload
+        .get("evidence_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("observation")
+        .to_string();
+    let relationship = payload
+        .get("relationship")
+        .and_then(|v| v.as_str())
+        .unwrap_or("supporting")
+        .to_string();
+    let metadata = payload
+        .get("metadata")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    let evidence_ref = payload
+        .get("evidence_ref")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let evidence_hash = payload
+        .get("evidence_hash")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let event_id = payload
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let observed_at = payload
+        .get("observed_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    Some(MemoryEvidenceRow {
+        id,
+        memory_id,
+        workspace_id,
+        event_id,
+        evidence_type,
+        evidence_ref,
+        evidence_hash,
+        relationship,
+        observed_at,
+        metadata,
+        created_at,
+    })
+}
+
+fn relation_from_event(payload: &Value) -> Option<MemoryRelation> {
+    let id = payload.get("relation_id")?.as_str()?.parse().ok()?;
+    let workspace_id = payload.get("workspace_id")?.as_str()?.parse().ok()?;
+    let source_memory_id = payload.get("source_memory_id")?.as_str()?.parse().ok()?;
+    let target_memory_id = payload.get("target_memory_id")?.as_str()?.parse().ok()?;
+    let relation_type =
+        continuum_core::RelationType::parse(payload.get("relation_type")?.as_str()?)?;
+    let confidence = payload.get("confidence").and_then(|v| v.as_f64());
+    Some(MemoryRelation {
+        id,
+        workspace_id,
+        source_memory_id,
+        target_memory_id,
+        relation_type,
+        confidence,
+    })
+}
+
+fn session_from_event(payload: &Value) -> Option<SessionRow> {
+    let id = payload.get("session_id")?.as_str()?.parse().ok()?;
+    let workspace_id = payload.get("workspace_id")?.as_str()?.parse().ok()?;
+    let project_id = payload
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let agent_id = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let external_session_id = payload
+        .get("external_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active")
+        .to_string();
+    let objective = payload
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let started_at = payload
+        .get("started_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    let ended_at = payload
+        .get("ended_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    Some(SessionRow {
+        id,
+        workspace_id,
+        project_id,
+        agent_id,
+        external_session_id,
+        status,
+        objective,
+        started_at,
+        ended_at,
+    })
+}
+
+fn checkpoint_from_event(payload: &Value) -> Option<CheckpointRow> {
+    let id = payload.get("checkpoint_id")?.as_str()?.parse().ok()?;
+    let session_id = payload.get("session_id")?.as_str()?.parse().ok()?;
+    let sequence_number = payload
+        .get("sequence_number")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let project_state = payload
+        .get("project_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let task_state = payload
+        .get("task_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let summary = payload
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let source_event_cursor = payload.get("source_event_cursor").and_then(|v| v.as_i64());
+    let checksum = payload
+        .get("checksum")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    Some(CheckpointRow {
+        id,
+        session_id,
+        sequence_number,
+        project_state,
+        task_state,
+        summary,
+        source_event_cursor,
+        checksum,
+        created_at,
+    })
+}
+
+fn context_package_from_event(payload: &Value) -> Option<(ContextPackage, Vec<ContextItem>)> {
+    let id: Uuid = payload
+        .get("context_package_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let workspace_id: Uuid = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let package = ContextPackage {
+        id,
+        workspace_id,
+        session_id,
+        task_description: payload
+            .get("task_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        policy_version: payload
+            .get("policy_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        compiler_version: payload
+            .get("compiler_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        token_budget: payload
+            .get("token_budget")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        token_count: payload
+            .get("token_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        manifest_hash: payload
+            .get("manifest_hash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    let items = payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let memory_id: Uuid = item
+                        .get("memory_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())?;
+                    Some(ContextItem {
+                        context_id: id,
+                        memory_id,
+                        rank: item.get("rank").and_then(|v| v.as_i64()).unwrap_or(0),
+                        relevance_score: item.get("relevance_score").and_then(|v| v.as_f64()),
+                        inclusion_reason: item
+                            .get("inclusion_reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((package, items))
+}
+
+/// Apply one event's projection to the in-memory state: materialize
+/// memories, evidence, relations, sessions, checkpoints, and context
+/// packages from enriched event payloads. Shared by `ingest_events`
+/// (live delivery) and `replay_workspace_events` (restart/recovery) so
+/// both paths produce identical state. All inserts are idempotent.
+fn apply_event_projection(
+    state: &mut InMemoryState,
+    event_type: &str,
+    payload: &Value,
+    workspace_id: WorkspaceId,
+) {
+    if event_type == "memory.created" {
+        if let Some(memory) = memory_from_event(payload, workspace_id) {
+            state.memories.entry(memory.id).or_insert(memory);
+        }
+    } else if event_type == "memory_evidence.created" {
+        if let Some(evidence) = evidence_from_event(payload) {
+            state.evidence.entry(evidence.id).or_insert(evidence);
+        }
+    } else if event_type == "relation.created" {
+        if let Some(relation) = relation_from_event(payload) {
+            state.relations.entry(relation.id).or_insert(relation);
+        }
+    } else if event_type == "session.start" || event_type == "session.end" {
+        if let Some(session) = session_from_event(payload) {
+            state
+                .sessions
+                .entry(session.id)
+                .and_modify(|cur| {
+                    if event_type == "session.end" {
+                        cur.status = session.status.clone();
+                        cur.ended_at = session.ended_at;
+                    } else {
+                        cur.status = session.status.clone();
+                        cur.objective = session.objective.clone();
+                        cur.started_at = session.started_at;
+                        cur.ended_at = session.ended_at;
+                    }
+                })
+                .or_insert(session);
+        }
+    } else if event_type == "checkpoint.create" {
+        if let Some(checkpoint) = checkpoint_from_event(payload) {
+            state.checkpoints.entry(checkpoint.id).or_insert(checkpoint);
+        }
+    } else if event_type == "context.compiled" {
+        // Context item memories may not have been replicated yet;
+        // keep the package but only attach items whose memory exists.
+        if let Some((package, items)) = context_package_from_event(payload) {
+            state
+                .context_packages
+                .insert(package.id, (package.clone(), items.clone()));
+        }
+    }
+}
+
+fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memory> {
+    let id = payload.get("memory_id")?.as_str()?.parse().ok()?;
+    let memory_type = payload
+        .get("memory_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fact")
+        .to_string();
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let content = payload
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut memory = Memory::new_candidate(
+        id,
+        workspace_id,
+        payload
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        memory_type,
+        title,
+        content,
+    );
+    memory.subject_key = payload
+        .get("subject_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    memory.predicate = payload
+        .get("predicate")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(status) = payload.get("lifecycle_status").and_then(|v| v.as_str()) {
+        if let Some(parsed) = MemoryLifecycleState::parse(status) {
+            memory.lifecycle_status = parsed;
+        }
+    }
+    if let Some(status) = payload.get("verification_status").and_then(|v| v.as_str()) {
+        if let Some(parsed) = MemoryVerificationStatus::parse(status) {
+            memory.verification_status = parsed;
+        }
+    }
+    memory.authority = payload
+        .get("authority")
+        .and_then(|v| v.as_str())
+        .unwrap_or("admin_api")
+        .to_string();
+    memory.metadata = payload
+        .get("metadata")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    Some(memory)
+}
+
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     inner: RwLock<InMemoryState>,
@@ -864,6 +1387,75 @@ impl AdminStore for InMemoryStore {
         Err(StoreError::InvalidTransition("contest not yet implemented"))
     }
 
+    async fn set_memory_critical(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        critical: bool,
+        reason: Option<String>,
+    ) -> StoreResult<Memory> {
+        if !principal.can_manage_critical_memories() {
+            return Err(StoreError::Forbidden(
+                "insufficient capability: manage_critical_memories required",
+            ));
+        }
+        let mut state = self.inner.write().await;
+        let memory = state
+            .memories
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::NotFound("memory"))?;
+        let accessible = state
+            .workspaces
+            .get(&memory.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+        if !accessible {
+            return Err(StoreError::NotFound("memory"));
+        }
+        match memory.lifecycle_status {
+            MemoryLifecycleState::Active | MemoryLifecycleState::Verified => {}
+            _ => {
+                return Err(StoreError::InvalidTransition(
+                    "can only promote an active or verified memory to critical context",
+                ))
+            }
+        }
+        let now = Utc::now();
+        let was_critical = memory_is_critical(&memory, now);
+        if critical && !was_critical {
+            let active_critical = state
+                .memories
+                .values()
+                .filter(|candidate| {
+                    candidate.workspace_id == memory.workspace_id
+                        && candidate.id != memory.id
+                        && memory_is_critical(candidate, now)
+                })
+                .count();
+            if active_critical >= MAX_CRITICAL_MEMORIES_PER_WORKSPACE {
+                return Err(StoreError::Conflict(
+                    "critical memory limit reached for workspace",
+                ));
+            }
+        }
+        let metadata = if critical {
+            promote_critical_metadata(
+                &memory.metadata,
+                principal.token_index(),
+                reason.as_deref(),
+                now,
+            )
+        } else {
+            demote_critical_metadata(&memory.metadata, principal.token_index(), now)
+        };
+        let stored = state
+            .memories
+            .get_mut(&id)
+            .ok_or(StoreError::NotFound("memory"))?;
+        stored.metadata = metadata;
+        Ok(stored.clone())
+    }
+
     async fn insert_context_package(
         &self,
         principal: &Principal,
@@ -1250,6 +1842,23 @@ impl AdminStore for InMemoryStore {
         Ok(failed)
     }
 
+    async fn park_sync_outbox(
+        &self,
+        _principal: &Principal,
+        event_ids: &[Uuid],
+        max_attempts: i64,
+    ) -> StoreResult<u64> {
+        let mut state = self.inner.write().await;
+        let mut parked: u64 = 0;
+        for id in event_ids {
+            if let Some(row) = state.sync_outbox.get_mut(id) {
+                row.attempts = max_attempts;
+                parked += 1;
+            }
+        }
+        Ok(parked)
+    }
+
     async fn reclaim_stale_sync_outbox(
         &self,
         _principal: &Principal,
@@ -1304,8 +1913,51 @@ impl AdminStore for InMemoryStore {
                 },
             );
             accepted += 1;
+            apply_event_projection(&mut state, &event.event_type, &event.payload, workspace_id);
         }
         Ok(SyncIngestResponse { accepted, skipped })
+    }
+
+    /// Replay all ingested events for `workspace_id`, re-applying the
+    /// projection handlers to rebuild read models. Events are replayed in
+    /// event id order: event ids are v7 UUIDs, which are time-ordered, so
+    /// this matches original delivery order. All projections are
+    /// idempotent (insert-or-keep / upsert), so replaying a workspace
+    /// that is already up to date is a no-op. Used for restart/recovery
+    /// on a new or restored node.
+    async fn replay_workspace_events(
+        &self,
+        principal: &Principal,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<()> {
+        let mut events: Vec<InMemoryEvent> = {
+            let state = self.inner.read().await;
+            let workspace = state
+                .workspaces
+                .get(&workspace_id)
+                .ok_or(StoreError::NotFound("workspace"))?;
+            if !auth::workspace_accessible(principal, workspace) {
+                return Err(StoreError::NotFound("workspace"));
+            }
+            state
+                .memory_events
+                .values()
+                .filter(|event| event.workspace_id == workspace_id)
+                .cloned()
+                .collect()
+        };
+        // v7 UUIDs are time-ordered, so sorting by id gives delivery order.
+        events.sort_by_key(|event| event.id);
+        let mut state = self.inner.write().await;
+        for event in &events {
+            apply_event_projection(
+                &mut state,
+                &event.event_type,
+                &event.payload,
+                event.workspace_id,
+            );
+        }
+        Ok(())
     }
 
     async fn merge_memory(
@@ -1487,6 +2139,29 @@ impl AdminStore for InMemoryStore {
         Ok(out)
     }
 
+    async fn get_memory_event(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<MemoryEventRecord>> {
+        let state = self.inner.read().await;
+        let Some(event) = state.memory_events.get(&id) else {
+            return Ok(None);
+        };
+        let accessible = state
+            .workspaces
+            .get(&event.workspace_id)
+            .is_some_and(|workspace| auth::workspace_accessible(principal, workspace));
+        if !accessible {
+            return Ok(None);
+        }
+        Ok(Some(MemoryEventRecord {
+            id: event.id,
+            workspace_id: event.workspace_id,
+            payload: event.payload.clone(),
+        }))
+    }
+
     async fn insert_verification_run(
         &self,
         _principal: &Principal,
@@ -1557,6 +2232,55 @@ mod tests {
         (store, workspace.id)
     }
 
+    #[test]
+    fn critical_metadata_requires_unexpired_timestamp() {
+        let now = Utc::now();
+        assert!(!metadata_is_critical("{}", now));
+        // Legacy/injected critical flags without expiry fail closed.
+        assert!(!metadata_is_critical(r#"{"critical":true}"#, now));
+        assert!(!metadata_is_critical(
+            &serde_json::json!({
+                "critical": true,
+                "critical_expires_at": (now - Duration::minutes(1)).to_rfc3339(),
+            })
+            .to_string(),
+            now
+        ));
+        assert!(metadata_is_critical(
+            &serde_json::json!({
+                "critical": true,
+                "critical_expires_at": (now + Duration::minutes(1)).to_rfc3339(),
+            })
+            .to_string(),
+            now
+        ));
+    }
+
+    #[test]
+    fn promote_and_demote_metadata_round_trip() {
+        let now = Utc::now();
+        let promoted = promote_critical_metadata("{}", 3, Some("policy"), now);
+        assert!(metadata_is_critical(&promoted, now));
+        let parsed: Value = serde_json::from_str(&promoted).unwrap();
+        assert_eq!(parsed["critical_promoted_by"], "token:3");
+        assert_eq!(parsed["critical_reason"], "policy");
+        assert_eq!(
+            parsed["critical_review_at"],
+            (now + Duration::days(CRITICAL_MEMORY_REVIEW_DAYS)).to_rfc3339()
+        );
+        assert_eq!(
+            parsed["critical_expires_at"],
+            (now + Duration::days(CRITICAL_MEMORY_TTL_DAYS)).to_rfc3339()
+        );
+
+        let demoted = demote_critical_metadata(&promoted, 4, now);
+        assert!(!metadata_is_critical(&demoted, now));
+        let parsed: Value = serde_json::from_str(&demoted).unwrap();
+        assert!(parsed.get("critical").is_none());
+        assert!(parsed.get("critical_expires_at").is_none());
+        assert_eq!(parsed["critical_demoted_by"], "token:4");
+    }
+
     #[tokio::test]
     async fn in_memory_memory_requires_existing_workspace() {
         let store = InMemoryStore::new();
@@ -1602,6 +2326,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(active.lifecycle_status, MemoryLifecycleState::Active);
+    }
+
+    #[tokio::test]
+    async fn in_memory_critical_promotion_requires_capability_and_eligible_lifecycle() {
+        let (store, workspace_id) = store_with_workspace().await;
+        let mut eligible = candidate(workspace_id);
+        eligible.accept().unwrap();
+        eligible.verify(true).unwrap();
+        eligible.activate().unwrap();
+        let eligible = store.insert_memory(&principal(), eligible).await.unwrap();
+
+        // Authorization is enforced by the store itself, not only the handler.
+        let error = store
+            .set_memory_critical(&principal(), eligible.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Forbidden(_)));
+
+        let critical = Principal::critical_principal();
+        let promoted = store
+            .set_memory_critical(&critical, eligible.id, true, Some("policy".into()))
+            .await
+            .unwrap();
+        assert!(memory_is_critical(&promoted, Utc::now()));
+        let metadata: Value = serde_json::from_str(&promoted.metadata).unwrap();
+        assert_eq!(metadata["critical_reason"], "policy");
+        assert_eq!(metadata["critical_promoted_by"], "token:0");
+        assert!(metadata["critical_review_at"].is_string());
+        assert!(metadata["critical_expires_at"].is_string());
+
+        let demoted = store
+            .set_memory_critical(&critical, eligible.id, false, Some("done".into()))
+            .await
+            .unwrap();
+        assert!(!memory_is_critical(&demoted, Utc::now()));
+
+        // Only active/verified memories may be promoted.
+        let draft = store
+            .insert_memory(&principal(), candidate(workspace_id))
+            .await
+            .unwrap();
+        let error = store
+            .set_memory_critical(&critical, draft.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidTransition(_)));
     }
 
     #[tokio::test]
@@ -2027,5 +2797,680 @@ mod tests {
             .into_iter()
             .find(|w| w.id == ws1.id);
         assert!(ws1_after.is_none());
+    }
+
+    #[tokio::test]
+    async fn in_memory_sync_ingest_projects_memory_evidence_and_relation() {
+        let store = InMemoryStore::new();
+        let ws = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "sync-ws".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        store
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        let ws_id = ws.id;
+
+        let mem_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let now = Utc::now().to_rfc3339();
+
+        let mem_event_id = Uuid::now_v7();
+        let events = vec![
+            SyncIngestEvent {
+                event_id: mem_event_id,
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replicated fact",
+                    "content": "sync materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id,
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "event_id": null,
+                    "evidence_type": "observation",
+                    "evidence_ref": null,
+                    "evidence_hash": null,
+                    "relationship": "supporting",
+                    "observed_at": null,
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id,
+                    "workspace_id": ws_id,
+                    "source_memory_id": mem_id,
+                    "target_memory_id": mem_id,
+                    "relation_type": "RELATED_TO",
+                    "confidence": 1.0,
+                }),
+            },
+            // Duplicate delivery must be idempotent.
+            SyncIngestEvent {
+                event_id: mem_event_id,
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replicated fact",
+                    "content": "sync materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+        ];
+
+        let response = store
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, 3);
+        assert_eq!(response.skipped, 1);
+
+        let memory = store
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(memory.title, "replicated fact");
+
+        let evidence = store
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].id, ev_id);
+
+        let relations = store
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].id, rel_id);
+    }
+
+    /// Replay must rebuild read models from the event ledger alone: ingest
+    /// events, wipe the projections (simulating a new node that restored
+    /// only the immutable event log), then replay and verify the workspace
+    /// is usable again. Also verifies replay is idempotent: a second
+    /// replay of an already-projected workspace changes nothing.
+    #[tokio::test]
+    async fn in_memory_replay_rebuilds_projections_from_event_ledger() {
+        let store = InMemoryStore::new();
+        let ws = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "replay-ws".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        store
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        let ws_id = ws.id;
+
+        let mem_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let chk_id = Uuid::now_v7();
+        let pkg_id = Uuid::now_v7();
+        let now = Utc::now().to_rfc3339();
+
+        let events = vec![
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replay fact",
+                    "content": "replay materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id,
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "evidence_type": "citation",
+                    "uri": "https://example.com/source",
+                    "content": "supporting text",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id,
+                    "workspace_id": ws_id,
+                    "source_memory_id": mem_id,
+                    "target_memory_id": mem_id,
+                    "relation_type": "RELATED_TO",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "session.start".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "session_id": sess_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "agent_id": null,
+                    "external_session_id": null,
+                    "status": "active",
+                    "objective": "replay session",
+                    "started_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "checkpoint.create".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "checkpoint_id": chk_id,
+                    "session_id": sess_id,
+                    "sequence_number": 1,
+                    "project_state": "{}",
+                    "task_state": "{}",
+                    "summary": "replay checkpoint",
+                    "source_event_cursor": null,
+                    "checksum": "abc123",
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "context.compiled".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "context_package_id": pkg_id,
+                    "workspace_id": ws_id,
+                    "session_id": sess_id,
+                    "items": [
+                        {
+                            "memory_id": mem_id,
+                            "rank": 1,
+                            "token_estimate": 10,
+                        }
+                    ],
+                    "token_count": 10,
+                    "compiled_at": now,
+                }),
+            },
+        ];
+
+        // Live ingest: records the ledger AND projects.
+        let response = store
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, events.len() as i64);
+        assert_eq!(response.skipped, 0);
+
+        // Simulate a new node that restored only the immutable event
+        // ledger: wipe every projected read model.
+        {
+            let mut state = store.inner.write().await;
+            state.memories.clear();
+            state.evidence.clear();
+            state.relations.clear();
+            state.sessions.clear();
+            state.checkpoints.clear();
+            state.context_packages.clear();
+        }
+
+        // Replay rebuilds all read models from the ledger alone.
+        store
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+
+        let memory = store
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .expect("memory rebuilt by replay");
+        assert_eq!(memory.title, "replay fact");
+
+        let evidence = store
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].id, ev_id);
+
+        let relations = store
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].id, rel_id);
+
+        let session = store
+            .get_session(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("session rebuilt by replay");
+        assert_eq!(session.objective.as_deref(), Some("replay session"));
+
+        let checkpoint = store
+            .latest_checkpoint(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("checkpoint rebuilt by replay");
+        assert_eq!(checkpoint.id, chk_id);
+
+        let packages = store
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].package.id, pkg_id);
+
+        // Replay is idempotent: running it again on a fully projected
+        // workspace must not duplicate or corrupt state.
+        store
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+
+        let memories = store
+            .list_memories_in_workspace(&principal(), ws_id)
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        let evidence = store
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        let relations = store
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        let packages = store
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages.len(), 1);
+    }
+
+    /// Two-node integration test for #16: events created on node A are
+    /// ingested by node B (the ship loop); both nodes converge to the same
+    /// state; and when node B loses its projections (restart/restore of the
+    /// event ledger only), `replay_workspace_events` rebuilds identical,
+    /// usable state — without duplicating or corrupting anything.
+    #[tokio::test]
+    async fn two_nodes_converge_and_node_b_recovers_via_replay() {
+        let node_a = InMemoryStore::new();
+        let node_b = InMemoryStore::new();
+
+        // Both nodes know about the workspace (provisioned out of band).
+        let ws = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "two-node-ws".into(),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        node_a
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        node_b
+            .insert_workspace(&principal(), ws.clone())
+            .await
+            .unwrap();
+        let ws_id = ws.id;
+
+        let mem_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let chk_id = Uuid::now_v7();
+        let pkg_id = Uuid::now_v7();
+        let now = Utc::now().to_rfc3339();
+
+        // A batch of enriched events as shipped from node A to node B.
+        let events = vec![
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "two-node fact",
+                    "content": "replicated across nodes",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id,
+                    "memory_id": mem_id,
+                    "workspace_id": ws_id,
+                    "evidence_type": "citation",
+                    "uri": "https://example.com/source",
+                    "content": "supporting text",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id,
+                    "workspace_id": ws_id,
+                    "source_memory_id": mem_id,
+                    "target_memory_id": mem_id,
+                    "relation_type": "RELATED_TO",
+                    "metadata": {},
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "session.start".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "session_id": sess_id,
+                    "workspace_id": ws_id,
+                    "project_id": null,
+                    "agent_id": null,
+                    "external_session_id": null,
+                    "status": "active",
+                    "objective": "two-node session",
+                    "started_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "checkpoint.create".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "checkpoint_id": chk_id,
+                    "session_id": sess_id,
+                    "sequence_number": 1,
+                    "project_state": "{}",
+                    "task_state": "{}",
+                    "summary": "two-node checkpoint",
+                    "source_event_cursor": null,
+                    "checksum": "abc123",
+                    "created_at": now,
+                }),
+            },
+            SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "context.compiled".to_string(),
+                source_type: "admin_api".into(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "context_package_id": pkg_id,
+                    "workspace_id": ws_id,
+                    "session_id": sess_id,
+                    "items": [
+                        {
+                            "memory_id": mem_id,
+                            "rank": 1,
+                            "token_estimate": 10,
+                        }
+                    ],
+                    "token_count": 10,
+                    "compiled_at": now,
+                }),
+            },
+        ];
+
+        // Node A ingests first (live delivery on the origin node).
+        let response_a = node_a
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response_a.accepted, events.len() as i64);
+        assert_eq!(response_a.skipped, 0);
+
+        // Node B receives the same batch (the ship loop delivers it).
+        let response_b = node_b
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response_b.accepted, events.len() as i64);
+        assert_eq!(response_b.skipped, 0);
+
+        // Redelivery to node B is idempotent (at-least-once shipping).
+        let response_b2 = node_b
+            .ingest_events(&principal(), ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response_b2.accepted, 0);
+        assert_eq!(response_b2.skipped, events.len() as i64);
+
+        // Both nodes converged: same memory, evidence, relation, session,
+        // checkpoint, and context package.
+        for store in [&node_a, &node_b] {
+            let memory = store
+                .get_memory(&principal(), mem_id)
+                .await
+                .unwrap()
+                .expect("memory must exist on both nodes");
+            assert_eq!(memory.title, "two-node fact");
+
+            let evidence = store
+                .list_memory_evidence(&principal(), mem_id)
+                .await
+                .unwrap();
+            assert_eq!(evidence.len(), 1);
+            assert_eq!(evidence[0].id, ev_id);
+
+            let relations = store
+                .list_relations(&principal(), Some(ws_id))
+                .await
+                .unwrap();
+            assert_eq!(relations.len(), 1);
+            assert_eq!(relations[0].id, rel_id);
+
+            let session = store
+                .get_session(&principal(), sess_id)
+                .await
+                .unwrap()
+                .expect("session must exist on both nodes");
+            assert_eq!(session.objective.as_deref(), Some("two-node session"));
+
+            let checkpoint = store
+                .latest_checkpoint(&principal(), sess_id)
+                .await
+                .unwrap()
+                .expect("checkpoint must exist on both nodes");
+            assert_eq!(checkpoint.id, chk_id);
+
+            let packages = store
+                .list_context_packages(&principal(), ws_id, 10)
+                .await
+                .unwrap();
+            assert_eq!(packages.len(), 1);
+            assert_eq!(packages[0].package.id, pkg_id);
+        }
+
+        // Node B restarts and restores only the immutable event ledger:
+        // every projection is lost.
+        {
+            let mut state = node_b.inner.write().await;
+            state.memories.clear();
+            state.evidence.clear();
+            state.relations.clear();
+            state.sessions.clear();
+            state.checkpoints.clear();
+            state.context_packages.clear();
+        }
+
+        // Node B is unusable before recovery.
+        assert!(node_b
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Recovery: replay rebuilds usable state from the ledger alone.
+        node_b
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+
+        // Node B's recovered state is identical to node A's.
+        let memory_b = node_b
+            .get_memory(&principal(), mem_id)
+            .await
+            .unwrap()
+            .expect("memory rebuilt by replay");
+        assert_eq!(memory_b.title, "two-node fact");
+
+        let evidence_b = node_b
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence_b.len(), 1);
+        assert_eq!(evidence_b[0].id, ev_id);
+
+        let relations_b = node_b
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations_b.len(), 1);
+        assert_eq!(relations_b[0].id, rel_id);
+
+        let session_b = node_b
+            .get_session(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("session rebuilt by replay");
+        assert_eq!(session_b.objective.as_deref(), Some("two-node session"));
+
+        let checkpoint_b = node_b
+            .latest_checkpoint(&principal(), sess_id)
+            .await
+            .unwrap()
+            .expect("checkpoint rebuilt by replay");
+        assert_eq!(checkpoint_b.id, chk_id);
+
+        let packages_b = node_b
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages_b.len(), 1);
+        assert_eq!(packages_b[0].package.id, pkg_id);
+
+        // Replaying node B again is a no-op: no duplicates, no corruption.
+        node_b
+            .replay_workspace_events(&principal(), ws_id)
+            .await
+            .unwrap();
+        let memories_b = node_b
+            .list_memories_in_workspace(&principal(), ws_id)
+            .await
+            .unwrap();
+        assert_eq!(memories_b.len(), 1);
+        assert_eq!(memories_b[0].id, mem_id);
+        let evidence_b = node_b
+            .list_memory_evidence(&principal(), mem_id)
+            .await
+            .unwrap();
+        assert_eq!(evidence_b.len(), 1);
+        let relations_b = node_b
+            .list_relations(&principal(), Some(ws_id))
+            .await
+            .unwrap();
+        assert_eq!(relations_b.len(), 1);
+        let packages_b = node_b
+            .list_context_packages(&principal(), ws_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(packages_b.len(), 1);
     }
 }

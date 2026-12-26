@@ -1,4 +1,4 @@
--- 003: Data-integrity constraints (DRAFT - do not apply before Phase 1/2 audit+cleanup)
+-- 003: Data-integrity constraints
 --
 -- Purpose:
 -- - prevent duplicate workspaces/memories
@@ -8,6 +8,10 @@
 -- - This migration will FAIL if existing duplicates exist.
 -- - Run db/audit/data_integrity_audit.sql and db/audit/data_integrity_dry_run.sql first.
 -- - Take/verify backup before applying.
+--
+-- Status: Phase 1 (audit) and Phase 2 (dry-run cleanup) are complete; these
+-- constraints are also part of db/schema.sql for fresh installs. This
+-- migration remains the incremental path for existing volumes.
 
 BEGIN;
 

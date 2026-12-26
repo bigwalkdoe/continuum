@@ -25,9 +25,13 @@ RUN cargo build --release --bin continuum
 # Runtime image.
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 continuum \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin continuum \
+    && chown -R continuum:continuum /app
 COPY --from=builder /build/target/release/continuum /usr/local/bin/continuum
 COPY db/schema.sql /app/db/schema.sql
+RUN chown continuum:continuum /usr/local/bin/continuum /app/db/schema.sql
 
 EXPOSE 8080
 ENV RUST_LOG=info
@@ -36,5 +40,6 @@ ENV PORT=8080
 # Containers must bind 0.0.0.0 for port mapping; opt in explicitly (see issue #6).
 ENV CONTINUUM_ALLOW_REMOTE=1
 
+USER continuum:continuum
 ENTRYPOINT ["continuum"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]
