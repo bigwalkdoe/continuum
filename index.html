@@ -304,13 +304,15 @@ POST /memories/{id}/activate</code></pre>
           <pre class="code-block" id="docker-code"><code>git clone https://github.com/bigwalkdoe/continuum.git
 cd continuum
 export CONTINUUM_POSTGRES_PASSWORD='<strong secret>'
-export CONTINUUM_DATABASE_URL='postgres://continuum_app:<strong-secret>@localhost:15532/continuum'
+export CONTINUUM_DATABASE_URL='postgres://continuum_app:<strong-secret>@postgres:5432/continuum'
 export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 docker compose up -d --wait</code></pre>
           <button class="copy-button" type="button" data-copy-target="docker-code">Copy</button>
           <ul class="detail-list">
             <li>Admin API: <code>http://localhost:18081</code></li>
             <li>PostgreSQL: <code>localhost:15532</code> (database and superuser <code>continuum</code>; password from <code>CONTINUUM_POSTGRES_PASSWORD</code>; the API connects as the <code>continuum_app</code> role)</li>
+            <li>Inside the Compose network the API reaches Postgres at <code>postgres:5432</code>; the published <code>localhost:15532</code> is for host-run processes.</li>
+            <li>On a fresh volume, set the <code>continuum_app</code> password before starting the API (e.g. <code>ALTER ROLE continuum_app WITH PASSWORD '&lt;strong-secret&gt;'</code>), or apply migration <code>002_app_role_and_rls.sql</code>.</li>
             <li>Requires <code>CONTINUUM_POSTGRES_PASSWORD</code>, <code>CONTINUUM_DATABASE_URL</code>, and <code>CONTINUUM_API_TOKENS</code>; the stack fails closed without them.</li>
             <li>The Postgres image loads <code>db/schema.sql</code> on first initialization.</li>
             <li>The API connects to that PostgreSQL and persists all state there.</li>
