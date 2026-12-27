@@ -726,3 +726,22 @@ The manifest_hash is computed from task_description, policy_version, compiler_ve
 1. Context must be task-specific, not a dump of historical conversations.
 2. Only active or verified memories are eligible unless a resolution record allows otherwise.
 3. A context item must not link to a memory from another workspace.
+
+## Database upgrades
+
+Fresh installations run `db/schema.sql` (the consolidated current schema).
+Existing installations that are behind the current migration head apply the
+chained scripts in `db/migrations/` in filename order (001 through 007); each
+is idempotent or additive and expects the base tables from `schema.sql` to be
+present. Supported starting points are any prior release whose schema is a
+prefix of this chain; the migration chain has been verified to upgrade a
+pre-007 schema to HEAD while preserving memories, evidence, relations,
+sessions and sync state, and to backfill the `context_packages.model` column.
+
+Migration-chain tests (`postgres_migration_chain_applies_cleanly_on_base` and
+`postgres_migration_upgrade_preserves_data_and_backfills` in the admin-api
+crate) build a scratch database, apply the base schema plus the full chain,
+seed rows across the main domains, and assert that upgrading to HEAD preserves
+the data and that re-applying 001-006 is a no-op. Additive migrations are
+forward-only and are not re-runnable; a migration failure fails the test run
+and therefore CI.

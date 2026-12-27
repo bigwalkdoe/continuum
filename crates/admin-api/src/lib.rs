@@ -23,7 +23,8 @@ use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage
 use continuum_core::{MemoryId, MemoryLifecycleState, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
-use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
+use continuum_retrieval::{count_tokens_for_model, RetrievalEngine, SimpleRetrievalEngine};
+use sha2::Digest;
 use uuid::Uuid;
 
 pub mod auth;
@@ -332,6 +333,10 @@ struct CompileContextRequest {
     workspace_id: String,
     task_description: String,
     token_budget: i64,
+    /// Target model/provider tokenizing the serialized payload. Defaults to
+    /// `policy_version` when omitted; the resolved value is recorded as
+    /// package metadata for budget-accuracy attribution.
+    model: Option<String>,
     policy_version: Option<String>,
     compiler_version: Option<String>,
     /// Optional session this package is compiled for. Must belong to the same
@@ -358,6 +363,8 @@ struct ContextPackageResponse {
     session_id: Option<String>,
     task_description: String,
     policy_version: String,
+    /// Target model/provider used for budget accounting on this package.
+    model: String,
     compiler_version: String,
     token_budget: i64,
     token_count: i64,
@@ -383,6 +390,7 @@ struct ContextPackageListResponse {
     session_id: Option<String>,
     task_description: String,
     policy_version: String,
+    model: String,
     compiler_version: String,
     token_budget: i64,
     token_count: i64,
@@ -1302,6 +1310,7 @@ async fn compile_context(
     let _workspaces = workspaces_by_id(&state, &principal).await?;
     workspace_permission(&state, &principal, workspace_id).await?;
     let policy_version = payload.policy_version.unwrap_or_else(|| "v1".to_string());
+    let model = payload.model.unwrap_or_else(|| policy_version.clone());
     let compiler_version = payload
         .compiler_version
         .unwrap_or_else(|| "simple-v1".to_string());
@@ -1334,7 +1343,8 @@ async fn compile_context(
     let mut next_rank: i64 = 1;
 
     for m in &critical_memories {
-        let cost = (m.title.chars().count() + m.content.chars().count()) as i64;
+        let cost = (count_tokens_for_model(&m.title, &model)
+            + count_tokens_for_model(&m.content, &model)) as i64;
         critical_cost += cost;
         ranked.push((
             m.id,
@@ -1428,6 +1438,7 @@ async fn compile_context(
         workspace_id,
         &payload.task_description,
         &policy_version,
+        &model,
         &compiler_version,
         payload.token_budget,
         total_token_count,
@@ -1506,6 +1517,7 @@ async fn list_context_packages(
                     session_id: package.session_id.map(|id| id.to_string()),
                     task_description: package.task_description,
                     policy_version: package.policy_version,
+                    model: package.model,
                     compiler_version: package.compiler_version,
                     token_budget: package.token_budget,
                     token_count: package.token_count,
@@ -1748,6 +1760,7 @@ fn package_response(package: &ContextPackage) -> ContextPackageResponse {
         session_id: package.session_id.map(|id| id.to_string()),
         task_description: package.task_description.clone(),
         policy_version: package.policy_version.clone(),
+        model: package.model.clone(),
         compiler_version: package.compiler_version.clone(),
         token_budget: package.token_budget,
         token_count: package.token_count,
@@ -2244,12 +2257,7 @@ async fn create_checkpoint(
             obj.insert("context_package_id".into(), serde_json::json!(cp));
         }
     }
-    let checksum = format!("{:016x}", {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        ps.to_string().hash(&mut h);
-        h.finish()
-    });
+    let checksum = format!("{:x}", sha2::Sha256::digest(ps.to_string().as_bytes()));
     let row = crate::store::CheckpointRow {
         id: Uuid::now_v7(),
         session_id,
@@ -2861,6 +2869,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_context_compile_records_model_metadata() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        store_active_memory(&state, ws_uuid, "auth design", "tokens rotate").await;
+
+        // Explicit model is recorded in the response.
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"auth bug","token_budget":1000,"model":"gemini-2.0"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["package"]["model"], "gemini-2.0");
+
+        // Omitted model defaults to the policy version and is recorded.
+        let (status, body2) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"auth bug","token_budget":1000,"policy_version":"v2"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body2["package"]["model"], "v2");
+    }
+
+    #[tokio::test]
     async fn test_context_links_session() {
         let state = test_state();
         let router = AdminApiServer::router(state.clone());
@@ -3044,12 +3083,13 @@ mod tests {
         let workspace_id = create_workspace_id(&router).await;
         let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
 
-        // Critical memory (cost 67) far exceeds the budget (30).
+        // Critical memory is forced into context even when it alone exceeds
+        // the token budget (critical context is difficult to bypass).
         store_critical_memory(
             &state,
             ws_uuid,
             "very important critical rule",
-            "this must never be dropped by any agent",
+            "this must never be dropped by any agent under any circumstances",
         )
         .await;
         // A regular memory that would otherwise win on relevance.
@@ -3058,7 +3098,7 @@ mod tests {
         let (status, body) = post_context(
             &router,
             format!(
-                r#"{{"workspace_id":"{workspace_id}","task_description":"routine","token_budget":30}}"#
+                r#"{{"workspace_id":"{workspace_id}","task_description":"routine","token_budget":10}}"#
             ),
         )
         .await;
@@ -3072,7 +3112,7 @@ mod tests {
             "critical policy enforcement"
         );
         // Token count reflects the critical memory even though over budget.
-        assert_eq!(body["package"]["token_count"].as_i64().unwrap(), 67);
+        assert!(body["package"]["token_count"].as_i64().unwrap() > 10);
     }
 
     #[tokio::test]

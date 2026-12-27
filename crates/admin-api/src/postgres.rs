@@ -1103,14 +1103,15 @@ impl AdminStore for PostgresStore {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         sqlx::query(
             "INSERT INTO context_packages (id, workspace_id, session_id, task_description,
-                policy_version, compiler_version, token_budget, token_count, manifest_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8::bigint, $9)",
+                policy_version, model, compiler_version, token_budget, token_count, manifest_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint, $9::bigint, $10)",
         )
         .bind(package.id)
         .bind(package.workspace_id)
         .bind(package.session_id)
         .bind(&package.task_description)
         .bind(&package.policy_version)
+        .bind(&package.model)
         .bind(&package.compiler_version)
         .bind(package.token_budget)
         .bind(package.token_count)
@@ -1163,13 +1164,14 @@ impl AdminStore for PostgresStore {
                 String,
                 String,
                 String,
+                String,
                 i32,
                 i32,
                 String,
             ),
         >(
             "SELECT id, workspace_id, session_id, task_description, policy_version,
-                compiler_version, token_budget, token_count, manifest_hash
+                model, compiler_version, token_budget, token_count, manifest_hash
              FROM context_packages WHERE id = $1",
         )
         .bind(id)
@@ -1181,6 +1183,7 @@ impl AdminStore for PostgresStore {
             session_id,
             task_description,
             policy_version,
+            model,
             compiler_version,
             token_budget,
             token_count,
@@ -1215,6 +1218,7 @@ impl AdminStore for PostgresStore {
             session_id,
             task_description,
             policy_version,
+            model,
             compiler_version,
             token_budget: token_budget as i64,
             token_count: token_count as i64,
@@ -1241,6 +1245,7 @@ impl AdminStore for PostgresStore {
                 String,
                 String,
                 String,
+                String,
                 i32,
                 i32,
                 String,
@@ -1248,14 +1253,14 @@ impl AdminStore for PostgresStore {
             ),
         >(
             "SELECT cp.id, cp.workspace_id, cp.session_id, cp.task_description,
-                cp.policy_version, cp.compiler_version, cp.token_budget, cp.token_count,
-                cp.manifest_hash, COUNT(ci.memory_id) AS item_count
+                cp.policy_version, cp.model, cp.compiler_version, cp.token_budget,
+                cp.token_count, cp.manifest_hash, COUNT(ci.memory_id) AS item_count
              FROM context_packages cp
              LEFT JOIN context_items ci ON ci.context_id = cp.id
              WHERE cp.workspace_id = $1
              GROUP BY cp.id, cp.workspace_id, cp.session_id, cp.task_description,
-                      cp.policy_version, cp.compiler_version, cp.token_budget,
-                      cp.token_count, cp.manifest_hash
+                      cp.policy_version, cp.model, cp.compiler_version,
+                      cp.token_budget, cp.token_count, cp.manifest_hash
              ORDER BY cp.id DESC
              LIMIT $2",
         )
@@ -1273,6 +1278,7 @@ impl AdminStore for PostgresStore {
                     session_id,
                     task_description,
                     policy_version,
+                    model,
                     compiler_version,
                     token_budget,
                     token_count,
@@ -1285,6 +1291,7 @@ impl AdminStore for PostgresStore {
                         session_id,
                         task_description,
                         policy_version,
+                        model,
                         compiler_version,
                         token_budget: token_budget as i64,
                         token_count: token_count as i64,
@@ -3180,6 +3187,7 @@ mod tests {
             workspace.id,
             "task",
             "v1",
+            "v1",
             "cv1",
             100,
             7,
@@ -3234,6 +3242,7 @@ mod tests {
             ws.id,
             "task-a",
             "v1",
+            "v1",
             "cv1",
             100,
             3,
@@ -3248,6 +3257,7 @@ mod tests {
         let (pkg_b, items_b) = assemble_context_package(
             ws.id,
             "task-b",
+            "v1",
             "v1",
             "cv1",
             100,
@@ -3364,6 +3374,7 @@ mod tests {
         let (package, items) = assemble_context_package(
             ws.id,
             "task",
+            "v1",
             "v1",
             "cv1",
             1000,
@@ -3934,6 +3945,7 @@ mod tests {
                     session_id: Some(session_a.id),
                     task_description: "a".into(),
                     policy_version: "v1".into(),
+                    model: "v1".into(),
                     compiler_version: "simple-v1".into(),
                     token_budget: 100,
                     token_count: 0,
@@ -3953,6 +3965,7 @@ mod tests {
                     session_id: Some(session_b.id),
                     task_description: "b".into(),
                     policy_version: "v1".into(),
+                    model: "v1".into(),
                     compiler_version: "simple-v1".into(),
                     token_budget: 100,
                     token_count: 0,
@@ -4190,6 +4203,7 @@ mod tests {
             session_id: None,
             task_description: "t".into(),
             policy_version: "v1".into(),
+            model: "v1".into(),
             compiler_version: "simple-v1".into(),
             token_budget: 100,
             token_count: 0,
@@ -4737,5 +4751,394 @@ mod tests {
         assert_eq!(seq, max_seq, "receiver assigns its own next sequence");
 
         tx.rollback().await.unwrap();
+    }
+    // ---- Migration-chain tests (issue #24) --------------------------------
+
+    fn migrations_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../db/migrations")
+    }
+
+    /// Ordered `(filename, sql)` for every migration in `db/migrations`.
+    fn migration_files() -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = std::fs::read_dir(migrations_dir())
+            .expect("read db/migrations")
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".sql") {
+                    let sql = std::fs::read_to_string(e.path()).ok()?;
+                    Some((name, sql))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Replace the database segment of a libpq URL, keeping the query string
+    /// (host/port options) intact.
+    fn with_db(url: &str, new_db: &str) -> String {
+        let (before_q, query) = match url.find('?') {
+            Some(i) => url.split_at(i),
+            None => (url, ""),
+        };
+        let idx = before_q.rfind('/').expect("url has a path");
+        format!("{}{}{}", &before_q[..=idx], new_db, query)
+    }
+
+    /// Create a scratch database and return a pool to it. Requires CREATEDB on
+    /// the test role (the CI postgres superuser has it).
+    async fn create_scratch_db(base_url: &str, tag: &str) -> (PgPool, String) {
+        let admin_url = with_db(base_url, "postgres");
+        let admin = sqlx::PgPool::connect(&admin_url)
+            .await
+            .expect("connect admin");
+        // Identifiers can't contain hyphens; sanitize to a safe unquoted name.
+        let safe_tag: String = tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let safe_uuid = uuid::Uuid::now_v7().to_string().replace('-', "");
+        let scratch = format!("continuum_mig_{safe_tag}_{safe_uuid}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {scratch} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .ok();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {scratch}")))
+            .execute(&admin)
+            .await
+            .expect("create scratch database");
+        admin.close().await;
+        let url = with_db(base_url, &scratch);
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect scratch pool");
+        (pool, url)
+    }
+
+    /// Apply a multi-statement SQL script (including DO blocks and
+    /// BEGIN/COMMIT) to the pool via the simple query protocol.
+    /// Split a SQL script into individual statements, respecting `$$`
+    /// dollar-quoted blocks (DO/CREATE FUNCTION), single/double-quoted
+    /// strings, and `--` line comments so interior semicolons don't split.
+    fn split_statements(sql: &str) -> Vec<String> {
+        let bytes = sql.as_bytes();
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut i = 0usize;
+        let mut delim: Option<String> = None; // Some("$tag$") while in dollar quotes
+        while i < bytes.len() {
+            if let Some(d) = &delim {
+                if sql[i..].starts_with(d) {
+                    cur.push_str(d);
+                    i += d.len();
+                    delim = None;
+                } else {
+                    let ch = sql[i..].chars().next().unwrap();
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    cur.push('-');
+                    cur.push('-');
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        cur.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                b'\'' => {
+                    cur.push('\'');
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            if bytes.get(i + 1) == Some(&b'\'') {
+                                cur.push('"');
+                                i += 2;
+                                continue;
+                            }
+                            cur.push('\'');
+                            i += 1;
+                            break;
+                        }
+                        let ch = sql[i..].chars().next().unwrap();
+                        cur.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                b'"' => {
+                    cur.push('"');
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        let ch = sql[i..].chars().next().unwrap();
+                        cur.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if i < bytes.len() {
+                        cur.push('"');
+                        i += 1;
+                    }
+                }
+                b'$' => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'$' {
+                        let tag = &sql[i..=j]; // "$tag$" or "$$"
+                        delim = Some(tag.to_string());
+                        cur.push_str(tag);
+                        i = j + 1;
+                    } else {
+                        cur.push('$');
+                        i += 1;
+                    }
+                }
+                b';' => {
+                    let stmt = cur.trim().to_string();
+                    if !stmt.is_empty() {
+                        out.push(stmt);
+                    }
+                    cur.clear();
+                    i += 1;
+                }
+                _ => {
+                    let ch = sql[i..].chars().next().unwrap();
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        let tail = cur.trim();
+        if !tail.is_empty() {
+            out.push(tail.to_string());
+        }
+        out
+    }
+
+    async fn apply_sql(pool: &PgPool, sql: String, label: &str) {
+        // Run each script on ONE connection so BEGIN/COMMIT, SET LOCAL and
+        // session_replication_role inside a migration file stay consistent
+        // (a pool could hand different statements to different connections,
+        // breaking transaction boundaries and hanging on locks).
+        let mut conn = pool.acquire().await.expect("acquire migration connection");
+        let conn = &mut *conn;
+        for stmt in split_statements(&sql) {
+            // Each piece is a single statement; AssertSqlSafe marks it as
+            // intentionally dynamic (read from disk, never user input).
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *conn)
+                .await
+                .unwrap_or_else(|e| panic!("applying {label} failed: {e}"));
+        }
+    }
+
+    /// Database name (last path segment) of a libpq URL.
+    fn db_name(url: &str) -> &str {
+        let before_q = url.split('?').next().unwrap_or(url);
+        before_q.rsplit('/').next().unwrap_or(url)
+    }
+
+    async fn load_schema(pool: &PgPool, url: &str) {
+        let schema = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../db/schema.sql"),
+        )
+        .expect("read schema.sql");
+        // schema.sql grants CONNECT on the canonical "continuum" database;
+        // point that grant at the actual (scratch) database name.
+        let db = db_name(url);
+        let schema = schema.replace("ON DATABASE continuum", &format!("ON DATABASE {db}"));
+        apply_sql(pool, schema, "schema.sql").await;
+    }
+
+    async fn apply_migrations(pool: &PgPool, url: &str, upto: usize) {
+        let db = db_name(url);
+        let files = migration_files();
+        for (name, sql) in files.iter().take(upto) {
+            // 002 grants CONNECT on the canonical "continuum" database; point
+            // it at the actual (scratch) database so scratch-DB upgrades work.
+            let sql = sql.replace("ON DATABASE continuum", &format!("ON DATABASE {db}"));
+            apply_sql(pool, sql, name).await;
+        }
+    }
+
+    /// Build a "prior version" schema: the current base minus the 007 model
+    /// column, representing a database from just before the newest migration.
+    async fn build_prior(pool: &PgPool, url: &str) {
+        load_schema(pool, url).await;
+        sqlx::query("ALTER TABLE context_packages DROP COLUMN IF EXISTS model")
+            .execute(pool)
+            .await
+            .expect("drop model column to simulate pre-007 prior");
+    }
+
+    async fn column_exists(pool: &PgPool, table: &str, column: &str) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                 WHERE table_name = $1 AND column_name = $2)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .expect("column_exists")
+    }
+
+    #[tokio::test]
+    async fn postgres_migration_chain_applies_cleanly_on_base() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let (pool, url) = create_scratch_db(&base, "fresh").await;
+        // Prior = current base minus the 007 column (a pre-007 database).
+        build_prior(&pool, &url).await;
+        // Replay the full migration chain 001-007; every step must succeed.
+        // 001-006 are idempotent no-ops on a current schema; 007 adds the
+        // model column the prior lacked.
+        apply_migrations(&pool, &url, migration_files().len()).await;
+
+        assert!(column_exists(&pool, "context_packages", "model").await);
+        assert!(column_exists(&pool, "sync_outbox", "locked_at").await);
+        assert!(column_exists(&pool, "sync_outbox", "payload").await);
+        // 001-006 re-applied must be idempotent no-ops (no failure).
+        apply_migrations(&pool, &url, 6).await;
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_migration_upgrade_preserves_data_and_backfills() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let (pool, url) = create_scratch_db(&base, "upgrade").await;
+
+        // Prior version = current base minus the 007 model column (the delta
+        // of the newest migration). Seed realistic rows, replay the full
+        // chain, and assert data survives and 007 backfills existing rows.
+        build_prior(&pool, &url).await;
+
+        // Seed data across the domains the issue names.
+        let ws = Uuid::now_v7();
+        let mem_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let cp_id = Uuid::now_v7();
+        {
+            sqlx::query("INSERT INTO workspaces (id, name, created_at) VALUES ($1,'ws',now())")
+                .bind(ws)
+                .execute(&pool)
+                .await
+                .expect("insert workspace");
+            sqlx::query(
+                "INSERT INTO memories (id, workspace_id, memory_type, title, content, lifecycle_status, created_at)
+                 VALUES ($1,$2,'fact','prior memory','prior body','active',now())",
+            )
+            .bind(mem_id).bind(ws).execute(&pool).await.expect("insert memory");
+            sqlx::query(
+                "INSERT INTO memory_events (id, workspace_id, event_type, source_type, payload, payload_hash, schema_version, recorded_at)
+                 VALUES ($1,$2,'memory.created','admin_api','{}'::jsonb,'hash',1,now())",
+            )
+            .bind(event_id).bind(ws).execute(&pool).await.expect("insert memory_event");
+            // context_package WITHOUT model (pre-007) to observe the backfill.
+            sqlx::query(
+                "INSERT INTO context_packages (id, workspace_id, task_description, policy_version, compiler_version, token_budget, token_count, manifest_hash)
+                 VALUES ($1,$2,'prior task','v1','simple-v1',100,5,'hash')",
+            )
+            .bind(cp_id).bind(ws).execute(&pool).await.expect("insert context_package (pre-007)");
+            sqlx::query(
+                "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+                 VALUES ($1,$2,'00000000-0000-4000-8000-000000000001',$3,1,'pending',0)",
+            )
+            .bind(Uuid::now_v7()).bind(event_id).bind(ws).execute(&pool).await.expect("insert sync_outbox");
+            sqlx::query(
+                "INSERT INTO sync_cursors (node_id, workspace_id, last_acknowledged_sequence) VALUES ('00000000-0000-4000-8000-000000000001',$1,1)",
+            )
+            .bind(ws).execute(&pool).await.expect("insert sync_cursor");
+            sqlx::query(
+                "INSERT INTO sessions (id, workspace_id, status, started_at) VALUES ($1,$2,'active',now())",
+            )
+            .bind(Uuid::now_v7()).bind(ws).execute(&pool).await.expect("insert session");
+        }
+
+        // Replay the full chain 001-007 on top of the prior schema.
+        apply_migrations(&pool, &url, migration_files().len()).await;
+
+        // Data preserved.
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workspaces WHERE id=$1")
+                .bind(ws)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "workspace preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memories WHERE id=$1")
+                .bind(mem_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "memory preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_events WHERE id=$1")
+                .bind(event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "memory_event preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM context_packages WHERE id=$1")
+                .bind(cp_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "context_package preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_outbox WHERE event_id=$1")
+                .bind(event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "sync_outbox preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_cursors WHERE workspace_id=$1")
+                .bind(ws)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "sync_cursor preserved"
+        );
+
+        // 007 backfilled model on the pre-existing row.
+        let model: String = sqlx::query_scalar("SELECT model FROM context_packages WHERE id=$1")
+            .bind(cp_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(model, "v1", "007 backfilled model on existing row");
+
+        // 001-006 are idempotent; re-applying them (with DB substitution) must not fail.
+        apply_migrations(&pool, &url, 6).await;
+        pool.close().await;
     }
 }
