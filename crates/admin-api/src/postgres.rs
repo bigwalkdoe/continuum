@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
+use sqlx::{postgres::PgConnection, postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
 use crate::auth::Principal;
@@ -266,6 +266,356 @@ async fn record_memory_version(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Extract an optional string from a JSON payload, rejecting empty strings.
+fn payload_opt_str(p: &serde_json::Value, k: &str) -> Option<String> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Extract a required string from a JSON payload.
+fn payload_str<'a>(p: &'a serde_json::Value, k: &str) -> StoreResult<&'a str> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| StoreError::Database(format!("event payload missing string field '{k}'")))
+}
+
+fn payload_uuid(p: &serde_json::Value, k: &str) -> Option<Uuid> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+fn payload_opt_uuid(p: &serde_json::Value, k: &str) -> Option<Uuid> {
+    payload_opt_str(p, k).and_then(|s| Uuid::parse_str(&s).ok())
+}
+
+fn payload_opt_f64(p: &serde_json::Value, k: &str) -> Option<f64> {
+    p.get(k).and_then(|v| v.as_f64())
+}
+
+fn payload_opt_dt(p: &serde_json::Value, k: &str) -> Option<DateTime<Utc>> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+async fn memory_exists(tx: &mut PgConnection, id: Uuid) -> StoreResult<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memories WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(exists)
+}
+
+async fn project_exists(tx: &mut PgConnection, id: Uuid) -> StoreResult<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(exists)
+}
+
+/// Materialize a replicated memory/relation event into the operational read
+/// models, idempotently, inside the caller's transaction. Returns `true` when
+/// the event was applied and `false` when it was skipped because a prerequisite
+/// row is absent (out-of-order delivery) — the event remains in the ledger and
+/// is reapplied in order by [`replay_workspace`]. Unknown event types return
+/// `false` (not projected).
+async fn project_event(
+    tx: &mut PgConnection,
+    workspace_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> StoreResult<bool> {
+    match event_type {
+        "memory.created" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            let ws = payload_uuid(payload, "workspace_id").unwrap_or(workspace_id);
+            let project_id = payload_opt_uuid(payload, "project_id");
+            // A project-backed memory requires the project to exist; otherwise
+            // skip (out-of-order) rather than fail the ingest.
+            if let Some(pid) = project_id {
+                if !project_exists(tx, pid).await? {
+                    return Ok(false);
+                }
+            }
+            let memory_type = payload_str(payload, "memory_type")?.to_string();
+            let title = payload_str(payload, "title")?.to_string();
+            // Require the self-contained payload: older events recorded before
+            // this enrichment carried only a reference and would create a
+            // memory with empty content, so skip them (producer upgrade is
+            // required for full materialization).
+            let content = match payload.get("content").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return Ok(false),
+            };
+            let subject_key = payload_opt_str(payload, "subject_key");
+            let predicate = payload_opt_str(payload, "predicate");
+            let lifecycle = payload_str(payload, "lifecycle_status").unwrap_or("candidate");
+            let verification = payload_str(payload, "verification_status").unwrap_or("unverified");
+            let authority = payload_str(payload, "authority").unwrap_or("agent_observed");
+            let confidence = payload_opt_f64(payload, "confidence");
+            let valid_from = payload_opt_dt(payload, "valid_from");
+            let valid_until = payload_opt_dt(payload, "valid_until");
+            let supersedes_id = payload_opt_uuid(payload, "supersedes_id");
+            let metadata = payload_opt_str(payload, "metadata").unwrap_or_else(|| "{}".into());
+            let created_at = payload_opt_dt(payload, "created_at").unwrap_or_else(Utc::now);
+            let inserted: Option<bool> = sqlx::query_scalar(
+                "INSERT INTO memories (
+                    id, workspace_id, project_id, memory_type, title, content,
+                    subject_key, predicate, lifecycle_status, verification_status,
+                    authority, confidence, valid_from, valid_until, source_event_id,
+                    supersedes_id, metadata, created_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18)
+                 ON CONFLICT (id) DO NOTHING
+                 RETURNING true",
+            )
+            .bind(id)
+            .bind(ws)
+            .bind(project_id)
+            .bind(&memory_type)
+            .bind(&title)
+            .bind(&content)
+            .bind(&subject_key)
+            .bind(&predicate)
+            .bind(lifecycle)
+            .bind(verification)
+            .bind(authority)
+            .bind(confidence)
+            .bind(valid_from)
+            .bind(valid_until)
+            .bind(Some(event_id))
+            .bind(supersedes_id)
+            .bind(&metadata)
+            .bind(created_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            Ok(inserted.is_some())
+        }
+        // Lifecycle/verification transitions: absolute, idempotent set.
+        "memory.accepted" | "memory.rejected" | "memory.verified" | "memory.activated"
+        | "memory.archived" | "memory.contested" | "memory.uncontested" | "memory.supersede" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            if !memory_exists(tx, id).await? {
+                return Ok(false); // out-of-order: prerequisite missing
+            }
+            let lifecycle = payload_opt_str(payload, "lifecycle_status");
+            let verification = payload_opt_str(payload, "verification_status");
+            if lifecycle.is_none() && verification.is_none() {
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE memories SET lifecycle_status = COALESCE($2, lifecycle_status),
+                        verification_status = COALESCE($3, verification_status),
+                        updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(lifecycle)
+            .bind(verification)
+            .execute(&mut *tx)
+            .await?;
+            Ok(true)
+        }
+        "memory.superseded" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            let winner = payload_uuid(payload, "superseded_by");
+            if !memory_exists(tx, id).await? {
+                return Ok(false);
+            }
+            sqlx::query("UPDATE memories SET lifecycle_status = 'superseded', updated_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(w) = winner {
+                if memory_exists(tx, w).await? {
+                    // Record the SUPERSEDES link the origin also inserts.
+                    sqlx::query(
+                        "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
+                            target_memory_id, relation_type, confidence)
+                         VALUES ($1,$2,$3,$4,'SUPERSEDES',NULL)
+                         ON CONFLICT (source_memory_id, target_memory_id, relation_type)
+                         DO NOTHING",
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(workspace_id)
+                    .bind(id)
+                    .bind(w)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            Ok(true)
+        }
+        "memory.merged" => {
+            let source = match payload_uuid(payload, "source_memory_id") {
+                Some(s) => s,
+                None => return Ok(false),
+            };
+            let target = match payload_uuid(payload, "target_memory_id") {
+                Some(t) => t,
+                None => return Ok(false),
+            };
+            if !memory_exists(tx, source).await? || !memory_exists(tx, target).await? {
+                return Ok(false);
+            }
+            // Mirror merge_memory: repoint relations, dedupe, retire source.
+            sqlx::query(
+                "UPDATE memory_relations SET source_memory_id = $1 WHERE source_memory_id = $2",
+            )
+            .bind(target)
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE memory_relations SET target_memory_id = $1 WHERE target_memory_id = $2",
+            )
+            .bind(target)
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM memory_relations WHERE source_memory_id = target_memory_id")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM memory_relations a USING memory_relations b \
+                 WHERE a.id > b.id AND a.workspace_id = b.workspace_id \
+                   AND a.source_memory_id = b.source_memory_id \
+                   AND a.target_memory_id = b.target_memory_id \
+                   AND a.relation_type = b.relation_type",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE memories SET lifecycle_status = 'superseded', updated_at = now() WHERE id = $1")
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            Ok(true)
+        }
+        "memory.deleted" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            // Mirror delete_memory cleanup, then hard-delete (idempotent).
+            sqlx::query("UPDATE memories SET supersedes_id = NULL WHERE supersedes_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM context_items WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM memory_relations WHERE source_memory_id = $1 OR target_memory_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM memory_evidence WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM verification_runs WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM memories WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            Ok(true)
+        }
+        "relation.created" => {
+            let id = match payload_uuid(payload, "relation_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            let ws = payload_uuid(payload, "workspace_id").unwrap_or(workspace_id);
+            let source = match payload_uuid(payload, "source_memory_id") {
+                Some(s) => s,
+                None => return Ok(false),
+            };
+            let target = match payload_uuid(payload, "target_memory_id") {
+                Some(t) => t,
+                None => return Ok(false),
+            };
+            // Both memories must exist for the relation FK; otherwise this is
+            // out-of-order and we skip (replay will apply it after).
+            if !memory_exists(tx, source).await? || !memory_exists(tx, target).await? {
+                return Ok(false);
+            }
+            let rel_type = payload_str(payload, "relation_type")?.to_string();
+            let confidence = payload_opt_f64(payload, "confidence");
+            let inserted: Option<bool> = sqlx::query_scalar(
+                "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
+                    target_memory_id, relation_type, confidence)
+                 VALUES ($1,$2,$3,$4,$5,$6::float8::numeric)
+                 ON CONFLICT (source_memory_id, target_memory_id, relation_type) DO NOTHING
+                 RETURNING true",
+            )
+            .bind(id)
+            .bind(ws)
+            .bind(source)
+            .bind(target)
+            .bind(&rel_type)
+            .bind(confidence)
+            .fetch_optional(&mut *tx)
+            .await?;
+            Ok(inserted.is_some())
+        }
+        _ => Ok(false), // workspace/project/agent created and other event
+                        // types are not memory-relation projections here.
+    }
+}
+
+/// Replay every event for `workspace_id` in sequence order, projecting each
+/// idempotently. Used to recover from out-of-order ingest (events whose
+/// prerequisites arrived later) and after restarts. Safe to run repeatedly.
+/// Exercised by the out-of-order integration test; exposed here as the
+/// recovery entry point for operators/replay tooling.
+#[allow(dead_code)]
+async fn replay_workspace(
+    pool: &PgPool,
+    principal: &Principal,
+    workspace_id: Uuid,
+) -> StoreResult<usize> {
+    let mut tx = begin_tenant_tx(pool, principal).await?;
+    let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, event_type, payload FROM memory_events
+         WHERE workspace_id = $1
+         ORDER BY sequence_number NULLS LAST, recorded_at",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut applied = 0usize;
+    for (event_id, event_type, payload) in rows {
+        if project_event(&mut tx, workspace_id, event_id, &event_type, &payload).await? {
+            applied += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok(applied)
 }
 
 #[async_trait]
@@ -694,10 +1044,21 @@ impl AdminStore for PostgresStore {
                     serde_json::json!({
                         "memory_id": memory.id.to_string(),
                         "workspace_id": memory.workspace_id.to_string(),
+                        "project_id": memory.project_id.map(|p| p.to_string()),
                         "memory_type": memory.memory_type,
                         "title": memory.title,
+                        "content": memory.content,
+                        "subject_key": memory.subject_key,
+                        "predicate": memory.predicate,
                         "lifecycle_status": memory.lifecycle_status.as_str(),
                         "verification_status": memory.verification_status.as_str(),
+                        "authority": memory.authority,
+                        "confidence": memory.confidence,
+                        "valid_from": memory.valid_from.map(|d| d.to_string()),
+                        "valid_until": memory.valid_until.map(|d| d.to_string()),
+                        "supersedes_id": memory.supersedes_id.map(|p| p.to_string()),
+                        "metadata": memory.metadata,
+                        "created_at": memory.created_at.to_string(),
                     }),
                     None,
                     true,
@@ -1435,7 +1796,7 @@ impl AdminStore for PostgresStore {
                 relation_type,
                 confidence,
             )) => {
-                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type}), None, true).await?;
+                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "workspace_id": workspace_id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type, "confidence": confidence}), None, true).await?;
                 record_audit(
                     &mut tx,
                     workspace_id,
@@ -2441,7 +2802,7 @@ impl AdminStore for PostgresStore {
             // Preserve the originator's event id (dedupe key) but assign a
             // fresh local sequence; inbound events are not enqueued so they
             // cannot ship back to the origin.
-            let (_event_id, inserted) = record_memory_event(
+            let (event_id, inserted) = record_memory_event(
                 &mut tx,
                 workspace_id,
                 None,
@@ -2456,6 +2817,19 @@ impl AdminStore for PostgresStore {
             .await?;
             if inserted {
                 accepted += 1;
+                // Materialize the replicated event into the operational read
+                // models in the same transaction. Projection is idempotent and
+                // skips events whose prerequisite rows are absent (out-of-order
+                // delivery); such events stay in the ledger and are reapplied
+                // in order by replay_workspace.
+                let _ = project_event(
+                    &mut tx,
+                    workspace_id,
+                    event_id,
+                    &event.event_type,
+                    &event.payload,
+                )
+                .await;
             } else {
                 skipped += 1;
             }
@@ -2546,9 +2920,10 @@ fn memory_from_row(row: &PgRow) -> StoreResult<Memory> {
 mod tests {
     use super::*;
     use crate::auth::Principal;
-    use crate::store::AdminStore;
+    use crate::store::{AdminStore, MemoryTransition, OrganizationRow, WorkspaceRow};
     use chrono::Utc;
-    use continuum_core::{AgentId, RelationType};
+    use continuum_core::{AgentId, OrganizationId, RelationType};
+    use continuum_memory::MemoryRelation;
 
     /// Serializes the DB tests: one corrupt-row test would otherwise poison
     /// `list_memories` in every test running in parallel.
@@ -4795,7 +5170,6 @@ mod tests {
         let admin = sqlx::PgPool::connect(&admin_url)
             .await
             .expect("connect admin");
-        // Identifiers can't contain hyphens; sanitize to a safe unquoted name.
         let safe_tag: String = tag
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -4814,9 +5188,23 @@ mod tests {
             .expect("create scratch database");
         admin.close().await;
         let url = with_db(base_url, &scratch);
-        let pool = sqlx::PgPool::connect(&url)
-            .await
-            .expect("connect scratch pool");
+        // Retry the connect briefly: a freshly CREATE DATABASEd database can
+        // transiently be invisible to a new connection on busy servers.
+        let pool = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut last = None;
+            for _ in 0..40 {
+                match sqlx::PgPool::connect(&url).await {
+                    Ok(p) => return p,
+                    Err(e) => {
+                        last = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }
+            panic!("connect scratch pool: {last:?}");
+        })
+        .await
+        .expect("scratch connect timeout");
         (pool, url)
     }
 
@@ -5021,7 +5409,7 @@ mod tests {
             eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
             return;
         };
-        let (pool, url) = create_scratch_db(&base, "upgrade").await;
+        let (pool, url) = create_scratch_db(&base, "zz1").await;
 
         // Prior version = current base minus the 007 model column (the delta
         // of the newest migration). Seed realistic rows, replay the full
@@ -5140,5 +5528,264 @@ mod tests {
         // 001-006 are idempotent; re-applying them (with DB substitution) must not fail.
         apply_migrations(&pool, &url, 6).await;
         pool.close().await;
+    }
+
+    // ---- Issue #16: two-node sync materialization (projection) ------------
+
+    async fn collect_events(
+        pool: &PgPool,
+        workspace_id: Uuid,
+    ) -> Vec<crate::store::SyncIngestEvent> {
+        let rows: Vec<(Uuid, String, String, Option<String>, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, event_type, source_type, source_ref, payload
+             FROM memory_events WHERE workspace_id = $1
+             ORDER BY sequence_number NULLS LAST, recorded_at",
+        )
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(event_id, event_type, source_type, source_ref, payload)| {
+                crate::store::SyncIngestEvent {
+                    event_id,
+                    event_type,
+                    source_type,
+                    source_ref,
+                    payload,
+                }
+            })
+            .collect()
+    }
+
+    async fn provision(
+        store: &PostgresStore,
+        principal: &Principal,
+        org_id: OrganizationId,
+        ws_id: WorkspaceId,
+    ) {
+        store
+            .insert_organization(
+                principal,
+                OrganizationRow {
+                    id: org_id,
+                    name: "o".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_workspace(
+                principal,
+                WorkspaceRow {
+                    id: ws_id,
+                    name: "ws".into(),
+                    organization_id: Some(org_id),
+                    scope: "private".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_two_node_materializes_memory_relation_and_transition() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let (pool_a, url_a) = create_scratch_db(&base, "zz1").await;
+        build_prior(&pool_a, &url_a).await;
+        apply_migrations(&pool_a, &url_a, migration_files().len()).await;
+        let store_a = PostgresStore::connect(&url_a).await.expect("store A");
+        let (pool_b, url_b) = create_scratch_db(&base, "zz2").await;
+        build_prior(&pool_b, &url_b).await;
+        apply_migrations(&pool_b, &url_b, migration_files().len()).await;
+        let store_b = PostgresStore::connect(&url_b).await.expect("store B");
+
+        let org_id = OrganizationId::now_v7();
+        let ws_id = WorkspaceId::now_v7();
+        provision(&store_a, &principal, org_id, ws_id).await;
+
+        // Build memory + relation + a verified transition on node A.
+        let mk = |title: &str, content: &str| {
+            let mut m = Memory::new_candidate(
+                MemoryId::now_v7(),
+                ws_id,
+                None,
+                "fact".into(),
+                title.into(),
+                content.into(),
+            );
+            m.accept().unwrap();
+            m
+        };
+        let m1 = mk("alpha", "alpha content");
+        let m2 = mk("beta", "beta content");
+        let m1 = store_a.insert_memory(&principal, m1).await.unwrap();
+        let m2 = store_a.insert_memory(&principal, m2).await.unwrap();
+        store_a
+            .transition_memory(&principal, m1.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        let rel = MemoryRelation {
+            id: Uuid::now_v7(),
+            workspace_id: ws_id,
+            source_memory_id: m1.id,
+            target_memory_id: m2.id,
+            relation_type: RelationType::RelatedTo,
+            confidence: Some(0.8),
+        };
+        store_a.insert_relation(&principal, rel).await.unwrap();
+
+        // Provision the same workspace on node B, then replicate A's events.
+        provision(&store_b, &principal, org_id, ws_id).await;
+        let events = collect_events(&pool_a, ws_id).await;
+        let resp = store_b
+            .ingest_events(&principal, ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.accepted,
+            events.len() as i64,
+            "all events accepted on B"
+        );
+        assert_eq!(resp.skipped, 0);
+
+        // B has the memories with full content and the verified transition applied.
+        let b1 = store_b
+            .get_memory(&principal, m1.id)
+            .await
+            .unwrap()
+            .expect("m1 on B");
+        assert_eq!(b1.content, "alpha content");
+        assert_eq!(b1.lifecycle_status, MemoryLifecycleState::Verified);
+        let b2 = store_b
+            .get_memory(&principal, m2.id)
+            .await
+            .unwrap()
+            .expect("m2 on B");
+        assert_eq!(b2.content, "beta content");
+        assert_eq!(
+            b2.lifecycle_status,
+            MemoryLifecycleState::Accepted,
+            "accepted memory materialized"
+        );
+
+        // The relation materialized on B with confidence.
+        let (rel_count, rel_conf): (i64, Option<f64>) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(confidence::float8) FROM memory_relations
+             WHERE source_memory_id = $1 AND target_memory_id = $2 AND relation_type = 'RELATED_TO'",
+        )
+        .bind(m1.id).bind(m2.id)
+        .fetch_one(&pool_b).await.unwrap();
+        assert_eq!(rel_count, 1, "relation materialized on B");
+        assert!(
+            (rel_conf.unwrap() - 0.8).abs() < 1e-9,
+            "relation confidence preserved"
+        );
+
+        // Duplicate delivery is idempotent: everything skipped, state unchanged.
+        let resp2 = store_b
+            .ingest_events(&principal, ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(resp2.accepted, 0, "re-delivery skipped");
+        assert_eq!(resp2.skipped, events.len() as i64);
+        let b1_again = store_b
+            .get_memory(&principal, m1.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b1_again.lifecycle_status, MemoryLifecycleState::Verified);
+        pool_a.close().await;
+        pool_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_out_of_order_recovers_via_replay() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let (pool_a, url_a) = create_scratch_db(&base, "zz3").await;
+        build_prior(&pool_a, &url_a).await;
+        apply_migrations(&pool_a, &url_a, migration_files().len()).await;
+        let store_a = PostgresStore::connect(&url_a).await.expect("store A");
+        let (pool_c, url_c) = create_scratch_db(&base, "zz4").await;
+        build_prior(&pool_c, &url_c).await;
+        apply_migrations(&pool_c, &url_c, migration_files().len()).await;
+        let store_c = PostgresStore::connect(&url_c).await.expect("store C");
+
+        let org_id = OrganizationId::now_v7();
+        let ws_id = WorkspaceId::now_v7();
+        provision(&store_a, &principal, org_id, ws_id).await;
+        let mut m = Memory::new_candidate(
+            MemoryId::now_v7(),
+            ws_id,
+            None,
+            "fact".into(),
+            "gamma".into(),
+            "gamma content".into(),
+        );
+        m.accept().unwrap();
+        let m = store_a.insert_memory(&principal, m).await.unwrap();
+        store_a
+            .transition_memory(&principal, m.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+
+        provision(&store_c, &principal, org_id, ws_id).await;
+        let events = collect_events(&pool_a, ws_id).await;
+        // Deliver in reverse order (verified before created) to simulate
+        // out-of-order arrival; ingest must not corrupt and replay must converge.
+        let reversed: Vec<_> = events.iter().rev().cloned().collect();
+        let resp = store_c
+            .ingest_events(&principal, ws_id, &reversed)
+            .await
+            .unwrap();
+        assert_eq!(resp.accepted, events.len() as i64);
+
+        // Before replay, the out-of-order transition is not applied (memory was
+        // missing when it arrived) but the ledger is intact and uncorrupted.
+        let before = store_c
+            .get_memory(&principal, m.id)
+            .await
+            .unwrap()
+            .expect("memory present after created");
+        assert_ne!(
+            before.lifecycle_status,
+            MemoryLifecycleState::Verified,
+            "transition deferred while out of order"
+        );
+
+        // Replay in order applies the deferred transition.
+        let applied = replay_workspace(&pool_c, &principal, ws_id).await.unwrap();
+        assert!(applied >= 1, "replay applied at least one deferred event");
+        let after = store_c.get_memory(&principal, m.id).await.unwrap().unwrap();
+        assert_eq!(
+            after.lifecycle_status,
+            MemoryLifecycleState::Verified,
+            "replay converged to verified"
+        );
+
+        // Replay is idempotent: a second run applies nothing new that changes state.
+        let applied2 = replay_workspace(&pool_c, &principal, ws_id).await.unwrap();
+        assert_eq!(
+            store_c
+                .get_memory(&principal, m.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            MemoryLifecycleState::Verified
+        );
+        let _ = applied2;
+        pool_a.close().await;
+        pool_c.close().await;
     }
 }
