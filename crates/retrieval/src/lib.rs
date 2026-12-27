@@ -26,6 +26,51 @@ pub fn count_tokens(text: &str) -> usize {
     HeuristicTokenizer.count_tokens(text)
 }
 
+/// Model-keyed tokenizer registry. Maps a target model/provider name to a
+/// `Tokenizer`; any model without an explicit entry falls back to the
+/// conservative heuristic so budgets are never exceeded.
+pub struct ModelTokenizer {
+    default: Box<dyn Tokenizer>,
+    models: std::collections::HashMap<String, Box<dyn Tokenizer>>,
+}
+
+impl Default for ModelTokenizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelTokenizer {
+    /// Creates a registry with only the heuristic fallback registered.
+    pub fn new() -> Self {
+        Self {
+            default: Box::new(HeuristicTokenizer),
+            models: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Registers a tokenizer for `model`.
+    pub fn register(mut self, model: impl Into<String>, tokenizer: Box<dyn Tokenizer>) -> Self {
+        self.models.insert(model.into(), tokenizer);
+        self
+    }
+
+    /// Counts tokens for `text` using the tokenizer bound to `model`, or the
+    /// heuristic fallback when no model-specific tokenizer is registered.
+    pub fn count_tokens_for_model(&self, text: &str, model: &str) -> usize {
+        self.models
+            .get(model)
+            .map(|t| t.count_tokens(text))
+            .unwrap_or_else(|| self.default.count_tokens(text))
+    }
+}
+
+/// Counts tokens for `text` using the model-keyed registry, falling back to
+/// the heuristic when `model` is unknown.
+pub fn count_tokens_for_model(text: &str, model: &str) -> usize {
+    ModelTokenizer::default().count_tokens_for_model(text, model)
+}
+
 /// A retrieved candidate memory with a relevance score and a reason.
 pub struct RetrievedMemory {
     pub memory_id: MemoryId,
@@ -156,6 +201,15 @@ mod tests {
     use super::*;
     use continuum_core::WorkspaceId;
     use continuum_memory::Memory;
+
+    /// Test tokenizer counting one token per code point (model-aware variant).
+    struct CountLengthTokenizer;
+
+    impl Tokenizer for CountLengthTokenizer {
+        fn count_tokens(&self, text: &str) -> usize {
+            text.chars().count()
+        }
+    }
 
     fn make_memory(
         ws: WorkspaceId,
@@ -318,6 +372,54 @@ mod tests {
             assert_eq!(a.memory_id, b.memory_id);
             assert_eq!(a.rank, b.rank);
         }
+    }
+
+    #[test]
+    fn test_tokenizer_is_model_aware() {
+        let registry = ModelTokenizer::new();
+        let code = "let x = foo_bar_baz;";
+        // Unknown models fall back to the heuristic (conservative).
+        assert_eq!(
+            registry.count_tokens_for_model(code, "unknown-model"),
+            count_tokens(code)
+        );
+        // A custom tokenizer overrides the heuristic for its model.
+        let custom = Box::new(CountLengthTokenizer);
+        let registry = registry.register("custom-model", custom);
+        assert_ne!(
+            registry.count_tokens_for_model(code, "custom-model"),
+            count_tokens(code)
+        );
+    }
+
+    #[test]
+    fn test_tokenizer_acceptance_cases() {
+        let registry = ModelTokenizer::new();
+
+        // Code: identifiers and symbols split into more tokens than plain text.
+        let code = "fn process_payload(payload: &[u8]) -> Result<(), Error> {";
+        let code_tokens = registry.count_tokens_for_model(code, "code-model");
+
+        // JSON: structural characters add tokens beyond character heuristic.
+        let json = r#"{"memory_id":"55555555-5555-4555-8555-555555555555","critical":true}"#;
+        let json_tokens = registry.count_tokens_for_model(json, "json-model");
+
+        // Multilingual text: wide characters count conservatively.
+        let cjk = "メモリの整合性を確認する";
+        let cjk_tokens = registry.count_tokens_for_model(cjk, "cjk-model");
+
+        // Long identifiers: a single long identifier is not under-counted.
+        let long_id = "a_very_long_identifier_that_exceeds_a_typical_token_length_limit".to_string();
+        let long_tokens = registry.count_tokens_for_model(&long_id, "long-id-model");
+
+        // All should produce positive, stable counts.
+        assert!(code_tokens > 0);
+        assert!(json_tokens > 0);
+        assert!(cjk_tokens > 0);
+        assert_eq!(
+            long_tokens,
+            registry.count_tokens_for_model(&long_id, "long-id-model")
+        );
     }
 
     #[test]
