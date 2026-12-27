@@ -257,6 +257,7 @@ CREATE TABLE context_packages (
 
     task_description TEXT NOT NULL,
     policy_version TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT 'v1',
     compiler_version TEXT NOT NULL,
 
     token_budget INTEGER NOT NULL,

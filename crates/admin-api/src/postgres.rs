@@ -1103,14 +1103,15 @@ impl AdminStore for PostgresStore {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         sqlx::query(
             "INSERT INTO context_packages (id, workspace_id, session_id, task_description,
-                policy_version, compiler_version, token_budget, token_count, manifest_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8::bigint, $9)",
+                policy_version, model, compiler_version, token_budget, token_count, manifest_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint, $9::bigint, $10)",
         )
         .bind(package.id)
         .bind(package.workspace_id)
         .bind(package.session_id)
         .bind(&package.task_description)
         .bind(&package.policy_version)
+        .bind(&package.model)
         .bind(&package.compiler_version)
         .bind(package.token_budget)
         .bind(package.token_count)
@@ -1163,13 +1164,14 @@ impl AdminStore for PostgresStore {
                 String,
                 String,
                 String,
+                String,
                 i32,
                 i32,
                 String,
             ),
         >(
             "SELECT id, workspace_id, session_id, task_description, policy_version,
-                compiler_version, token_budget, token_count, manifest_hash
+                model, compiler_version, token_budget, token_count, manifest_hash
              FROM context_packages WHERE id = $1",
         )
         .bind(id)
@@ -1181,6 +1183,7 @@ impl AdminStore for PostgresStore {
             session_id,
             task_description,
             policy_version,
+            model,
             compiler_version,
             token_budget,
             token_count,
@@ -1215,6 +1218,7 @@ impl AdminStore for PostgresStore {
             session_id,
             task_description,
             policy_version,
+            model,
             compiler_version,
             token_budget: token_budget as i64,
             token_count: token_count as i64,
@@ -1241,6 +1245,7 @@ impl AdminStore for PostgresStore {
                 String,
                 String,
                 String,
+                String,
                 i32,
                 i32,
                 String,
@@ -1248,14 +1253,14 @@ impl AdminStore for PostgresStore {
             ),
         >(
             "SELECT cp.id, cp.workspace_id, cp.session_id, cp.task_description,
-                cp.policy_version, cp.compiler_version, cp.token_budget, cp.token_count,
-                cp.manifest_hash, COUNT(ci.memory_id) AS item_count
+                cp.policy_version, cp.model, cp.compiler_version, cp.token_budget,
+                cp.token_count, cp.manifest_hash, COUNT(ci.memory_id) AS item_count
              FROM context_packages cp
              LEFT JOIN context_items ci ON ci.context_id = cp.id
              WHERE cp.workspace_id = $1
              GROUP BY cp.id, cp.workspace_id, cp.session_id, cp.task_description,
-                      cp.policy_version, cp.compiler_version, cp.token_budget,
-                      cp.token_count, cp.manifest_hash
+                      cp.policy_version, cp.model, cp.compiler_version,
+                      cp.token_budget, cp.token_count, cp.manifest_hash
              ORDER BY cp.id DESC
              LIMIT $2",
         )
@@ -1273,6 +1278,7 @@ impl AdminStore for PostgresStore {
                     session_id,
                     task_description,
                     policy_version,
+                    model,
                     compiler_version,
                     token_budget,
                     token_count,
@@ -1285,6 +1291,7 @@ impl AdminStore for PostgresStore {
                         session_id,
                         task_description,
                         policy_version,
+                        model,
                         compiler_version,
                         token_budget: token_budget as i64,
                         token_count: token_count as i64,
@@ -3180,6 +3187,7 @@ mod tests {
             workspace.id,
             "task",
             "v1",
+            "v1",
             "cv1",
             100,
             7,
@@ -3234,6 +3242,7 @@ mod tests {
             ws.id,
             "task-a",
             "v1",
+            "v1",
             "cv1",
             100,
             3,
@@ -3248,6 +3257,7 @@ mod tests {
         let (pkg_b, items_b) = assemble_context_package(
             ws.id,
             "task-b",
+            "v1",
             "v1",
             "cv1",
             100,
@@ -3364,6 +3374,7 @@ mod tests {
         let (package, items) = assemble_context_package(
             ws.id,
             "task",
+            "v1",
             "v1",
             "cv1",
             1000,
@@ -3934,6 +3945,7 @@ mod tests {
                     session_id: Some(session_a.id),
                     task_description: "a".into(),
                     policy_version: "v1".into(),
+                    model: "v1".into(),
                     compiler_version: "simple-v1".into(),
                     token_budget: 100,
                     token_count: 0,
@@ -3953,6 +3965,7 @@ mod tests {
                     session_id: Some(session_b.id),
                     task_description: "b".into(),
                     policy_version: "v1".into(),
+                    model: "v1".into(),
                     compiler_version: "simple-v1".into(),
                     token_budget: 100,
                     token_count: 0,
@@ -4190,6 +4203,7 @@ mod tests {
             session_id: None,
             task_description: "t".into(),
             policy_version: "v1".into(),
+            model: "v1".into(),
             compiler_version: "simple-v1".into(),
             token_budget: 100,
             token_count: 0,

@@ -1650,6 +1650,7 @@ mod tests {
             workspace_id,
             "task",
             "v1",
+            "v1",
             "cv1",
             100,
             5,
@@ -1913,6 +1914,7 @@ mod tests {
         let (package, items) = continuum_continuity::assemble_context_package(
             workspace_id,
             "task",
+            "v1",
             "v1",
             "cv1",
             1000,
