@@ -1933,6 +1933,12 @@ fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse { error: message }),
         ),
+        StoreError::Forbidden(cap) => (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: format!("missing required capability: {cap}"),
+            }),
+        ),
         StoreError::Database(message) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: message }),
@@ -2541,6 +2547,10 @@ mod tests {
     const WS_TOKEN: &str = "ws-token";
     const MGR_TOKEN: &str = "mgr-token";
     const WILDCARD_TOKEN: &str = "wild-token";
+    // #26: least-privilege agent principals.
+    const AGENT_READ_TOKEN: &str = "agent-read";
+    const AGENT_VERIFY_TOKEN: &str = "agent-verify";
+    const AGENT_WRITE_TOKEN: &str = "agent-write";
     const FIXTURE_ORG_A: &str = "11111111-1111-4111-8111-111111111111";
     const FIXTURE_ORG_B: &str = "22222222-2222-4222-8222-222222222222";
     const FIXTURE_WS_A: &str = "33333333-3333-4333-8333-333333333333";
@@ -2552,7 +2562,10 @@ mod tests {
                 {{"token":"{ORG_TOKEN}","organization_ids":["{FIXTURE_ORG_A}"],"workspace_ids":[],"manage_orgs":false}},
                 {{"token":"{WS_TOKEN}","organization_ids":[],"workspace_ids":["{FIXTURE_WS_A}"],"manage_orgs":false}},
                 {{"token":"{MGR_TOKEN}","organization_ids":[],"workspace_ids":[],"manage_orgs":true}},
-                {{"token":"{WILDCARD_TOKEN}","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}}
+                {{"token":"{WILDCARD_TOKEN}","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}},
+                {{"token":"{AGENT_READ_TOKEN}","organization_ids":["{FIXTURE_ORG_A}"],"workspace_ids":["{FIXTURE_WS_A}"],"manage_orgs":false,"capabilities":["read"]}},
+                {{"token":"{AGENT_VERIFY_TOKEN}","organization_ids":["{FIXTURE_ORG_A}"],"workspace_ids":["{FIXTURE_WS_A}"],"manage_orgs":false,"capabilities":["verify"]}},
+                {{"token":"{AGENT_WRITE_TOKEN}","organization_ids":["{FIXTURE_ORG_A}"],"workspace_ids":["{FIXTURE_WS_A}"],"manage_orgs":false,"capabilities":["write"]}}
             ]"#
         ))
         .unwrap();
@@ -5152,5 +5165,321 @@ mod tests {
         let (status, _) =
             json_request(&router, "POST", "/sync/ingest", Some(WS_TOKEN), Some(&body)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // #26: agent principals are least-privilege. A read-only agent can read
+    // but cannot write, verify, administer sync, or ingest; a verify agent
+    // can verify but not write or sync; a write agent can write but not
+    // verify or sync. Admin-only destructive ops remain admin-gated.
+
+    #[tokio::test]
+    async fn test_agent_read_only_can_read_but_not_write() {
+        let state = scoped_state();
+        seed_tenants(&state).await;
+        let router = AdminApiServer::router(state.clone());
+        let memory = store_active_memory(
+            &state,
+            Uuid::parse_str(FIXTURE_WS_A).unwrap(),
+            "m",
+            "content",
+        )
+        .await;
+
+        // Read is allowed within the agent's scope.
+        let (status, body) = json_request(
+            &router,
+            "GET",
+            &format!("/memories/{}", memory.id),
+            Some(AGENT_READ_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["title"], "m");
+
+        // Every mutating path is forbidden for a read-only agent.
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/memories".to_string(),
+                Some(
+                    format!(
+                        r#"{{"workspace_id":"{FIXTURE_WS_A}","memory_type":"fact","title":"x","content":"y"}}"#
+                    )
+                    .to_string(),
+                ),
+            ),
+            (
+                "POST",
+                format!("/memories/{}/verify", memory.id),
+                Some(r#"{"verified":true,"force":true}"#.to_string()),
+            ),
+            (
+                "POST",
+                format!("/memories/{}/evidence", memory.id),
+                Some(
+                    serde_json::json!({
+                        "evidence_type": "test",
+                        "evidence_ref": "agent",
+                        "relationship": "supports"
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                "POST",
+                format!("/memories/{}/archive", memory.id),
+                None,
+            ),
+            (
+                "DELETE",
+                format!("/memories/{}", memory.id),
+                None,
+            ),
+            (
+                "POST",
+                "/sync/ingest".to_string(),
+                Some(
+                    serde_json::json!({
+                        "workspace_id": FIXTURE_WS_A,
+                        "events": []
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                "POST",
+                "/sync/ack".to_string(),
+                Some(
+                    serde_json::json!({
+                        "node_id": "00000000-0000-4000-8000-000000000001",
+                        "workspace_id": FIXTURE_WS_A,
+                        "sequence_number": 0
+                    })
+                    .to_string(),
+                ),
+            ),
+        ] {
+            let (status, _) =
+                json_request(&router, method, &uri, Some(AGENT_READ_TOKEN), body.as_deref())
+                    .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} should be forbidden");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_verify_can_verify_but_not_write_or_sync() {
+        let state = scoped_state();
+        seed_tenants(&state).await;
+        let router = AdminApiServer::router(state.clone());
+        // Create an accepted (not active) memory: verifying requires the
+        // pre-active lifecycle state.
+        let mut memory = Memory::new_candidate(
+            Uuid::now_v7(),
+            Uuid::parse_str(FIXTURE_WS_A).unwrap(),
+            None,
+            "fact".to_string(),
+            "m".to_string(),
+            "content".to_string(),
+        );
+        memory.accept().unwrap();
+        state
+            .store
+            .insert_memory(&principal(), memory.clone())
+            .await
+            .unwrap();
+
+        // Verify is allowed (with force so it does not require evidence).
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{}/verify", memory.id),
+            Some(AGENT_VERIFY_TOKEN),
+            Some(r#"{"verified":true,"force":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "verify body: {body}");
+        assert_eq!(body["lifecycle_status"], "verified");
+
+        // A verify agent cannot write memories or ingest sync.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(AGENT_VERIFY_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{FIXTURE_WS_A}","memory_type":"fact","title":"x","content":"y"}}"#
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let batch = serde_json::json!({"workspace_id": FIXTURE_WS_A, "events": []}).to_string();
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/sync/ingest",
+            Some(AGENT_VERIFY_TOKEN),
+            Some(&batch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_agent_write_can_write_but_not_verify_or_sync() {
+        let state = scoped_state();
+        seed_tenants(&state).await;
+        let router = AdminApiServer::router(state.clone());
+
+        // Write is allowed.
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(AGENT_WRITE_TOKEN),
+            Some(
+                format!(
+                    r#"{{"workspace_id":"{FIXTURE_WS_A}","memory_type":"fact","title":"w","content":"written by agent"}}"#
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let memory_id = body["id"].as_str().unwrap().to_string();
+
+        // A write agent cannot verify or ingest sync.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{memory_id}/verify"),
+            Some(AGENT_WRITE_TOKEN),
+            Some(r#"{"verified":true,"force":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let batch = serde_json::json!({"workspace_id": FIXTURE_WS_A, "events": []}).to_string();
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/sync/ingest",
+            Some(AGENT_WRITE_TOKEN),
+            Some(&batch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_store_enforces_capabilities_directly() {
+        // Defense in depth: the store itself refuses operations the principal
+        // lacks a capability for, independent of the HTTP layer.
+        let store = store::InMemoryStore::new();
+        let org = Uuid::now_v7();
+        let ws = Uuid::now_v7();
+        let mut memory = Memory::new_candidate(
+            Uuid::now_v7(),
+            ws,
+            None,
+            "fact".to_string(),
+            "t".to_string(),
+            "c".to_string(),
+        );
+        memory.accept().unwrap();
+        let memory_id = memory.id;
+
+        let read_only = auth::Principal::scoped_with_capabilities(
+            std::collections::HashSet::from([org]),
+            std::collections::HashSet::from([ws]),
+            vec![auth::Capability::Read],
+        );
+        let verify_only = auth::Principal::scoped_with_capabilities(
+            std::collections::HashSet::from([org]),
+            std::collections::HashSet::from([ws]),
+            vec![auth::Capability::Verify],
+        );
+        let admin = auth::Principal::wildcard_principal();
+        // Seed the org/workspace the memory belongs to.
+        store
+            .insert_organization(
+                &admin,
+                store::OrganizationRow {
+                    id: org,
+                    name: "o".into(),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_workspace(
+                &admin,
+                store::WorkspaceRow {
+                    id: ws,
+                    name: "w".into(),
+                    organization_id: Some(org),
+                    scope: "private".into(),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Read-only cannot write or verify, even before the row exists.
+        assert!(matches!(
+            store.insert_memory(&read_only, memory.clone()).await,
+            Err(store::StoreError::Forbidden(_))
+        ));
+        assert!(matches!(
+            store
+                .transition_memory(&read_only, memory_id, store::MemoryTransition::Verify(true))
+                .await,
+            Err(store::StoreError::Forbidden(_))
+        ));
+
+        // Seed with a full-access principal, then read-only can read.
+        store.insert_memory(&admin, memory.clone()).await.unwrap();
+        assert!(store
+            .get_memory(&read_only, memory_id)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Verify-only can verify, but cannot write.
+        let verified = store
+            .transition_memory(
+                &verify_only,
+                memory_id,
+                store::MemoryTransition::Verify(true),
+            )
+            .await;
+        assert!(verified.is_ok(), "verify-only should verify: {verified:?}");
+        assert!(matches!(
+            store.insert_memory(&verify_only, memory).await,
+            Err(store::StoreError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_auth_config_rejects_unknown_capability() {
+        let err = auth::AuthConfig::parse_str(
+            r#"[{"token":"t","workspace_ids":["*"],"capabilities":["write","bogus"]}]"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown capability 'bogus'"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_auth_config_empty_capabilities_is_full() {
+        // Backward compatibility: a token without capabilities is full-access.
+        let auth = auth::AuthConfig::parse_str(r#"[{"token":"t","workspace_ids":["*"]}]"#).unwrap();
+        let principal = auth.principal("t").expect("authenticate");
+        assert!(principal.can(auth::Capability::SyncAdmin));
+        assert!(principal.can(auth::Capability::Write));
     }
 }

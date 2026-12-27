@@ -619,6 +619,7 @@ impl AdminStore for PostgresStore {
     }
 
     async fn insert_memory(&self, principal: &Principal, memory: Memory) -> StoreResult<Memory> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let workspace_exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
@@ -789,6 +790,12 @@ impl AdminStore for PostgresStore {
         id: MemoryId,
         transition: MemoryTransition,
     ) -> StoreResult<Memory> {
+        match transition {
+            crate::store::MemoryTransition::Verify(_) => {
+                crate::store::ensure_capability(principal, crate::auth::Capability::Verify)?
+            }
+            _ => crate::store::ensure_capability(principal, crate::auth::Capability::Write)?,
+        }
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -922,6 +929,7 @@ impl AdminStore for PostgresStore {
         superseded_by: MemoryId,
         reason: Option<String>,
     ) -> StoreResult<Memory> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let target_row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -1031,6 +1039,7 @@ impl AdminStore for PostgresStore {
         id: MemoryId,
         contested: bool,
     ) -> StoreResult<Memory> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -1297,6 +1306,7 @@ impl AdminStore for PostgresStore {
     }
 
     async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -1558,6 +1568,7 @@ impl AdminStore for PostgresStore {
         source_id: MemoryId,
         target_id: MemoryId,
     ) -> StoreResult<Memory> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
         if source_id == target_id {
             return self
                 .get_memory(principal, target_id)
@@ -1874,6 +1885,7 @@ impl AdminStore for PostgresStore {
         principal: &Principal,
         row: crate::store::MemoryEvidenceRow,
     ) -> StoreResult<crate::store::MemoryEvidenceRow> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let inserted = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Option<Uuid>, String, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String, DateTime<Utc>)>(
             "INSERT INTO memory_evidence (id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata, created_at)
@@ -2248,6 +2260,7 @@ impl AdminStore for PostgresStore {
         workspace_id: Uuid,
         sequence: i64,
     ) -> StoreResult<i64> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Verify the workspace is visible under this principal's scope before
         // touching the cursor (RLS enforces this on sync_cursors as well).
@@ -2283,6 +2296,7 @@ impl AdminStore for PostgresStore {
         _claim_ttl_secs: i64,
         max_attempts: i64,
     ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Lock and mark candidate rows so concurrent consumers skip them.
         let claimed_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -2417,6 +2431,7 @@ impl AdminStore for PostgresStore {
         workspace_id: Uuid,
         events: &[crate::store::SyncIngestEvent],
     ) -> StoreResult<crate::store::SyncIngestResponse> {
+        crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // RLS scopes the workspace read; an invisible workspace is not
         // ingestible.
