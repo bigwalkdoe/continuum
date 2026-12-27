@@ -513,6 +513,32 @@ USING hnsw (embedding vector_cosine_ops);
 
 For production, the example uses a fixed 1536-dimensional embedding column. If supporting multiple dimensions, create separate tables or model-specific partitions. Do not silently mix incompatible embeddings.
 
+Hybrid retrieval and ranking (issue #20)
+
+The active retrieval engine combines several signals into one explainable
+score rather than relying on lexical substring matching alone:
+
+- **Lexical** overlap between the task and the memory text (token overlap).
+- **Semantic** cosine similarity between the task and memory embeddings. When
+  pgvector is available, similarities come from the `memory_embeddings`
+  candidate path (`embedding <=> query`, filtered by workspace and lifecycle);
+  otherwise they are computed in-process by the configured
+  [`EmbeddingProvider`](crates/retrieval/src/lib.rs). The hash provider is a
+  deterministic stand-in for tests/offline use; plug in a model-backed
+  provider for real semantic coverage.
+- **Recency**, **confidence**, **lifecycle** (Active/Verified eligible), and
+  **provenance** (authority) signals.
+
+`HybridRetrievalEngine` (crates/retrieval) blends these with configurable
+weights (default lexical 0.30, semantic 0.35, recency 0.15, confidence 0.10,
+lifecycle 0.10, authority 0.05) as a weighted mean over the components
+present, renormalizing when a component is unavailable (for example when no
+embedding provider is configured). Every result exposes its per-component
+scores and total in `inclusion_reason` for explainability. Candidate
+generation and all ranking are filtered to the caller's workspace before any
+result is exposed, and PostgreSQL row-level security enforces tenant
+isolation at the data layer.
+
 Evidence and verification
 
 CREATE TABLE memory_evidence (

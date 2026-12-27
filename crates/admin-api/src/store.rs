@@ -76,6 +76,14 @@ pub struct ContextPackageSummary {
 /// enforces tenant scope, not just the HTTP layer.
 #[async_trait]
 pub trait AdminStore: Send + Sync {
+    /// The pool backing this store, when it is a Postgres store with a live
+    /// connection pool. Used by features that need SQL access beyond the trait
+    /// surface (for example the pgvector semantic candidate path). Returns
+    /// `None` for in-memory stores.
+    fn pg_pool(&self) -> Option<&sqlx::PgPool> {
+        None
+    }
+
     async fn insert_organization(
         &self,
         principal: &Principal,
