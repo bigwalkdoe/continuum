@@ -1679,9 +1679,9 @@ impl AdminStore for PostgresStore {
             ));
         }
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -2616,12 +2616,11 @@ impl AdminStore for PostgresStore {
             }
             _ => error.into(),
         })?;
-        let project_id: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
-            "SELECT project_id FROM memories WHERE id = $1",
-        )
-        .bind(inserted.1)
-        .fetch_one(&mut *tx)
-        .await?;
+        let project_id: Option<Uuid> =
+            sqlx::query_scalar::<_, Option<Uuid>>("SELECT project_id FROM memories WHERE id = $1")
+                .bind(inserted.1)
+                .fetch_one(&mut *tx)
+                .await?;
 
         let (sync_event_id, _inserted_event) = record_memory_event(
             &mut tx,
