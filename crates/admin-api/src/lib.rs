@@ -1479,7 +1479,8 @@ async fn compile_context(
     let mut next_rank: i64 = 1;
 
     for m in &critical_memories {
-        let cost = (m.title.chars().count() + m.content.chars().count()) as i64;
+        let cost =
+            (count_tokens_for_model(&m.title, &policy_version) + count_tokens_for_model(&m.content, &policy_version)) as i64;
         critical_cost += cost;
         ranked.push((
             m.id,
