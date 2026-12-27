@@ -23,7 +23,7 @@ jobs:
         env:
           POSTGRES_DB: continuum
           POSTGRES_USER: continuum
-          POSTGRES_PASSWORD: continuum
+          POSTGRES_PASSWORD: ${{ env.CONTINUUM_POSTGRES_PASSWORD }}
         ports:
           - "5432:5432"
         options: >-
@@ -32,7 +32,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgres://<redacted>:<redacted>@localhost:5432/continuum
+      CONTINUUM_POSTGRES_PASSWORD: ci
+      DATABASE_URL: postgres://continuum_app:${{ env.CONTINUUM_POSTGRES_PASSWORD }}@localhost:5432/continuum
     steps:
       - name: Checkout
         uses: actions/checkout@v7
