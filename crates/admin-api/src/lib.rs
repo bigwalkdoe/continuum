@@ -23,7 +23,7 @@ use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage
 use continuum_core::{MemoryId, MemoryLifecycleState, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
-use continuum_retrieval::{RetrievalEngine, SimpleRetrievalEngine};
+use continuum_retrieval::{count_tokens_for_model, RetrievalEngine, SimpleRetrievalEngine};
 use continuum_verification::VerificationEngine;
 use sha2::Digest;
 use uuid::Uuid;
@@ -1479,8 +1479,8 @@ async fn compile_context(
     let mut next_rank: i64 = 1;
 
     for m in &critical_memories {
-        let cost =
-            (count_tokens_for_model(&m.title, &policy_version) + count_tokens_for_model(&m.content, &policy_version)) as i64;
+        let cost = (count_tokens_for_model(&m.title, &policy_version)
+            + count_tokens_for_model(&m.content, &policy_version)) as i64;
         critical_cost += cost;
         ranked.push((
             m.id,
@@ -3333,7 +3333,7 @@ mod tests {
         let (status, body) = post_context(
             &router,
             format!(
-                r#"{{"workspace_id":"{workspace_id}","task_description":"routine","token_budget":30}}"#
+                r#"{{"workspace_id":"{workspace_id}","task_description":"routine","token_budget":5}}"#
             ),
         )
         .await;
@@ -3346,8 +3346,9 @@ mod tests {
             items[0]["inclusion_reason"].as_str().unwrap(),
             "critical policy enforcement"
         );
-        // Token count reflects the critical memory even though over budget.
-        assert_eq!(body["package"]["token_count"].as_i64().unwrap(), 67);
+        // Token count reflects the critical memory even though over budget
+        // (title 7 tokens + content 10 tokens with the heuristic tokenizer).
+        assert_eq!(body["package"]["token_count"].as_i64().unwrap(), 17);
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ pub struct HeuristicTokenizer;
 
 impl Tokenizer for HeuristicTokenizer {
     fn count_tokens(&self, text: &str) -> usize {
-        (text.chars().count() + 3) / 4
+        text.chars().count().div_ceil(4)
     }
 }
 
@@ -409,7 +409,8 @@ mod tests {
         let cjk_tokens = registry.count_tokens_for_model(cjk, "cjk-model");
 
         // Long identifiers: a single long identifier is not under-counted.
-        let long_id = "a_very_long_identifier_that_exceeds_a_typical_token_length_limit".to_string();
+        let long_id =
+            "a_very_long_identifier_that_exceeds_a_typical_token_length_limit".to_string();
         let long_tokens = registry.count_tokens_for_model(&long_id, "long-id-model");
 
         // All should produce positive, stable counts.
