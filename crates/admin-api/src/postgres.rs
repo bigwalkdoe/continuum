@@ -2562,7 +2562,14 @@ impl AdminStore for PostgresStore {
         id: MemoryId,
         contested: bool,
     ) -> StoreResult<Memory> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
+        authorize_memory_pg(
+            &self.pool,
+            principal,
+            id,
+            "contest_memory",
+            crate::auth::Capability::Write,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -4174,7 +4181,46 @@ impl AdminStore for PostgresStore {
         _claim_ttl_secs: i64,
         max_attempts: i64,
     ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
+        match workspace_id {
+            Some(ws) => {
+                authorize_pg(
+                    &self.pool,
+                    principal,
+                    Some(ws),
+                    "sync_outbox",
+                    None,
+                    "claim_sync_outbox",
+                    crate::auth::Capability::SyncAdmin,
+                )
+                .await?;
+            }
+            None => {
+                // A credential must name an explicit workspace: a multi-workspace
+                // ("all") claim by an agent credential is cross-tenant by nature
+                // and would leak rows when RLS is bypassed, so fail closed and
+                // audit. Non-credential principals keep the prior capability-only
+                // behavior (RLS scopes their claim query).
+                if principal.is_credential() {
+                    if let Some(aw) = actor_workspace(principal) {
+                        let _ = record_authz_decision(
+                            &self.pool,
+                            principal,
+                            aw,
+                            "sync_outbox",
+                            None,
+                            "claim_sync_outbox",
+                            crate::auth::Capability::SyncAdmin,
+                            false,
+                        )
+                        .await;
+                    }
+                    return Err(StoreError::Forbidden(
+                        "claim_sync_outbox requires an explicit workspace for credentials",
+                    ));
+                }
+                crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
+            }
+        }
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Lock and mark candidate rows so concurrent consumers skip them.
         let claimed_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -5631,6 +5677,344 @@ mod tests {
             denial_count, 0,
             "nonexistent id should not produce a cross-tenant denial audit"
         );
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_contest_cross_workspace() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let ws_a = a_workspace(&store, &admin).await;
+        let ws_b = a_workspace(&store, &admin).await;
+
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    name: "contest-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let issued = store
+            .issue_credential(
+                &wildcard_principal(),
+                crate::store::NewCredential {
+                    agent_id: agent.id,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let cred = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .expect("credential principal");
+        let cred_id = issued.summary.id;
+
+        let active = |ws: Uuid| {
+            let mut m = a_memory(ws);
+            m.accept().unwrap();
+            m.verify(true).unwrap();
+            m.activate().unwrap();
+            m
+        };
+        let ws_b_mem = store.insert_memory(&admin, active(ws_b.id)).await.unwrap();
+        let ws_a_mem = store.insert_memory(&admin, active(ws_a.id)).await.unwrap();
+
+        // Cross-tenant: contest a ws B memory -> Forbidden + denial audit, not contested.
+        let cross = store.contest_memory(&cred, ws_b_mem.id, true).await;
+        assert!(
+            matches!(cross, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant contest should be Forbidden, got {cross:?}"
+        );
+        // Same-workspace: contest a ws A memory -> succeeds (contested).
+        let same = store.contest_memory(&cred, ws_a_mem.id, true).await;
+        assert!(
+            same.is_ok(),
+            "same-workspace contest should succeed: {same:?}"
+        );
+        assert_eq!(
+            same.unwrap().lifecycle_status,
+            MemoryLifecycleState::Contested
+        );
+        // Nonexistent -> native NotFound, not fail-closed Forbidden, no denial audit.
+        let missing = Uuid::now_v7();
+        let none = store.contest_memory(&cred, missing, true).await;
+        assert!(
+            matches!(none, Err(crate::store::StoreError::NotFound(_))),
+            "nonexistent contest should be native NotFound, got {none:?}"
+        );
+
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        // ws B target must still be Active (cross-tenant contest did not mutate).
+        let ws_b_status: String =
+            sqlx::query_scalar("SELECT lifecycle_status::text FROM memories WHERE id = $1")
+                .bind(ws_b_mem.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            ws_b_status, "active",
+            "cross-tenant contest must not mutate ws B"
+        );
+
+        #[derive(sqlx::FromRow)]
+        struct AuditRow {
+            action: String,
+            resource_id: Option<Uuid>,
+            outcome: String,
+            capability: String,
+            operation: String,
+        }
+        let audits: Vec<AuditRow> = sqlx::query_as(
+            "SELECT action, resource_id, outcome, metadata->>'capability' AS capability,
+                    metadata->>'operation' AS operation
+             FROM audit_logs
+             WHERE action IN ('authz.allow','authz.denied') AND actor_id = $1",
+        )
+        .bind(format!("credential:{cred_id}"))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+
+        assert!(
+            audits.iter().any(|a| a.action == "authz.denied"
+                && a.operation == "contest_memory"
+                && a.capability == "write"
+                && a.resource_id == Some(ws_b_mem.id)),
+            "missing cross-tenant contest_memory denial audit"
+        );
+        let ws_b_denial = audits
+            .iter()
+            .find(|a| a.operation == "contest_memory" && a.resource_id == Some(ws_b_mem.id))
+            .expect("ws B contest denial row");
+        assert_eq!(ws_b_denial.outcome, "denied");
+        assert!(
+            !audits
+                .iter()
+                .any(|a| a.action == "authz.allow" && a.resource_id == Some(ws_b_mem.id)),
+            "must not record an allow for the ws B target"
+        );
+        assert!(
+            !audits
+                .iter()
+                .any(|a| a.resource_id == Some(missing) && a.action == "authz.denied"),
+            "nonexistent contest should not produce a denial audit"
+        );
+
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_claim_sync_outbox_cross_workspace() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let ws_a = a_workspace(&store, &admin).await;
+        let ws_b = a_workspace(&store, &admin).await;
+        let node = Uuid::now_v7();
+
+        // Seed one pending outbox row per workspace (memory_event + sync_outbox)
+        // with explicit ids and high sequence numbers (robust to shared-DB
+        // leftovers; assertions target the specific seeded rows).
+        let outbox_a_id = Uuid::now_v7();
+        let event_a_id = Uuid::now_v7();
+        let outbox_b_id = Uuid::now_v7();
+        let event_b_id = Uuid::now_v7();
+        {
+            let mut tx = store.pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO memory_events (id, workspace_id, sequence_number, event_type, source_type, source_ref, payload, payload_hash, occurred_at, recorded_at, schema_version)
+                 VALUES ($1,$2,900001,'memory.created','admin_api',NULL,'{}'::jsonb,'',now(),now(),1)",
+            )
+            .bind(event_a_id).bind(ws_a.id)
+            .execute(&mut *tx).await.unwrap();
+            sqlx::query(
+                "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+                 VALUES ($1,$2,$3,$4,900001,'pending',0)",
+            )
+            .bind(outbox_a_id).bind(event_a_id).bind(node).bind(ws_a.id)
+            .execute(&mut *tx).await.unwrap();
+            sqlx::query(
+                "INSERT INTO memory_events (id, workspace_id, sequence_number, event_type, source_type, source_ref, payload, payload_hash, occurred_at, recorded_at, schema_version)
+                 VALUES ($1,$2,900002,'memory.created','admin_api',NULL,'{}'::jsonb,'',now(),now(),1)",
+            )
+            .bind(event_b_id).bind(ws_b.id)
+            .execute(&mut *tx).await.unwrap();
+            sqlx::query(
+                "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+                 VALUES ($1,$2,$3,$4,900002,'pending',0)",
+            )
+            .bind(outbox_b_id).bind(event_b_id).bind(node).bind(ws_b.id)
+            .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    name: "sync-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let issued = store
+            .issue_credential(
+                &wildcard_principal(),
+                crate::store::NewCredential {
+                    agent_id: agent.id,
+                    capabilities: vec![crate::auth::Capability::SyncAdmin],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let cred = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .expect("credential principal");
+        let cred_id = issued.summary.id;
+
+        // Cross-tenant workspace -> Forbidden + denial audit; ws B row stays pending.
+        let cross = store
+            .claim_sync_outbox(&cred, node, Some(ws_b.id), 10, 300, 100)
+            .await;
+        assert!(
+            matches!(cross, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant claim should be Forbidden, got {cross:?}"
+        );
+        // Same-workspace -> Ok, claims the ws A row (sending); ws B stays pending.
+        let same = store
+            .claim_sync_outbox(&cred, node, Some(ws_a.id), 10, 300, 100)
+            .await;
+        let same_rows = same.expect("same-workspace claim should succeed");
+        assert!(
+            same_rows
+                .iter()
+                .any(|r| r.id == outbox_a_id && r.sync_status == "sending"),
+            "same-workspace claim should return the ws A row as sending"
+        );
+        // None for a credential -> Forbidden (fail-closed) + denial audit.
+        let none = store
+            .claim_sync_outbox(&cred, node, None, 10, 300, 100)
+            .await;
+        assert!(
+            matches!(none, Err(crate::store::StoreError::Forbidden(_))),
+            "credential None claim should be Forbidden, got {none:?}"
+        );
+
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // The seeded ws B row must still be pending (cross-tenant + None denied);
+        // the seeded ws A row must be sending (same-workspace claim).
+        let b_status: String =
+            sqlx::query_scalar("SELECT sync_status FROM sync_outbox WHERE id = $1")
+                .bind(outbox_b_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            b_status, "pending",
+            "cross-tenant/None claim must not claim the ws B row"
+        );
+        let a_status: String =
+            sqlx::query_scalar("SELECT sync_status FROM sync_outbox WHERE id = $1")
+                .bind(outbox_a_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            a_status, "sending",
+            "same-workspace claim should claim the ws A row"
+        );
+
+        #[derive(sqlx::FromRow)]
+        struct AuditRow {
+            action: String,
+            outcome: String,
+            capability: String,
+            operation: String,
+            resource_type: String,
+        }
+        let audits: Vec<AuditRow> = sqlx::query_as(
+            "SELECT action, outcome, metadata->>'capability' AS capability,
+                    metadata->>'operation' AS operation, resource_type
+             FROM audit_logs
+             WHERE action IN ('authz.allow','authz.denied') AND actor_id = $1",
+        )
+        .bind(format!("credential:{cred_id}"))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            audits.iter().any(|a| a.action == "authz.denied"
+                && a.operation == "claim_sync_outbox"
+                && a.capability == "sync_admin"
+                && a.resource_type == "sync_outbox"),
+            "missing cross-tenant/None claim_sync_outbox denial audit"
+        );
+        assert!(
+            audits.iter().any(|a| a.action == "authz.allow"
+                && a.operation == "claim_sync_outbox"
+                && a.capability == "sync_admin"),
+            "same-workspace claim_sync_outbox allow should be audited (high-impact)"
+        );
+        let deny_row = audits
+            .iter()
+            .find(|a| a.operation == "claim_sync_outbox" && a.action == "authz.denied")
+            .expect("deny row");
+        assert_eq!(deny_row.outcome, "denied");
+        let allow_row = audits
+            .iter()
+            .find(|a| a.operation == "claim_sync_outbox" && a.action == "authz.allow")
+            .expect("allow row");
+        assert_eq!(allow_row.outcome, "allowed");
         tx.rollback().await.unwrap();
     }
 
