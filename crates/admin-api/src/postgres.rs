@@ -5,13 +5,15 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
+use sha2::{Digest, Sha256};
+use sqlx::{postgres::PgConnection, postgres::PgPoolOptions, postgres::PgRow, PgPool, Row};
 use uuid::Uuid;
 
 use crate::auth::Principal;
 use crate::store::{
+    demote_critical_metadata, memory_is_critical, metadata_is_critical, promote_critical_metadata,
     AdminStore, AgentRow, ContextPackageSummary, DeviceRow, MemoryTransition, OrganizationRow,
-    ProjectRow, StoreError, StoreResult, WorkspaceRow,
+    ProjectRow, StoreError, StoreResult, WorkspaceRow, MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
 };
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
@@ -19,6 +21,352 @@ use continuum_core::{
     ProjectId, RelationType, WorkspaceId,
 };
 use continuum_memory::{Memory, MemoryRelation};
+
+async fn project_evidence_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(evidence_id) = payload
+        .get("evidence_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(memory_id) = payload
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let evidence_type = payload
+        .get("evidence_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("observation")
+        .to_string();
+    let relationship = payload
+        .get("relationship")
+        .and_then(|v| v.as_str())
+        .unwrap_or("supporting")
+        .to_string();
+    let metadata = payload
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+        .to_string();
+    let event_id = payload
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let evidence_ref = payload
+        .get("evidence_ref")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let evidence_hash = payload
+        .get("evidence_hash")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let observed_at = payload
+        .get("observed_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    // Only project if the memory exists locally.
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE id=$1)")
+        .bind(memory_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !exists {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO memory_evidence (id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata, created_at)          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(evidence_id)
+    .bind(memory_id)
+    .bind(workspace_id)
+    .bind(event_id)
+    .bind(&evidence_type)
+    .bind(&evidence_ref)
+    .bind(&evidence_hash)
+    .bind(&relationship)
+    .bind(observed_at)
+    .bind(&metadata)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_session_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(session_id) = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let status = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active")
+        .to_string();
+    let project_id = payload
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let agent_id = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let external_session_id = payload
+        .get("external_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let objective = payload
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let started_at = payload
+        .get("started_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    let ended_at = payload
+        .get("ended_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
+    sqlx::query(
+        "INSERT INTO sessions (id, workspace_id, project_id, agent_id, external_session_id, status, objective, started_at, ended_at)          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)          ON CONFLICT (id) DO UPDATE SET            status = EXCLUDED.status, project_id = EXCLUDED.project_id, agent_id = EXCLUDED.agent_id,            external_session_id = EXCLUDED.external_session_id, objective = EXCLUDED.objective,            started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at",
+    )
+    .bind(session_id)
+    .bind(workspace_id)
+    .bind(project_id)
+    .bind(agent_id)
+    .bind(&external_session_id)
+    .bind(&status)
+    .bind(&objective)
+    .bind(started_at)
+    .bind(ended_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_checkpoint_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(checkpoint_id) = payload
+        .get("checkpoint_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(session_id) = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let sequence_number: i64 = payload
+        .get("sequence_number")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let project_state = payload
+        .get("project_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let task_state = payload
+        .get("task_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}")
+        .to_string();
+    let summary = payload
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let source_event_cursor = payload.get("source_event_cursor").and_then(|v| v.as_i64());
+    let checksum = payload
+        .get("checksum")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+    sqlx::query(
+        "INSERT INTO checkpoints (id, session_id, sequence_number, project_state, task_state, summary, source_event_cursor, checksum, created_at)          VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9)          ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(checkpoint_id)
+    .bind(session_id)
+    .bind(sequence_number)
+    .bind(&project_state)
+    .bind(&task_state)
+    .bind(&summary)
+    .bind(source_event_cursor)
+    .bind(&checksum)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Projects a `context.compiled` event into the local `context_packages`
+/// and `context_items` tables. Idempotent by package id; items reference
+/// memories that may not have been replicated yet, so missing targets are
+/// skipped without failing the batch (replay recovery re-materializes
+/// them once the memories arrive).
+async fn project_context_package_from_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let Some(package_id) = payload
+        .get("context_package_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(workspace_id) = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(());
+    };
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let task_description = payload
+        .get("task_description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let policy_version = payload
+        .get("policy_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let compiler_version = payload
+        .get("compiler_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let token_budget: i64 = payload
+        .get("token_budget")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let token_count: i64 = payload
+        .get("token_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let manifest_hash = payload
+        .get("manifest_hash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = payload
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(chrono::Utc::now);
+
+    sqlx::query(
+        "INSERT INTO context_packages (id, workspace_id, session_id, task_description, \
+             policy_version, compiler_version, token_budget, token_count, manifest_hash, created_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7::bigint,$8::bigint,$9,$10) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(package_id)
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(&task_description)
+    .bind(&policy_version)
+    .bind(&compiler_version)
+    .bind(token_budget)
+    .bind(token_count)
+    .bind(&manifest_hash)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+
+    if let Some(items) = payload.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(memory_id) = item
+                .get("memory_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            // Skip items whose memory has not been replicated yet; a later
+            // replay of this event restores them once the memory exists.
+            let memory_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE id = $1)")
+                    .bind(memory_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            if !memory_exists {
+                continue;
+            }
+            let rank: i64 = item.get("rank").and_then(|v| v.as_i64()).unwrap_or(0);
+            let relevance_score = item.get("relevance_score").and_then(|v| v.as_f64());
+            let inclusion_reason = item
+                .get("inclusion_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            sqlx::query(
+                "INSERT INTO context_items (context_id, memory_id, rank, relevance_score, inclusion_reason) \
+                 VALUES ($1,$2,$3::bigint,$4::float8::numeric,$5) \
+                 ON CONFLICT (context_id, memory_id) DO NOTHING",
+            )
+            .bind(package_id)
+            .bind(memory_id)
+            .bind(rank)
+            .bind(relevance_score)
+            .bind(&inclusion_reason)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
 
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
@@ -39,6 +387,23 @@ impl PostgresStore {
             .connect(database_url)
             .await?;
         Ok(Self { pool })
+    }
+
+    /// Returns the connection pool, for callers that need to execute setup
+    /// queries outside the store's transaction-bound methods.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Resolves the installation's persistent node ID, creating it on first
+    /// use. The ID is reused across restarts so independent installations
+    /// keep distinct identities for sync origin tracking, deduplication, and
+    /// acknowledgement isolation.
+    pub async fn resolve_node_id(&self) -> StoreResult<Uuid> {
+        let mut tx = self.pool.begin().await?;
+        let node_id = local_sync_node(&mut tx).await?;
+        tx.commit().await?;
+        Ok(node_id)
     }
 }
 
@@ -141,10 +506,56 @@ async fn record_audit(
     Ok(())
 }
 
-/// Local producer node id used to tag sync outbox entries. Must match the
-/// literal used in db/migrations/004_sync_layer.sql.
-fn local_sync_node() -> Uuid {
-    Uuid::parse_str("00000000-0000-4000-8000-000000000001").expect("valid local sync node uuid")
+/// Returns the installation's persistent node ID, creating it on first use.
+///
+/// The node ID is stored in `node_identity` and reused across restarts, so
+/// independent installations receive distinct identities for sync origin
+/// tracking, deduplication, and acknowledgement isolation. Runs within the
+/// caller's transaction so the node ID is atomically established alongside
+/// the event it tags.
+async fn local_sync_node(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> StoreResult<Uuid> {
+    // Fast path: reuse an existing installation identity.
+    if let Some(node_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT node_id FROM node_identity LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?
+    {
+        return Ok(node_id);
+    }
+    // First initialization: generate a UUIDv7 and insert it. The UNIQUE
+    // constraint on node_id makes this collision-safe under concurrency;
+    // if a peer transaction inserted first, re-read and return theirs.
+    let node_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO node_identity (node_id) VALUES ($1) ON CONFLICT (node_id) DO NOTHING")
+        .bind(node_id)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(node_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT node_id FROM node_identity LIMIT 1")
+            .fetch_optional(&mut **tx)
+            .await?
+    {
+        return Ok(node_id);
+    }
+    Ok(node_id)
+}
+
+/// Computes the cryptographic integrity hash of a serialized event payload.
+///
+/// The hash covers the canonical payload serialization (`payload.to_string()`)
+/// at the current event schema version. SHA-256 is used instead of
+/// `DefaultHasher` so the digest is deterministic across processes and
+/// platforms and any mutation of the covered fields changes the digest.
+///
+/// This is a tamper-detection primitive, not an authenticity or chaining
+/// primitive: it does not bind the event to a key, and it does not form a
+/// hash chain across the event sequence. Callers requiring authenticity or
+/// cross-event tamper evidence must layer a signature or checkpoint design on
+/// top of this digest.
+fn compute_payload_hash(payload_str: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(payload_str.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,12 +600,7 @@ async fn record_memory_event(
     .await?;
 
     let payload_str = payload.to_string();
-    let payload_hash = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        payload_str.hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
-    };
+    let payload_hash = compute_payload_hash(&payload_str);
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_hash, occurred_at, recorded_at, schema_version)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10, now(), now(), 1)
@@ -223,13 +629,14 @@ async fn record_memory_event(
     if enqueue_outbox {
         // Enqueue the event for replication in the same transaction so the
         // outbox entry is durable together with the event it describes.
+        let node_id = local_sync_node(tx).await?;
         sqlx::query(
             "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
              VALUES ($1,$2,$3,$4,$5,'pending',0)",
         )
         .bind(Uuid::now_v7())
         .bind(inserted)
-        .bind(local_sync_node())
+        .bind(node_id)
         .bind(workspace_id)
         .bind(sequence)
         .execute(&mut **tx)
@@ -266,6 +673,390 @@ async fn record_memory_version(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Extract an optional string from a JSON payload, rejecting empty strings.
+fn payload_opt_str(p: &serde_json::Value, k: &str) -> Option<String> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Extract a required string from a JSON payload.
+fn payload_str<'a>(p: &'a serde_json::Value, k: &str) -> StoreResult<&'a str> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| StoreError::Database(format!("event payload missing string field '{k}'")))
+}
+
+fn payload_uuid(p: &serde_json::Value, k: &str) -> Option<Uuid> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+fn payload_opt_uuid(p: &serde_json::Value, k: &str) -> Option<Uuid> {
+    payload_opt_str(p, k).and_then(|s| Uuid::parse_str(&s).ok())
+}
+
+fn payload_opt_f64(p: &serde_json::Value, k: &str) -> Option<f64> {
+    p.get(k).and_then(|v| v.as_f64())
+}
+
+fn payload_opt_dt(p: &serde_json::Value, k: &str) -> Option<DateTime<Utc>> {
+    p.get(k)
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+async fn memory_exists(tx: &mut PgConnection, id: Uuid) -> StoreResult<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memories WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(exists)
+}
+
+async fn project_exists(tx: &mut PgConnection, id: Uuid) -> StoreResult<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(exists)
+}
+
+/// Materialize a replicated memory/relation event into the operational read
+/// models, idempotently, inside the caller's transaction. Returns `true` when
+/// the event was applied and `false` when it was skipped because a prerequisite
+/// row is absent (out-of-order delivery) — the event remains in the ledger and
+/// is reapplied in order by [`replay_workspace`]. Unknown event types return
+/// `false` (not projected).
+async fn project_event(
+    tx: &mut PgConnection,
+    workspace_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> StoreResult<bool> {
+    match event_type {
+        "memory.created" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            let ws = payload_uuid(payload, "workspace_id").unwrap_or(workspace_id);
+            let project_id = payload_opt_uuid(payload, "project_id");
+            // A project-backed memory requires the project to exist; otherwise
+            // skip (out-of-order) rather than fail the ingest.
+            if let Some(pid) = project_id {
+                if !project_exists(tx, pid).await? {
+                    return Ok(false);
+                }
+            }
+            let memory_type = payload_str(payload, "memory_type")?.to_string();
+            let title = payload_str(payload, "title")?.to_string();
+            // Require the self-contained payload: older events recorded before
+            // this enrichment carried only a reference and would create a
+            // memory with empty content, so skip them (producer upgrade is
+            // required for full materialization).
+            let content = match payload.get("content").and_then(|v| v.as_str()) {
+                Some(c) => c.to_string(),
+                None => return Ok(false),
+            };
+            let subject_key = payload_opt_str(payload, "subject_key");
+            let predicate = payload_opt_str(payload, "predicate");
+            let lifecycle = payload_str(payload, "lifecycle_status").unwrap_or("candidate");
+            let verification = payload_str(payload, "verification_status").unwrap_or("unverified");
+            let authority = payload_str(payload, "authority").unwrap_or("agent_observed");
+            let confidence = payload_opt_f64(payload, "confidence");
+            let valid_from = payload_opt_dt(payload, "valid_from");
+            let valid_until = payload_opt_dt(payload, "valid_until");
+            let supersedes_id = payload_opt_uuid(payload, "supersedes_id");
+            let metadata = payload_opt_str(payload, "metadata").unwrap_or_else(|| "{}".into());
+            let created_at = payload_opt_dt(payload, "created_at").unwrap_or_else(Utc::now);
+            let inserted: Option<bool> = sqlx::query_scalar(
+                "INSERT INTO memories (
+                    id, workspace_id, project_id, memory_type, title, content,
+                    subject_key, predicate, lifecycle_status, verification_status,
+                    authority, confidence, valid_from, valid_until, source_event_id,
+                    supersedes_id, metadata, created_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18)
+                 ON CONFLICT (id) DO NOTHING
+                 RETURNING true",
+            )
+            .bind(id)
+            .bind(ws)
+            .bind(project_id)
+            .bind(&memory_type)
+            .bind(&title)
+            .bind(&content)
+            .bind(&subject_key)
+            .bind(&predicate)
+            .bind(lifecycle)
+            .bind(verification)
+            .bind(authority)
+            .bind(confidence)
+            .bind(valid_from)
+            .bind(valid_until)
+            .bind(Some(event_id))
+            .bind(supersedes_id)
+            .bind(&metadata)
+            .bind(created_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            Ok(inserted.is_some())
+        }
+        // Lifecycle/verification transitions: absolute, idempotent set.
+        "memory.accepted" | "memory.rejected" | "memory.verified" | "memory.activated"
+        | "memory.archived" | "memory.contested" | "memory.uncontested" | "memory.supersede" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            if !memory_exists(tx, id).await? {
+                return Ok(false); // out-of-order: prerequisite missing
+            }
+            let lifecycle = payload_opt_str(payload, "lifecycle_status");
+            let verification = payload_opt_str(payload, "verification_status");
+            if lifecycle.is_none() && verification.is_none() {
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE memories SET lifecycle_status = COALESCE($2, lifecycle_status),
+                        verification_status = COALESCE($3, verification_status),
+                        updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(lifecycle)
+            .bind(verification)
+            .execute(&mut *tx)
+            .await?;
+            Ok(true)
+        }
+        "memory.superseded" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            let winner = payload_uuid(payload, "superseded_by");
+            if !memory_exists(tx, id).await? {
+                return Ok(false);
+            }
+            sqlx::query("UPDATE memories SET lifecycle_status = 'superseded', updated_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(w) = winner {
+                if memory_exists(tx, w).await? {
+                    // Record the SUPERSEDES link the origin also inserts.
+                    sqlx::query(
+                        "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
+                            target_memory_id, relation_type, confidence)
+                         VALUES ($1,$2,$3,$4,'SUPERSEDES',NULL)
+                         ON CONFLICT (source_memory_id, target_memory_id, relation_type)
+                         DO NOTHING",
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(workspace_id)
+                    .bind(id)
+                    .bind(w)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            Ok(true)
+        }
+        "memory.merged" => {
+            let source = match payload_uuid(payload, "source_memory_id") {
+                Some(s) => s,
+                None => return Ok(false),
+            };
+            let target = match payload_uuid(payload, "target_memory_id") {
+                Some(t) => t,
+                None => return Ok(false),
+            };
+            if !memory_exists(tx, source).await? || !memory_exists(tx, target).await? {
+                return Ok(false);
+            }
+            // Mirror merge_memory: repoint relations, dedupe, retire source.
+            sqlx::query(
+                "UPDATE memory_relations SET source_memory_id = $1 WHERE source_memory_id = $2",
+            )
+            .bind(target)
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE memory_relations SET target_memory_id = $1 WHERE target_memory_id = $2",
+            )
+            .bind(target)
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM memory_relations WHERE source_memory_id = target_memory_id")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM memory_relations a USING memory_relations b \
+                 WHERE a.id > b.id AND a.workspace_id = b.workspace_id \
+                   AND a.source_memory_id = b.source_memory_id \
+                   AND a.target_memory_id = b.target_memory_id \
+                   AND a.relation_type = b.relation_type",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE memories SET lifecycle_status = 'superseded', updated_at = now() WHERE id = $1")
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            Ok(true)
+        }
+        "memory.deleted" => {
+            let id = match payload_uuid(payload, "memory_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            // Mirror delete_memory cleanup, then hard-delete (idempotent).
+            sqlx::query("UPDATE memories SET supersedes_id = NULL WHERE supersedes_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM context_items WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM memory_relations WHERE source_memory_id = $1 OR target_memory_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM memory_evidence WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM verification_runs WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM memories WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            Ok(true)
+        }
+        "relation.created" => {
+            let id = match payload_uuid(payload, "relation_id") {
+                Some(id) => id,
+                None => return Ok(false),
+            };
+            let ws = payload_uuid(payload, "workspace_id").unwrap_or(workspace_id);
+            let source = match payload_uuid(payload, "source_memory_id") {
+                Some(s) => s,
+                None => return Ok(false),
+            };
+            let target = match payload_uuid(payload, "target_memory_id") {
+                Some(t) => t,
+                None => return Ok(false),
+            };
+            // Both memories must exist for the relation FK; otherwise this is
+            // out-of-order and we skip (replay will apply it after).
+            if !memory_exists(tx, source).await? || !memory_exists(tx, target).await? {
+                return Ok(false);
+            }
+            let rel_type = payload_str(payload, "relation_type")?.to_string();
+            let confidence = payload_opt_f64(payload, "confidence");
+            let inserted: Option<bool> = sqlx::query_scalar(
+                "INSERT INTO memory_relations (id, workspace_id, source_memory_id,
+                    target_memory_id, relation_type, confidence)
+                 VALUES ($1,$2,$3,$4,$5,$6::float8::numeric)
+                 ON CONFLICT (source_memory_id, target_memory_id, relation_type) DO NOTHING
+                 RETURNING true",
+            )
+            .bind(id)
+            .bind(ws)
+            .bind(source)
+            .bind(target)
+            .bind(&rel_type)
+            .bind(confidence)
+            .fetch_optional(&mut *tx)
+            .await?;
+            Ok(inserted.is_some())
+        }
+        _ => Ok(false), // workspace/project/agent created and other event
+                        // types are not memory-relation projections here.
+    }
+}
+
+/// Replay every event for `workspace_id` in sequence order, projecting each
+/// idempotently. Used to recover from out-of-order ingest (events whose
+/// prerequisites arrived later) and after restarts. Safe to run repeatedly.
+/// Exercised by the out-of-order integration test; exposed here as the
+/// recovery entry point for operators/replay tooling.
+#[allow(dead_code)]
+async fn replay_workspace(
+    pool: &PgPool,
+    principal: &Principal,
+    workspace_id: Uuid,
+) -> StoreResult<usize> {
+    let mut tx = begin_tenant_tx(pool, principal).await?;
+    let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, event_type, payload FROM memory_events
+         WHERE workspace_id = $1
+         ORDER BY sequence_number NULLS LAST, recorded_at",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut applied = 0usize;
+    for (event_id, event_type, payload) in rows {
+        if project_replicated_event(&mut tx, workspace_id, event_id, &event_type, &payload).await? {
+            applied += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok(applied)
+}
+
+/// Unified projector for replicated events: routes the evidence/session/
+/// checkpoint/context event types to pr33's granular projectors and everything
+/// else (memory/relation core, superseding, merging, deletion) to pr37's
+/// idempotent `project_event`. Used by both live ingest and replay so a single
+/// path rebuilds every projection from the ledger.
+async fn project_replicated_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> StoreResult<bool> {
+    match event_type {
+        "memory_evidence.created" => {
+            project_evidence_from_event(&mut *tx, payload).await?;
+            return Ok(true);
+        }
+        "session.start" | "session.end" => {
+            project_session_from_event(&mut *tx, payload).await?;
+            return Ok(true);
+        }
+        "checkpoint.create" => {
+            project_checkpoint_from_event(&mut *tx, payload).await?;
+            return Ok(true);
+        }
+        "context.compiled" => {
+            project_context_package_from_event(&mut *tx, payload).await?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    project_event(tx, workspace_id, event_id, event_type, payload).await
 }
 
 #[async_trait]
@@ -332,6 +1123,27 @@ impl AdminStore for PostgresStore {
         row: WorkspaceRow,
     ) -> StoreResult<WorkspaceRow> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // The creating token is granted this workspace after insert, so
+        // include its id in the tenant scope for this transaction. Otherwise
+        // the new row's id is not in app.workspace_ids and RLS rejects the
+        // insert (and the workspace.created event that references it).
+        if !principal.all_workspaces() {
+            let mut ws_ids: Vec<Uuid> = principal.workspace_ids().iter().copied().collect();
+            if !ws_ids.contains(&row.id) {
+                ws_ids.push(row.id);
+                ws_ids.sort_unstable();
+                ws_ids.dedup();
+                let s = format!(
+                    "{{{}}}",
+                    ws_ids
+                        .iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                set_guc(&mut tx, "app.workspace_ids", Some(s)).await?;
+            }
+        }
         let result =
             sqlx::query_as::<_, (Uuid, Option<Uuid>, String, String, DateTime<Utc>)>(
                 "INSERT INTO workspaces (id, organization_id, name, scope, created_at) \
@@ -694,10 +1506,21 @@ impl AdminStore for PostgresStore {
                     serde_json::json!({
                         "memory_id": memory.id.to_string(),
                         "workspace_id": memory.workspace_id.to_string(),
+                        "project_id": memory.project_id.map(|p| p.to_string()),
                         "memory_type": memory.memory_type,
                         "title": memory.title,
+                        "content": memory.content,
+                        "subject_key": memory.subject_key,
+                        "predicate": memory.predicate,
                         "lifecycle_status": memory.lifecycle_status.as_str(),
                         "verification_status": memory.verification_status.as_str(),
+                        "authority": memory.authority,
+                        "confidence": memory.confidence,
+                        "valid_from": memory.valid_from.map(|v| v.to_rfc3339()),
+                        "valid_until": memory.valid_until.map(|v| v.to_rfc3339()),
+                        "supersedes_id": memory.supersedes_id.map(|p| p.to_string()),
+                        "metadata": memory.metadata,
+                        "created_at": memory.created_at.to_rfc3339(),
                     }),
                     None,
                     true,
@@ -1094,6 +1917,123 @@ impl AdminStore for PostgresStore {
         Ok(memory)
     }
 
+    async fn set_memory_critical(
+        &self,
+        principal: &Principal,
+        id: MemoryId,
+        critical: bool,
+        reason: Option<String>,
+    ) -> StoreResult<Memory> {
+        if !principal.can_manage_critical_memories() {
+            return Err(StoreError::Forbidden(
+                "insufficient capability: manage_critical_memories required",
+            ));
+        }
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("memory"))?;
+        let mut memory = memory_from_row(&row)?;
+        match memory.lifecycle_status {
+            MemoryLifecycleState::Active | MemoryLifecycleState::Verified => {}
+            _ => {
+                return Err(StoreError::InvalidTransition(
+                    "can only promote an active or verified memory to critical context",
+                ))
+            }
+        }
+        let now = Utc::now();
+        let was_critical = memory_is_critical(&memory, now);
+        if critical && !was_critical {
+            // Serialize critical promotions per workspace so concurrent
+            // requests cannot exceed the per-workspace cap.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+                .bind(format!("critical-memory:{}", memory.workspace_id))
+                .execute(&mut *tx)
+                .await?;
+            let candidates: Vec<String> = sqlx::query_scalar(
+                "SELECT metadata::text FROM memories WHERE workspace_id = $1 AND id <> $2 \
+                 AND metadata @> '{\"critical\": true}'::jsonb",
+            )
+            .bind(memory.workspace_id)
+            .bind(memory.id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let active_critical = candidates
+                .iter()
+                .filter(|metadata| metadata_is_critical(metadata.as_str(), now))
+                .count();
+            if active_critical >= MAX_CRITICAL_MEMORIES_PER_WORKSPACE {
+                return Err(StoreError::Conflict(
+                    "critical memory limit reached for workspace",
+                ));
+            }
+        }
+        let metadata = if critical {
+            promote_critical_metadata(
+                &memory.metadata,
+                principal.token_index(),
+                reason.as_deref(),
+                now,
+            )
+        } else {
+            demote_critical_metadata(&memory.metadata, principal.token_index(), now)
+        };
+        sqlx::query("UPDATE memories SET metadata = $2::jsonb, updated_at = now() WHERE id = $1")
+            .bind(memory.id)
+            .bind(&metadata)
+            .execute(&mut *tx)
+            .await?;
+        memory.metadata = metadata;
+        let (event_type, audit_action) = if critical {
+            ("memory.critical_promoted", "memory.critical_promote")
+        } else {
+            ("memory.critical_demoted", "memory.critical_demote")
+        };
+        let metadata_value: serde_json::Value =
+            serde_json::from_str(&memory.metadata).unwrap_or_else(|_| serde_json::json!({}));
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            memory.workspace_id,
+            memory.project_id,
+            None,
+            event_type,
+            "admin_api",
+            Some(&memory.id.to_string()),
+            serde_json::json!({
+                "memory_id": memory.id.to_string(),
+                "critical": critical,
+                "reason": reason,
+                "metadata": metadata_value,
+            }),
+            None,
+            true,
+        )
+        .await?;
+        record_audit(
+            &mut tx,
+            memory.workspace_id,
+            "api_token",
+            Some(&principal.token_index().to_string()),
+            audit_action,
+            "memory",
+            Some(memory.id),
+            "success",
+            serde_json::json!({
+                "event_id": event_id.to_string(),
+                "critical": critical,
+                "reason": reason,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(memory)
+    }
+
     async fn insert_context_package(
         &self,
         principal: &Principal,
@@ -1103,14 +2043,15 @@ impl AdminStore for PostgresStore {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         sqlx::query(
             "INSERT INTO context_packages (id, workspace_id, session_id, task_description,
-                policy_version, compiler_version, token_budget, token_count, manifest_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8::bigint, $9)",
+                policy_version, model, compiler_version, token_budget, token_count, manifest_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint, $9::bigint, $10)",
         )
         .bind(package.id)
         .bind(package.workspace_id)
         .bind(package.session_id)
         .bind(&package.task_description)
         .bind(&package.policy_version)
+        .bind(&package.model)
         .bind(&package.compiler_version)
         .bind(package.token_budget)
         .bind(package.token_count)
@@ -1131,7 +2072,43 @@ impl AdminStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
-        let (event_id, _inserted) = record_memory_event(&mut tx, package.workspace_id, None, None, "context.compiled", "admin_api", Some(&package.id.to_string()), serde_json::json!({"context_package_id": package.id.to_string(), "item_count": items.len(), "compiler_version": package.compiler_version}), None, true).await?;
+        let item_payloads: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "memory_id": item.memory_id.to_string(),
+                    "rank": item.rank,
+                    "relevance_score": item.relevance_score,
+                    "inclusion_reason": item.inclusion_reason,
+                })
+            })
+            .collect();
+        let (event_id, _inserted) = record_memory_event(
+            &mut tx,
+            package.workspace_id,
+            None,
+            None,
+            "context.compiled",
+            "admin_api",
+            Some(&package.id.to_string()),
+            serde_json::json!({
+                "context_package_id": package.id.to_string(),
+                "workspace_id": package.workspace_id.to_string(),
+                "session_id": package.session_id.map(|s| s.to_string()),
+                "task_description": package.task_description,
+                "policy_version": package.policy_version,
+                "compiler_version": package.compiler_version,
+                "token_budget": package.token_budget,
+                "token_count": package.token_count,
+                "manifest_hash": package.manifest_hash,
+                "item_count": items.len(),
+                "items": item_payloads,
+                "created_at": Utc::now().to_rfc3339(),
+            }),
+            None,
+            true,
+        )
+        .await?;
         record_audit(
             &mut tx,
             package.workspace_id,
@@ -1163,13 +2140,14 @@ impl AdminStore for PostgresStore {
                 String,
                 String,
                 String,
+                String,
                 i32,
                 i32,
                 String,
             ),
         >(
             "SELECT id, workspace_id, session_id, task_description, policy_version,
-                compiler_version, token_budget, token_count, manifest_hash
+                model, compiler_version, token_budget, token_count, manifest_hash
              FROM context_packages WHERE id = $1",
         )
         .bind(id)
@@ -1181,6 +2159,7 @@ impl AdminStore for PostgresStore {
             session_id,
             task_description,
             policy_version,
+            model,
             compiler_version,
             token_budget,
             token_count,
@@ -1215,6 +2194,7 @@ impl AdminStore for PostgresStore {
             session_id,
             task_description,
             policy_version,
+            model,
             compiler_version,
             token_budget: token_budget as i64,
             token_count: token_count as i64,
@@ -1241,6 +2221,7 @@ impl AdminStore for PostgresStore {
                 String,
                 String,
                 String,
+                String,
                 i32,
                 i32,
                 String,
@@ -1248,14 +2229,14 @@ impl AdminStore for PostgresStore {
             ),
         >(
             "SELECT cp.id, cp.workspace_id, cp.session_id, cp.task_description,
-                cp.policy_version, cp.compiler_version, cp.token_budget, cp.token_count,
-                cp.manifest_hash, COUNT(ci.memory_id) AS item_count
+                cp.policy_version, cp.model, cp.compiler_version, cp.token_budget,
+                cp.token_count, cp.manifest_hash, COUNT(ci.memory_id) AS item_count
              FROM context_packages cp
              LEFT JOIN context_items ci ON ci.context_id = cp.id
              WHERE cp.workspace_id = $1
              GROUP BY cp.id, cp.workspace_id, cp.session_id, cp.task_description,
-                      cp.policy_version, cp.compiler_version, cp.token_budget,
-                      cp.token_count, cp.manifest_hash
+                      cp.policy_version, cp.model, cp.compiler_version,
+                      cp.token_budget, cp.token_count, cp.manifest_hash
              ORDER BY cp.id DESC
              LIMIT $2",
         )
@@ -1273,6 +2254,7 @@ impl AdminStore for PostgresStore {
                     session_id,
                     task_description,
                     policy_version,
+                    model,
                     compiler_version,
                     token_budget,
                     token_count,
@@ -1285,6 +2267,7 @@ impl AdminStore for PostgresStore {
                         session_id,
                         task_description,
                         policy_version,
+                        model,
                         compiler_version,
                         token_budget: token_budget as i64,
                         token_count: token_count as i64,
@@ -1428,7 +2411,7 @@ impl AdminStore for PostgresStore {
                 relation_type,
                 confidence,
             )) => {
-                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type}), None, true).await?;
+                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "workspace_id": workspace_id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type, "confidence": confidence}), None, true).await?;
                 record_audit(
                     &mut tx,
                     workspace_id,
@@ -1891,6 +2874,37 @@ impl AdminStore for PostgresStore {
             }
             _ => error.into(),
         })?;
+        let project_id: Option<Uuid> =
+            sqlx::query_scalar::<_, Option<Uuid>>("SELECT project_id FROM memories WHERE id = $1")
+                .bind(inserted.1)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        let (sync_event_id, _inserted_event) = record_memory_event(
+            &mut tx,
+            inserted.2,
+            project_id,
+            None,
+            "memory_evidence.created",
+            "admin_api",
+            Some(&inserted.0.to_string()),
+            serde_json::json!({
+                "evidence_id": inserted.0.to_string(),
+                "memory_id": inserted.1.to_string(),
+                "workspace_id": inserted.2.to_string(),
+                "event_id": inserted.3.map(|e| e.to_string()),
+                "evidence_type": inserted.4,
+                "evidence_ref": inserted.5,
+                "evidence_hash": inserted.6,
+                "relationship": inserted.7,
+                "observed_at": inserted.8.map(|v| v.to_rfc3339()),
+                "metadata": serde_json::from_str::<serde_json::Value>(&inserted.9).unwrap_or_else(|_| serde_json::json!({})),
+                "created_at": inserted.10.to_rfc3339(),
+            }),
+            None,
+            true,
+        )
+        .await?;
         record_audit(
             &mut tx,
             inserted.2,
@@ -1900,7 +2914,7 @@ impl AdminStore for PostgresStore {
             "memory_evidence",
             Some(inserted.0),
             "success",
-            serde_json::json!({"memory_id": inserted.1.to_string()}),
+            serde_json::json!({"event_id": sync_event_id.to_string(), "memory_id": inserted.1.to_string()}),
         )
         .await?;
         tx.commit().await?;
@@ -1945,6 +2959,26 @@ impl AdminStore for PostgresStore {
                 created_at: r.10,
             })
             .collect())
+    }
+
+    async fn get_memory_event(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<crate::store::MemoryEventRecord>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+            "SELECT id, workspace_id, payload::text FROM memory_events WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(|r| crate::store::MemoryEventRecord {
+            id: r.0,
+            workspace_id: r.1,
+            payload: serde_json::from_str(&r.2).unwrap_or_else(|_| serde_json::json!({})),
+        }))
     }
 
     async fn insert_verification_run(
@@ -2042,6 +3076,30 @@ impl AdminStore for PostgresStore {
             serde_json::json!({}),
         )
         .await?;
+        let (se_event_id, _inserted_se) = record_memory_event(
+            &mut tx,
+            r.1,
+            r.2,
+            None,
+            "session.start",
+            "admin_api",
+            Some(&r.0.to_string()),
+            serde_json::json!({
+                "session_id": r.0.to_string(),
+                "workspace_id": r.1.to_string(),
+                "project_id": r.2.map(|p| p.to_string()),
+                "agent_id": r.3.map(|a| a.to_string()),
+                "external_session_id": r.4,
+                "status": r.5,
+                "objective": r.6,
+                "started_at": r.7.to_rfc3339(),
+                "ended_at": r.8.map(|v| v.to_rfc3339()),
+            }),
+            None,
+            true,
+        )
+        .await?;
+        let _ = se_event_id;
         tx.commit().await?;
         Ok(crate::store::SessionRow {
             id: r.0,
@@ -2076,6 +3134,25 @@ impl AdminStore for PostgresStore {
             serde_json::json!({}),
         )
         .await?;
+        let (se_event_id, _inserted_se) = record_memory_event(
+            &mut tx,
+            r.1,
+            None,
+            None,
+            "session.end",
+            "admin_api",
+            Some(&r.0.to_string()),
+            serde_json::json!({
+                "session_id": r.0.to_string(),
+                "workspace_id": r.1.to_string(),
+                "status": r.5,
+                "ended_at": Utc::now().to_rfc3339(),
+            }),
+            None,
+            true,
+        )
+        .await?;
+        let _ = se_event_id;
         tx.commit().await?;
         Ok(crate::store::SessionRow {
             id: r.0,
@@ -2145,6 +3222,31 @@ impl AdminStore for PostgresStore {
                 serde_json::json!({"session_id": r.1.to_string()}),
             )
             .await?;
+            let (cp_event_id, _inserted_cp) = record_memory_event(
+                &mut tx,
+                ws,
+                None,
+                None,
+                "checkpoint.create",
+                "admin_api",
+                Some(&r.0.to_string()),
+                serde_json::json!({
+                    "checkpoint_id": r.0.to_string(),
+                    "workspace_id": ws.to_string(),
+                    "session_id": r.1.to_string(),
+                    "sequence_number": r.2,
+                    "project_state": r.3,
+                    "task_state": r.4,
+                    "summary": r.5,
+                    "source_event_cursor": r.6,
+                    "checksum": r.7,
+                    "created_at": r.8.to_rfc3339(),
+                }),
+                None,
+                true,
+            )
+            .await?;
+            let _ = cp_event_id;
         }
         tx.commit().await?;
         Ok(crate::store::CheckpointRow {
@@ -2390,6 +3492,31 @@ impl AdminStore for PostgresStore {
         Ok(failed)
     }
 
+    async fn park_sync_outbox(
+        &self,
+        principal: &Principal,
+        event_ids: &[Uuid],
+        max_attempts: i64,
+    ) -> StoreResult<u64> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let parked: u64 = if event_ids.is_empty() {
+            0
+        } else {
+            let r = sqlx::query(
+                "UPDATE sync_outbox
+                 SET sync_status = 'pending', locked_at = NULL, attempts = $2
+                 WHERE event_id = ANY($1)",
+            )
+            .bind(event_ids)
+            .bind(max_attempts)
+            .execute(&mut *tx)
+            .await?;
+            r.rows_affected()
+        };
+        tx.commit().await?;
+        Ok(parked)
+    }
+
     async fn reclaim_stale_sync_outbox(
         &self,
         principal: &Principal,
@@ -2434,7 +3561,7 @@ impl AdminStore for PostgresStore {
             // Preserve the originator's event id (dedupe key) but assign a
             // fresh local sequence; inbound events are not enqueued so they
             // cannot ship back to the origin.
-            let (_event_id, inserted) = record_memory_event(
+            let (event_id, inserted) = record_memory_event(
                 &mut tx,
                 workspace_id,
                 None,
@@ -2449,12 +3576,72 @@ impl AdminStore for PostgresStore {
             .await?;
             if inserted {
                 accepted += 1;
+                // #16+#33 unified projector: pr37 project_event for memory/relation
+                // core, pr33 granular for evidence/session/checkpoint/context.
+                let _ = project_replicated_event(
+                    &mut tx,
+                    workspace_id,
+                    event_id,
+                    &event.event_type,
+                    &event.payload,
+                )
+                .await;
             } else {
                 skipped += 1;
             }
+            let _ = event_id;
         }
         tx.commit().await?;
         Ok(crate::store::SyncIngestResponse { accepted, skipped })
+    }
+
+    /// Replay all stored events for `workspace_id`, re-applying the
+    /// projection handlers to rebuild read models. Events are replayed in
+    /// `recorded_at` order (id as tiebreaker), matching original delivery
+    /// order. All projections are idempotent (`ON CONFLICT DO NOTHING`
+    /// inserts), so replaying a workspace that is already up to date is a
+    /// no-op. Used for restart/recovery on a new or restored node.
+    async fn replay_workspace_events(
+        &self,
+        principal: &Principal,
+        workspace_id: Uuid,
+    ) -> StoreResult<()> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // RLS scopes the workspace read; an invisible workspace cannot be
+        // replayed.
+        let visible: Option<Uuid> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if visible.is_none() {
+            tx.rollback().await.ok();
+            return Err(StoreError::NotFound("workspace"));
+        }
+
+        // Stream the workspace's events in delivery order (recorded_at with
+        // id tiebreaker) and re-apply each projection. Idempotent inserts
+        // mean replay after partial/corrupt projection state converges to
+        // the same result as live delivery.
+        let rows = sqlx::query(
+            "SELECT id, event_type, payload FROM memory_events \
+             WHERE workspace_id = $1 \
+             ORDER BY recorded_at, id",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in rows {
+            let event_id: Uuid = row.try_get("id")?;
+            let event_type: String = row.try_get("event_type")?;
+            let payload: serde_json::Value = row.try_get("payload")?;
+            let _ =
+                project_replicated_event(&mut tx, workspace_id, event_id, &event_type, &payload)
+                    .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -2539,9 +3726,10 @@ fn memory_from_row(row: &PgRow) -> StoreResult<Memory> {
 mod tests {
     use super::*;
     use crate::auth::Principal;
-    use crate::store::AdminStore;
+    use crate::store::{AdminStore, MemoryTransition, OrganizationRow, WorkspaceRow};
     use chrono::Utc;
-    use continuum_core::{AgentId, RelationType};
+    use continuum_core::{AgentId, OrganizationId, RelationType};
+    use continuum_memory::MemoryRelation;
 
     /// Serializes the DB tests: one corrupt-row test would otherwise poison
     /// `list_memories` in every test running in parallel.
@@ -3180,6 +4368,7 @@ mod tests {
             workspace.id,
             "task",
             "v1",
+            "v1",
             "cv1",
             100,
             7,
@@ -3234,6 +4423,7 @@ mod tests {
             ws.id,
             "task-a",
             "v1",
+            "v1",
             "cv1",
             100,
             3,
@@ -3248,6 +4438,7 @@ mod tests {
         let (pkg_b, items_b) = assemble_context_package(
             ws.id,
             "task-b",
+            "v1",
             "v1",
             "cv1",
             100,
@@ -3364,6 +4555,7 @@ mod tests {
         let (package, items) = assemble_context_package(
             ws.id,
             "task",
+            "v1",
             "v1",
             "cv1",
             1000,
@@ -3934,6 +5126,7 @@ mod tests {
                     session_id: Some(session_a.id),
                     task_description: "a".into(),
                     policy_version: "v1".into(),
+                    model: "v1".into(),
                     compiler_version: "simple-v1".into(),
                     token_budget: 100,
                     token_count: 0,
@@ -3953,6 +5146,7 @@ mod tests {
                     session_id: Some(session_b.id),
                     task_description: "b".into(),
                     policy_version: "v1".into(),
+                    model: "v1".into(),
                     compiler_version: "simple-v1".into(),
                     token_budget: 100,
                     token_count: 0,
@@ -4190,6 +5384,7 @@ mod tests {
             session_id: None,
             task_description: "t".into(),
             policy_version: "v1".into(),
+            model: "v1".into(),
             compiler_version: "simple-v1".into(),
             token_budget: 100,
             token_count: 0,
@@ -4737,5 +5932,1159 @@ mod tests {
         assert_eq!(seq, max_seq, "receiver assigns its own next sequence");
 
         tx.rollback().await.unwrap();
+    }
+    // ---- Migration-chain tests (issue #24) --------------------------------
+
+    fn migrations_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../db/migrations")
+    }
+
+    /// Ordered `(filename, sql)` for every migration in `db/migrations`.
+    fn migration_files() -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = std::fs::read_dir(migrations_dir())
+            .expect("read db/migrations")
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".sql") {
+                    let sql = std::fs::read_to_string(e.path()).ok()?;
+                    Some((name, sql))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Replace the database segment of a libpq URL, keeping the query string
+    /// (host/port options) intact.
+    fn with_db(url: &str, new_db: &str) -> String {
+        let (before_q, query) = match url.find('?') {
+            Some(i) => url.split_at(i),
+            None => (url, ""),
+        };
+        let idx = before_q.rfind('/').expect("url has a path");
+        format!("{}{}{}", &before_q[..=idx], new_db, query)
+    }
+
+    /// Create a scratch database and return a pool to it. Requires CREATEDB on
+    /// the test role (the CI postgres superuser has it).
+    async fn create_scratch_db(base_url: &str, tag: &str) -> (PgPool, String) {
+        let admin_url = with_db(base_url, "postgres");
+        let admin = sqlx::PgPool::connect(&admin_url)
+            .await
+            .expect("connect admin");
+        let safe_tag: String = tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let safe_uuid = uuid::Uuid::now_v7().to_string().replace('-', "");
+        let scratch = format!("continuum_mig_{safe_tag}_{safe_uuid}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {scratch} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .ok();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {scratch}")))
+            .execute(&admin)
+            .await
+            .expect("create scratch database");
+        admin.close().await;
+        let url = with_db(base_url, &scratch);
+        // Retry the connect briefly: a freshly CREATE DATABASEd database can
+        // transiently be invisible to a new connection on busy servers.
+        let pool = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut last = None;
+            for _ in 0..40 {
+                match sqlx::PgPool::connect(&url).await {
+                    Ok(p) => return p,
+                    Err(e) => {
+                        last = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            }
+            panic!("connect scratch pool: {last:?}");
+        })
+        .await
+        .expect("scratch connect timeout");
+        (pool, url)
+    }
+
+    /// Apply a multi-statement SQL script (including DO blocks and
+    /// BEGIN/COMMIT) to the pool via the simple query protocol.
+    /// Split a SQL script into individual statements, respecting `$$`
+    /// dollar-quoted blocks (DO/CREATE FUNCTION), single/double-quoted
+    /// strings, and `--` line comments so interior semicolons don't split.
+    fn split_statements(sql: &str) -> Vec<String> {
+        let bytes = sql.as_bytes();
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut i = 0usize;
+        let mut delim: Option<String> = None; // Some("$tag$") while in dollar quotes
+        while i < bytes.len() {
+            if let Some(d) = &delim {
+                if sql[i..].starts_with(d) {
+                    cur.push_str(d);
+                    i += d.len();
+                    delim = None;
+                } else {
+                    let ch = sql[i..].chars().next().unwrap();
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    cur.push('-');
+                    cur.push('-');
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        cur.push(bytes[i] as char);
+                        i += 1;
+                    }
+                }
+                b'\'' => {
+                    cur.push('\'');
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            if bytes.get(i + 1) == Some(&b'\'') {
+                                cur.push('"');
+                                i += 2;
+                                continue;
+                            }
+                            cur.push('\'');
+                            i += 1;
+                            break;
+                        }
+                        let ch = sql[i..].chars().next().unwrap();
+                        cur.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                b'"' => {
+                    cur.push('"');
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        let ch = sql[i..].chars().next().unwrap();
+                        cur.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if i < bytes.len() {
+                        cur.push('"');
+                        i += 1;
+                    }
+                }
+                b'$' => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'$' {
+                        let tag = &sql[i..=j]; // "$tag$" or "$$"
+                        delim = Some(tag.to_string());
+                        cur.push_str(tag);
+                        i = j + 1;
+                    } else {
+                        cur.push('$');
+                        i += 1;
+                    }
+                }
+                b';' => {
+                    let stmt = cur.trim().to_string();
+                    if !stmt.is_empty() {
+                        out.push(stmt);
+                    }
+                    cur.clear();
+                    i += 1;
+                }
+                _ => {
+                    let ch = sql[i..].chars().next().unwrap();
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        let tail = cur.trim();
+        if !tail.is_empty() {
+            out.push(tail.to_string());
+        }
+        out
+    }
+
+    async fn apply_sql(pool: &PgPool, sql: String, label: &str) {
+        // Run each script on ONE connection so BEGIN/COMMIT, SET LOCAL and
+        // session_replication_role inside a migration file stay consistent
+        // (a pool could hand different statements to different connections,
+        // breaking transaction boundaries and hanging on locks).
+        let mut conn = pool.acquire().await.expect("acquire migration connection");
+        let conn = &mut *conn;
+        for stmt in split_statements(&sql) {
+            // Each piece is a single statement; AssertSqlSafe marks it as
+            // intentionally dynamic (read from disk, never user input).
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *conn)
+                .await
+                .unwrap_or_else(|e| panic!("applying {label} failed: {e}"));
+        }
+    }
+
+    /// Database name (last path segment) of a libpq URL.
+    fn db_name(url: &str) -> &str {
+        let before_q = url.split('?').next().unwrap_or(url);
+        before_q.rsplit('/').next().unwrap_or(url)
+    }
+
+    async fn load_schema(pool: &PgPool, url: &str) {
+        let schema = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../db/schema.sql"),
+        )
+        .expect("read schema.sql");
+        // schema.sql grants CONNECT on the canonical "continuum" database;
+        // point that grant at the actual (scratch) database name.
+        let db = db_name(url);
+        let schema = schema.replace("ON DATABASE continuum", &format!("ON DATABASE {db}"));
+        apply_sql(pool, schema, "schema.sql").await;
+    }
+
+    async fn apply_migrations(pool: &PgPool, url: &str, upto: usize) {
+        let db = db_name(url);
+        let files = migration_files();
+        for (name, sql) in files.iter().take(upto) {
+            // 002 grants CONNECT on the canonical "continuum" database; point
+            // it at the actual (scratch) database so scratch-DB upgrades work.
+            let sql = sql.replace("ON DATABASE continuum", &format!("ON DATABASE {db}"));
+            apply_sql(pool, sql, name).await;
+        }
+    }
+
+    /// Build a "prior version" schema: the current base minus the 007 model
+    /// column, representing a database from just before the newest migration.
+    async fn build_prior(pool: &PgPool, url: &str) {
+        load_schema(pool, url).await;
+        sqlx::query("ALTER TABLE context_packages DROP COLUMN IF EXISTS model")
+            .execute(pool)
+            .await
+            .expect("drop model column to simulate pre-007 prior");
+    }
+
+    async fn column_exists(pool: &PgPool, table: &str, column: &str) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                 WHERE table_name = $1 AND column_name = $2)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .expect("column_exists")
+    }
+
+    #[tokio::test]
+    async fn postgres_migration_chain_applies_cleanly_on_base() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let (pool, url) = create_scratch_db(&base, "fresh").await;
+        // Prior = current base minus the 007 column (a pre-007 database).
+        build_prior(&pool, &url).await;
+        // Replay the full migration chain 001-007; every step must succeed.
+        // 001-006 are idempotent no-ops on a current schema; 007 adds the
+        // model column the prior lacked.
+        apply_migrations(&pool, &url, migration_files().len()).await;
+
+        assert!(column_exists(&pool, "context_packages", "model").await);
+        assert!(column_exists(&pool, "sync_outbox", "locked_at").await);
+        assert!(column_exists(&pool, "sync_outbox", "payload").await);
+        // 001-006 re-applied must be idempotent no-ops (no failure).
+        apply_migrations(&pool, &url, 6).await;
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_migration_upgrade_preserves_data_and_backfills() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let (pool, url) = create_scratch_db(&base, "zz1").await;
+
+        // Prior version = current base minus the 007 model column (the delta
+        // of the newest migration). Seed realistic rows, replay the full
+        // chain, and assert data survives and 007 backfills existing rows.
+        build_prior(&pool, &url).await;
+
+        // Seed data across the domains the issue names.
+        let ws = Uuid::now_v7();
+        let mem_id = Uuid::now_v7();
+        let event_id = Uuid::now_v7();
+        let cp_id = Uuid::now_v7();
+        {
+            sqlx::query("INSERT INTO workspaces (id, name, created_at) VALUES ($1,'ws',now())")
+                .bind(ws)
+                .execute(&pool)
+                .await
+                .expect("insert workspace");
+            sqlx::query(
+                "INSERT INTO memories (id, workspace_id, memory_type, title, content, lifecycle_status, created_at)
+                 VALUES ($1,$2,'fact','prior memory','prior body','active',now())",
+            )
+            .bind(mem_id).bind(ws).execute(&pool).await.expect("insert memory");
+            sqlx::query(
+                "INSERT INTO memory_events (id, workspace_id, event_type, source_type, payload, payload_hash, schema_version, recorded_at)
+                 VALUES ($1,$2,'memory.created','admin_api','{}'::jsonb,'hash',1,now())",
+            )
+            .bind(event_id).bind(ws).execute(&pool).await.expect("insert memory_event");
+            // context_package WITHOUT model (pre-007) to observe the backfill.
+            sqlx::query(
+                "INSERT INTO context_packages (id, workspace_id, task_description, policy_version, compiler_version, token_budget, token_count, manifest_hash)
+                 VALUES ($1,$2,'prior task','v1','simple-v1',100,5,'hash')",
+            )
+            .bind(cp_id).bind(ws).execute(&pool).await.expect("insert context_package (pre-007)");
+            sqlx::query(
+                "INSERT INTO sync_outbox (id, event_id, node_id, workspace_id, sequence_number, sync_status, attempts)
+                 VALUES ($1,$2,'00000000-0000-4000-8000-000000000001',$3,1,'pending',0)",
+            )
+            .bind(Uuid::now_v7()).bind(event_id).bind(ws).execute(&pool).await.expect("insert sync_outbox");
+            sqlx::query(
+                "INSERT INTO sync_cursors (node_id, workspace_id, last_acknowledged_sequence) VALUES ('00000000-0000-4000-8000-000000000001',$1,1)",
+            )
+            .bind(ws).execute(&pool).await.expect("insert sync_cursor");
+            sqlx::query(
+                "INSERT INTO sessions (id, workspace_id, status, started_at) VALUES ($1,$2,'active',now())",
+            )
+            .bind(Uuid::now_v7()).bind(ws).execute(&pool).await.expect("insert session");
+        }
+
+        // Replay the full chain 001-007 on top of the prior schema.
+        apply_migrations(&pool, &url, migration_files().len()).await;
+
+        // Data preserved.
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workspaces WHERE id=$1")
+                .bind(ws)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "workspace preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memories WHERE id=$1")
+                .bind(mem_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "memory preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_events WHERE id=$1")
+                .bind(event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "memory_event preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM context_packages WHERE id=$1")
+                .bind(cp_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "context_package preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_outbox WHERE event_id=$1")
+                .bind(event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "sync_outbox preserved"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_cursors WHERE workspace_id=$1")
+                .bind(ws)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "sync_cursor preserved"
+        );
+
+        // 007 backfilled model on the pre-existing row.
+        let model: String = sqlx::query_scalar("SELECT model FROM context_packages WHERE id=$1")
+            .bind(cp_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(model, "v1", "007 backfilled model on existing row");
+
+        // 001-006 are idempotent; re-applying them (with DB substitution) must not fail.
+        apply_migrations(&pool, &url, 6).await;
+        pool.close().await;
+    }
+
+    // ---- Issue #16: two-node sync materialization (projection) ------------
+
+    async fn collect_events(
+        pool: &PgPool,
+        workspace_id: Uuid,
+    ) -> Vec<crate::store::SyncIngestEvent> {
+        let rows: Vec<(Uuid, String, String, Option<String>, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, event_type, source_type, source_ref, payload
+             FROM memory_events WHERE workspace_id = $1
+             ORDER BY sequence_number NULLS LAST, recorded_at",
+        )
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(event_id, event_type, source_type, source_ref, payload)| {
+                crate::store::SyncIngestEvent {
+                    event_id,
+                    event_type,
+                    source_type,
+                    source_ref,
+                    payload,
+                }
+            })
+            .collect()
+    }
+
+    async fn provision(
+        store: &PostgresStore,
+        principal: &Principal,
+        org_id: OrganizationId,
+        ws_id: WorkspaceId,
+    ) {
+        store
+            .insert_organization(
+                principal,
+                OrganizationRow {
+                    id: org_id,
+                    name: "o".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_workspace(
+                principal,
+                WorkspaceRow {
+                    id: ws_id,
+                    name: "ws".into(),
+                    organization_id: Some(org_id),
+                    scope: "private".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_two_node_materializes_memory_relation_and_transition() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let (pool_a, url_a) = create_scratch_db(&base, "zz1").await;
+        build_prior(&pool_a, &url_a).await;
+        apply_migrations(&pool_a, &url_a, migration_files().len()).await;
+        let store_a = PostgresStore::connect(&url_a).await.expect("store A");
+        let (pool_b, url_b) = create_scratch_db(&base, "zz2").await;
+        build_prior(&pool_b, &url_b).await;
+        apply_migrations(&pool_b, &url_b, migration_files().len()).await;
+        let store_b = PostgresStore::connect(&url_b).await.expect("store B");
+
+        let org_id = OrganizationId::now_v7();
+        let ws_id = WorkspaceId::now_v7();
+        provision(&store_a, &principal, org_id, ws_id).await;
+
+        // Build memory + relation + a verified transition on node A.
+        let mk = |title: &str, content: &str| {
+            let mut m = Memory::new_candidate(
+                MemoryId::now_v7(),
+                ws_id,
+                None,
+                "fact".into(),
+                title.into(),
+                content.into(),
+            );
+            m.accept().unwrap();
+            m
+        };
+        let m1 = mk("alpha", "alpha content");
+        let m2 = mk("beta", "beta content");
+        let m1 = store_a.insert_memory(&principal, m1).await.unwrap();
+        let m2 = store_a.insert_memory(&principal, m2).await.unwrap();
+        store_a
+            .transition_memory(&principal, m1.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+        let rel = MemoryRelation {
+            id: Uuid::now_v7(),
+            workspace_id: ws_id,
+            source_memory_id: m1.id,
+            target_memory_id: m2.id,
+            relation_type: RelationType::RelatedTo,
+            confidence: Some(0.8),
+        };
+        store_a.insert_relation(&principal, rel).await.unwrap();
+
+        // Provision the same workspace on node B, then replicate A's events.
+        provision(&store_b, &principal, org_id, ws_id).await;
+        let events = collect_events(&pool_a, ws_id).await;
+        let resp = store_b
+            .ingest_events(&principal, ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.accepted,
+            events.len() as i64,
+            "all events accepted on B"
+        );
+        assert_eq!(resp.skipped, 0);
+
+        // B has the memories with full content and the verified transition applied.
+        let b1 = store_b
+            .get_memory(&principal, m1.id)
+            .await
+            .unwrap()
+            .expect("m1 on B");
+        assert_eq!(b1.content, "alpha content");
+        assert_eq!(b1.lifecycle_status, MemoryLifecycleState::Verified);
+        let b2 = store_b
+            .get_memory(&principal, m2.id)
+            .await
+            .unwrap()
+            .expect("m2 on B");
+        assert_eq!(b2.content, "beta content");
+        assert_eq!(
+            b2.lifecycle_status,
+            MemoryLifecycleState::Accepted,
+            "accepted memory materialized"
+        );
+
+        // The relation materialized on B with confidence.
+        let (rel_count, rel_conf): (i64, Option<f64>) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(confidence::float8) FROM memory_relations
+             WHERE source_memory_id = $1 AND target_memory_id = $2 AND relation_type = 'RELATED_TO'",
+        )
+        .bind(m1.id).bind(m2.id)
+        .fetch_one(&pool_b).await.unwrap();
+        assert_eq!(rel_count, 1, "relation materialized on B");
+        assert!(
+            (rel_conf.unwrap() - 0.8).abs() < 1e-9,
+            "relation confidence preserved"
+        );
+
+        // Duplicate delivery is idempotent: everything skipped, state unchanged.
+        let resp2 = store_b
+            .ingest_events(&principal, ws_id, &events)
+            .await
+            .unwrap();
+        assert_eq!(resp2.accepted, 0, "re-delivery skipped");
+        assert_eq!(resp2.skipped, events.len() as i64);
+        let b1_again = store_b
+            .get_memory(&principal, m1.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b1_again.lifecycle_status, MemoryLifecycleState::Verified);
+        pool_a.close().await;
+        pool_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_sync_out_of_order_recovers_via_replay() {
+        let Ok(base) = std::env::var("CONTINUUM_TEST_DATABASE_URL") else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let (pool_a, url_a) = create_scratch_db(&base, "zz3").await;
+        build_prior(&pool_a, &url_a).await;
+        apply_migrations(&pool_a, &url_a, migration_files().len()).await;
+        let store_a = PostgresStore::connect(&url_a).await.expect("store A");
+        let (pool_c, url_c) = create_scratch_db(&base, "zz4").await;
+        build_prior(&pool_c, &url_c).await;
+        apply_migrations(&pool_c, &url_c, migration_files().len()).await;
+        let store_c = PostgresStore::connect(&url_c).await.expect("store C");
+
+        let org_id = OrganizationId::now_v7();
+        let ws_id = WorkspaceId::now_v7();
+        provision(&store_a, &principal, org_id, ws_id).await;
+        let mut m = Memory::new_candidate(
+            MemoryId::now_v7(),
+            ws_id,
+            None,
+            "fact".into(),
+            "gamma".into(),
+            "gamma content".into(),
+        );
+        m.accept().unwrap();
+        let m = store_a.insert_memory(&principal, m).await.unwrap();
+        store_a
+            .transition_memory(&principal, m.id, MemoryTransition::Verify(true))
+            .await
+            .unwrap();
+
+        provision(&store_c, &principal, org_id, ws_id).await;
+        let events = collect_events(&pool_a, ws_id).await;
+        // Deliver in reverse order (verified before created) to simulate
+        // out-of-order arrival; ingest must not corrupt and replay must converge.
+        let reversed: Vec<_> = events.iter().rev().cloned().collect();
+        let resp = store_c
+            .ingest_events(&principal, ws_id, &reversed)
+            .await
+            .unwrap();
+        assert_eq!(resp.accepted, events.len() as i64);
+
+        // Before replay, the out-of-order transition is not applied (memory was
+        // missing when it arrived) but the ledger is intact and uncorrupted.
+        let before = store_c
+            .get_memory(&principal, m.id)
+            .await
+            .unwrap()
+            .expect("memory present after created");
+        assert_ne!(
+            before.lifecycle_status,
+            MemoryLifecycleState::Verified,
+            "transition deferred while out of order"
+        );
+
+        // Replay in order applies the deferred transition.
+        let applied = replay_workspace(&pool_c, &principal, ws_id).await.unwrap();
+        assert!(applied >= 1, "replay applied at least one deferred event");
+        let after = store_c.get_memory(&principal, m.id).await.unwrap().unwrap();
+        assert_eq!(
+            after.lifecycle_status,
+            MemoryLifecycleState::Verified,
+            "replay converged to verified"
+        );
+
+        // Replay is idempotent: a second run applies nothing new that changes state.
+        let applied2 = replay_workspace(&pool_c, &principal, ws_id).await.unwrap();
+        assert_eq!(
+            store_c
+                .get_memory(&principal, m.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            MemoryLifecycleState::Verified
+        );
+        let _ = applied2;
+        pool_a.close().await;
+        pool_c.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_node_id_is_persistent() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let first = store.resolve_node_id().await.expect("resolve node id");
+        let second = store
+            .resolve_node_id()
+            .await
+            .expect("resolve node id again");
+        assert_eq!(first, second, "node id must be stable across calls");
+    }
+
+    #[tokio::test]
+    async fn postgres_node_id_is_valid_uuid() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let node_id = store.resolve_node_id().await.expect("resolve node id");
+        let _ = Uuid::parse_str(&node_id.to_string()).expect("node id must parse as UUID");
+    }
+
+    #[test]
+    fn test_compute_payload_hash_is_deterministic() {
+        let payload = r#"{"memory_id":"00000000-0000-0000-0000-000000000001","content":"hello"}"#;
+        assert_eq!(
+            compute_payload_hash(payload),
+            compute_payload_hash(payload),
+            "identical payloads must produce identical hashes"
+        );
+    }
+
+    #[test]
+    fn test_compute_payload_hash_changes_on_mutation() {
+        let original = r#"{"content":"hello"}"#;
+        let mutated = r#"{"content":"hello!"}"#;
+        assert_ne!(
+            compute_payload_hash(original),
+            compute_payload_hash(mutated),
+            "any payload mutation must change the digest"
+        );
+    }
+
+    #[test]
+    fn test_compute_payload_hash_is_sha256_hex() {
+        let hash = compute_payload_hash("payload");
+        // SHA-256 produces 32 bytes = 64 lowercase hex characters.
+        assert_eq!(hash.len(), 64, "hash must be a 256-bit SHA-256 digest");
+        assert!(
+            hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "hash must be lowercase hexadecimal"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_critical_promotion_enforces_cap_and_audits() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let principal = Principal::critical_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        let mut memory = a_memory(ws.id);
+        memory.accept().unwrap();
+        memory.verify(true).unwrap();
+        memory.activate().unwrap();
+        let memory = store.insert_memory(&principal, memory).await.unwrap();
+
+        // The dedicated capability is enforced by the store, not just HTTP.
+        let err = store
+            .set_memory_critical(&wildcard_principal(), memory.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Forbidden(_)));
+
+        let promoted = store
+            .set_memory_critical(&principal, memory.id, true, Some("policy".into()))
+            .await
+            .unwrap();
+        assert!(crate::store::memory_is_critical(&promoted, Utc::now()));
+        assert!(promoted.metadata.contains("critical_expires_at"));
+
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_events WHERE event_type = 'memory.critical_promoted' AND source_ref = $1",
+        )
+        .bind(memory.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(event_count >= 1);
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.critical_promote' AND resource_id = $1",
+        )
+        .bind(memory.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(audit_count >= 1);
+        tx.rollback().await.unwrap();
+
+        // Fill the workspace cap with fresh active memories, then verify the
+        // next promotion is refused.
+        for _ in 1..MAX_CRITICAL_MEMORIES_PER_WORKSPACE {
+            let mut extra = a_memory(ws.id);
+            extra.accept().unwrap();
+            extra.verify(true).unwrap();
+            extra.activate().unwrap();
+            let extra = store.insert_memory(&principal, extra).await.unwrap();
+            store
+                .set_memory_critical(&principal, extra.id, true, None)
+                .await
+                .unwrap();
+        }
+        let mut overflow = a_memory(ws.id);
+        overflow.accept().unwrap();
+        overflow.verify(true).unwrap();
+        overflow.activate().unwrap();
+        let overflow = store.insert_memory(&principal, overflow).await.unwrap();
+        let err = store
+            .set_memory_critical(&principal, overflow.id, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)));
+
+        // Demotion clears critical status and records its own audit trail.
+        let demoted = store
+            .set_memory_critical(&principal, memory.id, false, Some("done".into()))
+            .await
+            .unwrap();
+        assert!(!crate::store::memory_is_critical(&demoted, Utc::now()));
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let demote_audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'memory.critical_demote' AND resource_id = $1",
+        )
+        .bind(memory.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(demote_audit >= 1);
+        let demote_event: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_events WHERE event_type = 'memory.critical_demoted' AND source_ref = $1",
+        )
+        .bind(memory.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(demote_event >= 1);
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_workspace_create_scoped_principal_succeeds() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        // A non-wildcard principal with no workspace scope can still create a
+        // personal workspace: the new workspace id is added to the tenant GUC
+        // for the creation transaction, otherwise RLS rejects the new row
+        // (its id is not yet in app.workspace_ids).
+        let principal = scoped_principal(None, None);
+        let row = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: format!("scoped-create-{}", Uuid::now_v7()),
+            organization_id: None,
+            scope: "personal".into(),
+            created_at: Utc::now(),
+        };
+        let inserted = store
+            .insert_workspace(&principal, row.clone())
+            .await
+            .expect("create should succeed for a scoped principal");
+        assert_eq!(inserted.id, row.id);
+        assert_eq!(inserted.name, row.name);
+    }
+
+    #[tokio::test]
+    async fn postgres_replay_rebuilds_projections_from_event_ledger() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: no database");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        // Use consistent entity IDs across all event types so FK constraints
+        // are satisfied when replay re-projects them in order.
+        let mem_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let ev_id = Uuid::now_v7();
+        let rel_id = Uuid::now_v7();
+        let chk_id = Uuid::now_v7();
+        let pkg_id = Uuid::now_v7();
+        let now_dec = Utc::now().to_rfc3339();
+
+        // Ingest a complete set of event types that form the basis of replay.
+        let events = vec![
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory.created".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "memory_id": mem_id.to_string(),
+                    "workspace_id": ws.id,
+                    "project_id": null,
+                    "memory_type": "fact",
+                    "title": "replay fact",
+                    "content": "replay materialized",
+                    "subject_key": null,
+                    "predicate": null,
+                    "lifecycle_status": "active",
+                    "verification_status": "unverified",
+                    "authority": "sync",
+                    "metadata": {},
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "memory_evidence.created".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "evidence_id": ev_id.to_string(),
+                    "memory_id": mem_id.to_string(),
+                    "workspace_id": ws.id,
+                    "evidence_type": "citation",
+                    "uri": "https://example.com/source",
+                    "content": "supporting text",
+                    "metadata": {},
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "relation.created".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "relation_id": rel_id.to_string(),
+                    "workspace_id": ws.id,
+                    "source_memory_id": mem_id.to_string(),
+                    "target_memory_id": mem_id.to_string(),
+                    "relation_type": "RELATED_TO",
+                    "metadata": {},
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "session.start".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "session_id": sess_id.to_string(),
+                    "workspace_id": ws.id,
+                    "project_id": null,
+                    "agent_id": null,
+                    "external_session_id": null,
+                    "status": "active",
+                    "objective": "replay session",
+                    "started_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "checkpoint.create".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "checkpoint_id": chk_id.to_string(),
+                    "session_id": sess_id.to_string(),
+                    "sequence_number": 1,
+                    "project_state": "{}",
+                    "task_state": "{}",
+                    "summary": "replay checkpoint",
+                    "source_event_cursor": null,
+                    "checksum": "abc123",
+                    "created_at": now_dec,
+                }),
+            },
+            crate::store::SyncIngestEvent {
+                event_id: Uuid::now_v7(),
+                event_type: "context.compiled".to_string(),
+                source_type: "admin_api".to_string(),
+                source_ref: None,
+                payload: serde_json::json!({
+                    "context_package_id": pkg_id.to_string(),
+                    "workspace_id": ws.id,
+                    "session_id": sess_id.to_string(),
+                    "items": [
+                        {
+                            "memory_id": mem_id.to_string(),
+                            "rank": 1,
+                            "token_estimate": 10,
+                        }
+                    ],
+                    "token_count": 10,
+                    "compiled_at": now_dec,
+                }),
+            },
+        ];
+
+        let response = store
+            .ingest_events(&principal, ws.id, &events)
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, events.len() as i64);
+        assert_eq!(response.skipped, 0);
+
+        // Simulate a new node that restored only the immutable event ledger:
+        // clear the projected read-model tables.
+        {
+            let mut tx = store.pool.begin().await.unwrap();
+            sqlx::query("DELETE FROM context_items")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM context_packages")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM checkpoints")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM sessions")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memory_relations")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM verification_runs")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memory_evidence")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memory_versions")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM memories")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+        }
+
+        // Replay should rebuild all read models from the event ledger alone.
+        store
+            .replay_workspace_events(&principal, ws.id)
+            .await
+            .unwrap();
+
+        // Acquire a DB connection to verify projections were rebuilt.
+        let mut conn = store.pool.acquire().await.unwrap();
+
+        // Verify the projected tables were repopulated.
+        let mem_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(mem_count > 0, "replay should have populated memories table");
+
+        let ev_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_evidence")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(ev_count > 0, "replay should have populated evidence table");
+
+        let rel_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_relations")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            rel_count > 0,
+            "replay should have populated relations table"
+        );
+
+        let sess_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            sess_count > 0,
+            "replay should have populated sessions table"
+        );
+
+        let chk_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            chk_count > 0,
+            "replay should have populated checkpoints table"
+        );
+
+        let pkg_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM context_packages")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            pkg_count > 0,
+            "replay should have populated context_packages table"
+        );
+
+        // Replay is idempotent: running it again must not change counts.
+        store
+            .replay_workspace_events(&principal, ws.id)
+            .await
+            .unwrap();
+
+        let mem_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            mem_count2, mem_count,
+            "second replay must not duplicate memories"
+        );
+
+        let ev_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_evidence")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            ev_count2, ev_count,
+            "second replay must not duplicate evidence"
+        );
+
+        let rel_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_relations")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            rel_count2, rel_count,
+            "second replay must not duplicate relations"
+        );
+
+        let sess_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            sess_count2, sess_count,
+            "second replay must not duplicate sessions"
+        );
+
+        let chk_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            chk_count2, chk_count,
+            "second replay must not duplicate checkpoints"
+        );
+
+        let pkg_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM context_packages")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            pkg_count2, pkg_count,
+            "second replay must not duplicate context packages"
+        );
     }
 }

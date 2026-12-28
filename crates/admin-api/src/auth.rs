@@ -33,6 +33,7 @@ struct AuthToken {
     all_organizations: bool,
     all_workspaces: bool,
     manage_orgs: bool,
+    manage_critical_memories: bool,
 }
 
 /// Organizations and workspaces granted to a token at runtime (for example,
@@ -60,6 +61,8 @@ struct RawToken {
     workspace_ids: Vec<String>,
     #[serde(default)]
     manage_orgs: bool,
+    #[serde(default)]
+    manage_critical_memories: bool,
 }
 
 impl AuthConfig {
@@ -107,6 +110,7 @@ impl AuthConfig {
                 all_organizations,
                 all_workspaces,
                 manage_orgs: raw.manage_orgs,
+                manage_critical_memories: raw.manage_critical_memories,
             });
         }
 
@@ -147,6 +151,7 @@ impl AuthConfig {
             all_organizations: token.all_organizations,
             all_workspaces: token.all_workspaces,
             manage_orgs: token.manage_orgs,
+            manage_critical_memories: token.manage_critical_memories,
             token_index: index,
         })
     }
@@ -203,6 +208,7 @@ pub struct Principal {
     all_organizations: bool,
     all_workspaces: bool,
     manage_orgs: bool,
+    manage_critical_memories: bool,
     token_index: usize,
 }
 
@@ -219,6 +225,10 @@ impl Principal {
         self.manage_orgs
     }
 
+    pub fn can_manage_critical_memories(&self) -> bool {
+        self.manage_critical_memories
+    }
+
     pub fn token_index(&self) -> usize {
         self.token_index
     }
@@ -232,8 +242,17 @@ impl Principal {
             all_organizations: true,
             all_workspaces: true,
             manage_orgs: false,
+            manage_critical_memories: false,
             token_index: 0,
         }
+    }
+
+    /// Returns a wildcard principal with the critical-memory capability for tests.
+    #[cfg(test)]
+    pub(crate) fn critical_principal() -> Self {
+        let mut principal = Self::wildcard_principal();
+        principal.manage_critical_memories = true;
+        principal
     }
 
     /// Returns a scoped principal for tests.
@@ -248,6 +267,7 @@ impl Principal {
             all_organizations: false,
             all_workspaces: false,
             manage_orgs: false,
+            manage_critical_memories: false,
             token_index: 0,
         }
     }
@@ -427,6 +447,21 @@ mod tests {
             ..workspace
         };
         assert!(!workspace_accessible(&principal, &foreign));
+    }
+
+    #[test]
+    fn critical_memory_capability_is_separate_from_manage_orgs() {
+        let raw = r#"[
+            {"token":"orgs","organization_ids":[],"workspace_ids":["*"],"manage_orgs":true},
+            {"token":"critical","organization_ids":[],"workspace_ids":["*"],"manage_critical_memories":true}
+        ]"#;
+        let config = AuthConfig::parse_str(raw).unwrap();
+        let orgs = config.principal("orgs").unwrap();
+        assert!(orgs.can_manage_orgs());
+        assert!(!orgs.can_manage_critical_memories());
+        let critical = config.principal("critical").unwrap();
+        assert!(critical.can_manage_critical_memories());
+        assert!(!critical.can_manage_orgs());
     }
 
     #[test]

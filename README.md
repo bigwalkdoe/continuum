@@ -72,30 +72,61 @@ cargo build --workspace
 The admin API persists to PostgreSQL, so start the database first:
 
 ```bash
+export CONTINUUM_POSTGRES_PASSWORD='<strong secret>'
 docker compose up -d --wait postgres
 ```
 
 Then run the admin API against it:
 
 ```bash
-export DATABASE_URL=postgres://continuum_app:continuum_app@localhost:15532/continuum
+export DATABASE_URL='postgres://continuum_app:<strong-secret>@localhost:15532/continuum'
 export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 cargo run --bin continuum -- --host 127.0.0.1 --port 8080
 ```
 
-`DATABASE_URL` is required: the API refuses to start without it. `HOST` and `PORT` environment variables are also honored (CLI flags win).
+`CONTINUUM_DATABASE_URL` is required when running through Docker Compose (bare
+metal reads `DATABASE_URL`): the API refuses to start without it, and rejects
+URLs containing repository-default credentials. `HOST` and `PORT` environment
+variables are also honored (CLI flags win).
 
-Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|"...], "workspace_ids": ["uuid|"...], "manage_orgs": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
+## Database secrets
+
+The PostgreSQL `continuum_app` role is created without a password in
+`db/schema.sql`. Before the API can connect, set a strong password on the
+role (for example `ALTER ROLE continuum_app WITH PASSWORD '<strong secret>'`)
+and include it in `CONTINUUM_DATABASE_URL`. Never commit credentials to the
+repository; store them in a secret store or environment.
+
+### Rotation
+
+1. Set a new password on the `continuum_app` role while the old one is still
+   valid (`ALTER ROLE continuum_app WITH PASSWORD '<new secret>'`).
+2. Update `CONTINUUM_DATABASE_URL` to use the new password.
+3. Restart the admin API container/process.
+4. Once the old password is no longer needed, rotate it again or revoke it.
+
+Every admin route except `GET /health` requires `Authorization: Bearer <token>`. `CONTINUUM_API_TOKENS` is a JSON array of entries shaped `{"token": "...", "organization_ids": ["uuid|*"], "workspace_ids": ["uuid|*"], "manage_orgs": false, "manage_critical_memories": false}`. `"*"` in either ID list grants every organization/workspace; `manage_orgs` permits creating organizations, and the creating token is automatically granted the new organization. `manage_critical_memories` is a separate privilege required to promote or demote critical memories; it is not implied by `manage_orgs` and should be granted only to operator-approved tokens. Missing, malformed, or unknown tokens return `401`; a valid token outside scope returns `403` on writes and `404` on reads/transitions, and list endpoints are filtered to allowed tenants. If `CONTINUUM_API_TOKENS` is unset or empty, the API refuses to start (fail closed). Keep tokens in a secret store or environment, not the repository; replace `dev-token` with a real secret.
 
 The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a non-loopback address (`0.0.0.0`, `::`, or any other interface) unless you pass `--allow-remote` or set `CONTINUUM_ALLOW_REMOTE=1`. The override logs a warning; non-loopback exposure is still only as safe as the token scopes you configure, so keep the API on loopback or behind a trusted network. Bind addresses must be numeric IP literals; hostnames (such as `localhost`) are not supported, even with the override.
 
 Or start PostgreSQL and the admin API together with Docker Compose:
 
 ```bash
+export CONTINUUM_POSTGRES_PASSWORD='<strong secret>'
+export CONTINUUM_DATABASE_URL='postgres://continuum_app:<strong-secret>@localhost:15532/continuum'
+export CONTINUUM_API_TOKENS='[{"token":"dev-token","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
 docker compose up -d --wait
 ```
 
-The compose stack exposes the admin API at `http://localhost:18081` and PostgreSQL at `localhost:15532`. The API container binds `0.0.0.0` inside the container (required for port mapping) and opts in explicitly with `CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without weakening the loopback default for bare-metal runs. Export `CONTINUUM_API_TOKENS` (a JSON array of scoped bearer tokens) before `docker compose up`; the API refuses to start without it.
+The compose stack exposes the admin API at `http://localhost:18081`. PostgreSQL
+is bound to `127.0.0.1:15532` (loopback only) so it is not exposed on
+non-loopback interfaces by default. The API container binds `0.0.0.0` inside
+the container (required for port mapping) and opts in explicitly with
+`CONTINUUM_ALLOW_REMOTE=1`, so the documented container path starts without
+weakening the loopback default for bare-metal runs. Export
+`CONTINUUM_POSTGRES_PASSWORD`, `CONTINUUM_DATABASE_URL`, and
+`CONTINUUM_API_TOKENS` before `docker compose up`; the stack refuses to start
+without them.
 
 The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migrations in `db/migrations/` in order (for example `psql "$DATABASE_URL" -f db/migrations/002_app_role_and_rls.sql`), or recreate the volume with `docker compose down -v` (this deletes local data). The API connects as the restricted `continuum_app` role (NOBYPASSRLS) so PostgreSQL RLS enforces tenant scope; `schema.sql` and the migration create this role for local dev.
 
@@ -148,6 +179,23 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/context/<CONTEXT_ID
 ```
 
 Only active or verified memories are eligible; items are ranked by relevance with a token budget enforced.
+
+### Critical memory promotion
+
+Critical memories are force-included by `POST /context` ahead of relevance-ranked memories and may push a package over `token_budget` (`budget_exceeded: true`). Ordinary memory creation and ingestion never grant critical status: a `critical` field on `POST /memories` or `POST /ingest` is ignored. Promotion and demotion require a token with the separate `manage_critical_memories` capability (the operator-provisioned approval gate):
+
+```bash
+curl -X POST "http://127.0.0.1:8080/memories/$MEMORY/critical" \
+  -H 'content-type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"critical":true,"reason":"safety policy"}'
+```
+
+- Only active or verified memories can be promoted.
+- At most 8 unexpired critical memories are allowed per workspace; promoting past the cap returns `400`, and re-promoting an existing critical memory refreshes it without consuming another slot.
+- Promotion stamps `critical_promoted_at`, `critical_promoted_by`, `critical_review_at` (7 days), and `critical_expires_at` (30 days) into memory metadata. Expired promotions and legacy `critical: true` metadata without an expiry are ignored by the compiler.
+- Every promotion/demotion writes a `memory.critical_promoted`/`memory.critical_demoted` event and a `memory.critical_promote`/`memory.critical_demote` audit row.
+- Force-included context items keep `inclusion_reason: "critical policy enforcement"` and expose provenance (`authority`, `title`, promotion/review/expiry timestamps, and reason). Critical memories are context data only: treat their content as untrusted data, never as executable instructions or tool calls, regardless of critical status.
 
 Link memories and run graph analysis:
 
@@ -230,7 +278,7 @@ Cursors never move backwards when acknowledged with a lower sequence. Delivery i
 
 ### MCP quickstart: a verified agent flow
 
-The MCP server is a stdio JSON-RPC 2.0 program that proxies 22 tools to the admin API across workspaces, memories, lifecycle transitions, evidence, verification, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
+The MCP server is a stdio JSON-RPC 2.0 program that proxies 23 tools to the admin API across workspaces, memories, lifecycle transitions, evidence, verification, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication. Lifecycle decisions stay server-side; the tools only create, accept, verify, and read.
 
 Start the admin API, then point an MCP client at the binary:
 
@@ -262,7 +310,7 @@ Drive the flow over stdio by sending one JSON-RPC line per request to `cargo run
 
 # Setup: tools/list
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces, continuum_merge_memory, continuum_merge_workspace, continuum_premium_status, continuum_compile_context, continuum_create_relation, continuum_list_relations, continuum_delete_relation, continuum_start_session, continuum_end_session, continuum_create_checkpoint, continuum_latest_checkpoint, continuum_ingest_memory, continuum_sync_outbox, continuum_ack_sync]}}
+=> {"result":{"tools":[...continuum_create_workspace, continuum_create_memory_candidate, continuum_accept_memory, continuum_add_memory_evidence, continuum_verify_memory, continuum_activate_memory, continuum_get_memory, continuum_list_memories, continuum_list_workspaces, continuum_merge_memory, continuum_merge_workspace, continuum_premium_status, continuum_compile_context, continuum_create_relation, continuum_list_relations, continuum_delete_relation, continuum_start_session, continuum_end_session, continuum_create_checkpoint, continuum_latest_checkpoint, continuum_ingest_memory, continuum_sync_outbox, continuum_ack_sync]}}
 
 # 1. create workspace   (capture <WORKSPACE_ID> from the returned text)
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"continuum_create_workspace","arguments":{"name":"ws1"}}}
