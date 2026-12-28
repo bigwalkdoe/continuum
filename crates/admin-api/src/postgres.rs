@@ -532,6 +532,49 @@ async fn memory_workspace(
     ws.ok_or(StoreError::NotFound("memory"))
 }
 
+/// Resolve a memory's workspace even when the principal's RLS scope cannot see
+/// the row, reading ONLY the tenant pointer (`workspace_id`) — never content —
+/// in a short read-only transaction that bypasses the tenant filter. Used
+/// solely to classify an otherwise-unresolvable id as cross-tenant (deny and
+/// audit) versus nonexistent (let the operation return its native not-found),
+/// so authorization does not depend on RLS being in force. The caller still
+/// receives the operation's native result; a denied cross-tenant access never
+/// reaches the mutation.
+async fn memory_workspace_any(pool: &sqlx::PgPool, id: Uuid) -> StoreResult<Option<Uuid>> {
+    let mut tx = pool.begin().await?;
+    set_guc(&mut tx, "app.all_workspaces", Some("true".to_string())).await?;
+    set_guc(&mut tx, "app.all_orgs", Some("true".to_string())).await?;
+    let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM memories WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    // Read-only classification; roll back so nothing is persisted.
+    tx.rollback().await.ok();
+    Ok(ws)
+}
+
+/// Resolve a memory's workspace for authorization/audit: the RLS-visible
+/// workspace when the principal can see it, else a privileged tenant-pointer
+/// read (see [memory_workspace_any]) so cross-tenant access can be denied
+/// explicitly. `Ok(None)` means the memory does not exist in any workspace.
+async fn memory_workspace_resolved(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    id: Uuid,
+) -> StoreResult<Option<Uuid>> {
+    match memory_workspace(pool, principal, id).await {
+        Ok(ws) => Ok(Some(ws)),
+        Err(_) => memory_workspace_any(pool, id).await,
+    }
+}
+
+/// The workspace a principal can write an audit row into (its own), used to
+/// attribute denials for resources in other tenants (whose audit log the
+/// principal cannot write to under RLS).
+fn actor_workspace(principal: &Principal) -> Option<Uuid> {
+    principal.workspace_ids().iter().next().copied()
+}
+
 /// Append a capability-authorization decision to the audit log. Records no
 /// secrets (no bearer token, token hash, or other secret material); the
 /// per-decision `correlation_id` ties the record together. Written in its own
@@ -588,11 +631,15 @@ async fn record_authz_decision(
     Ok(())
 }
 
-/// Authorize a capability for a credential principal and audit the decision:
-/// denials are always recorded; high-impact allows (promote/sync_admin) too.
-/// Static operator tokens are not per-decision audited (trusted operators; #44
-/// scopes this to agent credentials). Returns the same result as the un-audited
-/// check so authorization behavior is unchanged.
+/// Authorize a capability AND workspace scope for a credential principal and
+/// audit the decision: denials are always recorded; high-impact allows
+/// (promote/sync_admin) too. A credential may only act in a workspace it is
+/// scoped to — cross-tenant access is denied and audited in the authorization
+/// decision itself, not deferred to RLS (which may be bypassed, as in tests or
+/// misconfigured roles). Static operator tokens are not per-decision audited
+/// (trusted operators; #44 scopes this to agent credentials). Returns the
+/// same result as the un-audited check so authorization behavior is unchanged
+/// for allowed calls; denials now also fire on workspace scope.
 async fn authorize_pg(
     pool: &sqlx::PgPool,
     principal: &Principal,
@@ -602,29 +649,72 @@ async fn authorize_pg(
     operation: &str,
     capability: crate::auth::Capability,
 ) -> StoreResult<()> {
-    let result = principal.require(capability);
     let is_credential = principal.is_credential();
-    let should_audit = is_credential && (result.is_err() || is_high_impact_capability(capability));
-    if should_audit {
-        if let Some(ws) = workspace_id {
-            let _ = record_authz_decision(
-                pool,
-                principal,
-                ws,
-                resource_type,
-                resource_id,
-                operation,
-                capability,
-                result.is_ok(),
-            )
-            .await;
+    match workspace_id {
+        Some(ws) => {
+            let ws_blocked = is_credential && !principal.allows_workspace(ws);
+            let result = if ws_blocked {
+                Err(StoreError::Forbidden("cross-workspace access denied"))
+            } else {
+                principal.require(capability)
+            };
+            let should_audit = is_credential
+                && (result.is_err() || (is_high_impact_capability(capability) && result.is_ok()));
+            if should_audit {
+                // Attribute a cross-workspace denial to the ACTOR's workspace
+                // (the target workspace's audit log is not writable by this
+                // principal under RLS); same-workspace records stay on ws.
+                let audit_ws = if ws_blocked {
+                    actor_workspace(principal).unwrap_or(ws)
+                } else {
+                    ws
+                };
+                let _ = record_authz_decision(
+                    pool,
+                    principal,
+                    audit_ws,
+                    resource_type,
+                    resource_id,
+                    operation,
+                    capability,
+                    result.is_ok(),
+                )
+                .await;
+            }
+            result
+        }
+        None => {
+            // Workspace not resolvable. For credentials this cannot be confirmed
+            // allowed, so fail closed: deny and audit on the actor's workspace.
+            // (The id-keyed memory path resolves nonexistent ids separately and
+            // lets their native not-found through; workspace-known gates pass a
+            // concrete workspace, so None here is defensive.)
+            if is_credential {
+                if let Some(aw) = actor_workspace(principal) {
+                    let _ = record_authz_decision(
+                        pool,
+                        principal,
+                        aw,
+                        resource_type,
+                        resource_id,
+                        operation,
+                        capability,
+                        false,
+                    )
+                    .await;
+                }
+                return Err(StoreError::Forbidden("workspace could not be resolved"));
+            }
+            principal.require(capability)
         }
     }
-    result
 }
 
-/// Like [authorize_pg] but resolves the memory's workspace (tenant-scoped,
-/// best-effort) to scope the audit, for gates that take a memory id only.
+/// Like [authorize_pg] but resolves the memory's workspace — RLS-visible, else
+/// a privileged tenant-pointer read — so cross-tenant access is denied and
+/// audited explicitly rather than relying on RLS. A memory that does not exist
+/// in any workspace is not an authorization decision: the operation is allowed
+/// to proceed and return its native not-found (no audit, no mutation).
 async fn authorize_memory_pg(
     pool: &sqlx::PgPool,
     principal: &Principal,
@@ -632,17 +722,21 @@ async fn authorize_memory_pg(
     operation: &str,
     capability: crate::auth::Capability,
 ) -> StoreResult<()> {
-    let ws = memory_workspace(pool, principal, memory_id).await.ok();
-    authorize_pg(
-        pool,
-        principal,
-        ws,
-        "memory",
-        Some(memory_id),
-        operation,
-        capability,
-    )
-    .await
+    match memory_workspace_resolved(pool, principal, memory_id).await? {
+        Some(ws) => {
+            authorize_pg(
+                pool,
+                principal,
+                Some(ws),
+                "memory",
+                Some(memory_id),
+                operation,
+                capability,
+            )
+            .await
+        }
+        None => Ok(()),
+    }
 }
 
 /// Returns the installation's persistent node ID, creating it on first use.
@@ -2540,22 +2634,47 @@ impl AdminStore for PostgresStore {
         reason: Option<String>,
     ) -> StoreResult<Memory> {
         // Audited promote/demote authorization for credential principals
-        // (high-impact: allow and deny are recorded). Preserves the original
-        // error/message; the capability check itself is unchanged.
+        // (high-impact: allow and deny are recorded), with workspace-scope
+        // enforcement: cross-tenant credentials are denied before mutating and
+        // audited on the actor's workspace. Preserves the original
+        // error/message for same-workspace capability denials; the capability
+        // check itself is unchanged. Nonexistent memories fall through to their
+        // native not-found (not an authorization decision).
         if principal.is_credential() {
-            if let Ok(ws) = memory_workspace(&self.pool, principal, id).await {
-                let allowed = principal.can_manage_critical_memories();
-                let _ = record_authz_decision(
-                    &self.pool,
-                    principal,
-                    ws,
-                    "memory",
-                    Some(id),
-                    "set_memory_critical",
-                    crate::auth::Capability::Promote,
-                    allowed,
-                )
-                .await;
+            match memory_workspace_resolved(&self.pool, principal, id)
+                .await
+                .ok()
+                .flatten()
+            {
+                Some(ws) if !principal.allows_workspace(ws) => {
+                    let _ = record_authz_decision(
+                        &self.pool,
+                        principal,
+                        actor_workspace(principal).unwrap_or(ws),
+                        "memory",
+                        Some(id),
+                        "set_memory_critical",
+                        crate::auth::Capability::Promote,
+                        false,
+                    )
+                    .await;
+                    return Err(StoreError::Forbidden("cross-workspace access denied"));
+                }
+                Some(ws) => {
+                    let allowed = principal.can_manage_critical_memories();
+                    let _ = record_authz_decision(
+                        &self.pool,
+                        principal,
+                        ws,
+                        "memory",
+                        Some(id),
+                        "set_memory_critical",
+                        crate::auth::Capability::Promote,
+                        allowed,
+                    )
+                    .await;
+                }
+                None => {}
             }
         }
         if !principal.can_manage_critical_memories() {
@@ -5191,6 +5310,327 @@ mod tests {
             .find(|r| r.action == "authz.allow" && r.metadata["capability"] == "sync_admin")
             .expect("sync_admin allow row");
         assert_eq!(sync_allow.resource_type, "sync_cursor");
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_cross_workspace_confused_deputy() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let ws_a = a_workspace(&store, &admin).await;
+        let ws_b = a_workspace(&store, &admin).await;
+
+        // A credential scoped to ws A ONLY but holding every capability. Any
+        // denial below is therefore caused by WORKSPACE scope (confused
+        // deputy), not by a missing capability.
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    name: "cd-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let issued = store
+            .issue_credential(
+                &wildcard_principal(),
+                crate::store::NewCredential {
+                    agent_id: agent.id,
+                    capabilities: vec![
+                        crate::auth::Capability::Write,
+                        crate::auth::Capability::Verify,
+                        crate::auth::Capability::Promote,
+                        crate::auth::Capability::SyncAdmin,
+                    ],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let cred = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .expect("credential principal");
+        let cred_id = issued.summary.id;
+
+        // A valid target in ws B (active+verified) the ws A credential must not
+        // reach through id-keyed ops.
+        let mut target = a_memory(ws_b.id);
+        target.accept().unwrap();
+        target.verify(true).unwrap();
+        target.activate().unwrap();
+        let target_memory = store.insert_memory(&admin, target).await.unwrap();
+        let target_id = target_memory.id;
+
+        // --- id-keyed cross-workspace ops (workspace unresolved under RLS) ---
+        let del = store.delete_memory(&cred, target_id).await;
+        let trans = store
+            .transition_memory(&cred, target_id, crate::store::MemoryTransition::Archive)
+            .await;
+        let prom = store
+            .set_memory_critical(&cred, target_id, true, Some("cd".into()))
+            .await;
+
+        // --- workspace-known cross-workspace ops (explicit ws -> denial) ---
+        let foreign = a_memory(ws_b.id);
+        let foreign_id = foreign.id;
+        let ins = store.insert_memory(&cred, foreign).await;
+        let ack = store.ack_sync(&cred, Uuid::now_v7(), ws_b.id, 0).await;
+
+        // --- Assert: no cross-tenant mutation + denial audits, no cross-tenant allow ---
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        #[derive(sqlx::FromRow)]
+        struct TargetRow {
+            exists: bool,
+            critical: bool,
+            status: String,
+        }
+        let tr = sqlx::query_as::<_, TargetRow>(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = $1) AS exists,
+                    COALESCE((metadata->>'critical') = 'true', false) AS critical,
+                    lifecycle_status::text AS status
+             FROM memories WHERE id = $1",
+        )
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap()
+        .expect("target memory should still exist");
+        assert!(tr.exists, "cross-tenant delete must not remove the memory");
+        assert!(!tr.critical, "cross-tenant promote must not set critical");
+        assert_eq!(
+            tr.status, "active",
+            "cross-tenant transition must not mutate"
+        );
+
+        let foreign_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE id = $1)")
+                .bind(foreign_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert!(
+            !foreign_exists,
+            "cross-tenant insert must not create a memory in ws B"
+        );
+
+        // The explicit workspace-known denials must be Forbidden (not some RLS
+        // error), and the cross-tenant writes must be denied rather than
+        // performed (the test role bypasses RLS, so the app-layer must enforce).
+        assert!(
+            matches!(del, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant delete should be Forbidden (explicit denial), got {del:?}"
+        );
+        assert!(
+            matches!(trans, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant transition should be Forbidden, got {trans:?}"
+        );
+        assert!(
+            matches!(prom, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant promote should be Forbidden, got {prom:?}"
+        );
+        assert!(
+            matches!(ins, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant insert should be Forbidden, got {ins:?}"
+        );
+        assert!(
+            matches!(ack, Err(crate::store::StoreError::Forbidden(_))),
+            "cross-tenant ack_sync should be Forbidden, got {ack:?}"
+        );
+
+        #[derive(sqlx::FromRow)]
+        struct AuditRow {
+            action: String,
+            resource_type: String,
+            resource_id: Option<Uuid>,
+            outcome: String,
+            capability: String,
+            operation: String,
+        }
+        let audits: Vec<AuditRow> = sqlx::query_as(
+            "SELECT action, resource_type, resource_id, outcome,
+                    metadata->>'capability' AS capability,
+                    metadata->>'operation' AS operation
+             FROM audit_logs
+             WHERE action IN ('authz.allow','authz.denied') AND actor_id = $1",
+        )
+        .bind(format!("credential:{cred_id}"))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+
+        let denied = |op: &str, cap: &str, res: Option<Uuid>| {
+            audits.iter().any(|a| {
+                a.action == "authz.denied"
+                    && a.operation == op
+                    && a.capability == cap
+                    && a.resource_id == res
+            })
+        };
+        assert!(
+            denied("delete_memory", "write", Some(target_id)),
+            "missing delete_memory denial audit for cross-tenant target"
+        );
+        assert!(
+            denied("transition_memory", "write", Some(target_id)),
+            "missing transition_memory denial audit for cross-tenant target"
+        );
+        assert!(
+            denied("set_memory_critical", "promote", Some(target_id)),
+            "missing set_memory_critical denial audit for cross-tenant target"
+        );
+        assert!(
+            denied("insert_memory", "write", Some(foreign_id)),
+            "missing insert_memory denial audit for cross-tenant insert"
+        );
+        assert!(
+            denied("ack_sync", "sync_admin", None),
+            "missing ack_sync denial audit for cross-tenant sync cursor"
+        );
+        // Resource/outcome shaping: memory denials target "memory", the sync
+        // denial targets "sync_cursor", and all are recorded as denied.
+        let ack_denial = audits
+            .iter()
+            .find(|a| a.operation == "ack_sync")
+            .expect("ack_sync denial row");
+        assert_eq!(ack_denial.resource_type, "sync_cursor");
+        assert_eq!(ack_denial.outcome, "denied");
+        let mem_denial = audits
+            .iter()
+            .find(|a| a.operation == "delete_memory")
+            .expect("delete_memory denial row");
+        assert_eq!(mem_denial.resource_type, "memory");
+        assert_eq!(mem_denial.outcome, "denied");
+        // No allow may be recorded for the ws B target (cross-tenant promote
+        // must be a denial, never an allow).
+        assert!(
+            !audits
+                .iter()
+                .any(|a| a.action == "authz.allow" && a.resource_id == Some(target_id)),
+            "must not record an allow for the ws B target"
+        );
+
+        // The credential is scoped to ws A only.
+        assert!(
+            cred.allows_workspace(ws_a.id),
+            "credential should reach ws A"
+        );
+        assert!(
+            !cred.allows_workspace(ws_b.id),
+            "credential should not reach ws B"
+        );
+
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_nonexistent_memory_not_denied() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let ws = a_workspace(&store, &admin).await;
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    name: "nx-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let issued = store
+            .issue_credential(
+                &wildcard_principal(),
+                crate::store::NewCredential {
+                    agent_id: agent.id,
+                    capabilities: vec![
+                        crate::auth::Capability::Write,
+                        crate::auth::Capability::Promote,
+                    ],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let cred = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .expect("credential principal");
+        let missing = Uuid::now_v7(); // does not exist in any workspace
+
+        // Nonexistent ids must NOT be fail-closed as cross-tenant: the id-keyed
+        // ops return their native not-found (delete Ok(false)) and emit NO
+        // cross-tenant denial audit. (The privileged None branch, not Forbidden.)
+        let del = store.delete_memory(&cred, missing).await;
+        assert!(
+            matches!(del, Ok(false)),
+            "nonexistent delete should be native Ok(false), got {del:?}"
+        );
+        let tr = store
+            .transition_memory(&cred, missing, crate::store::MemoryTransition::Archive)
+            .await;
+        assert!(
+            !matches!(tr, Err(crate::store::StoreError::Forbidden(_))),
+            "nonexistent transition should not be Forbidden (fail-closed), got {tr:?}"
+        );
+        let prom = store.set_memory_critical(&cred, missing, true, None).await;
+        assert!(
+            !matches!(prom, Err(crate::store::StoreError::Forbidden(_))),
+            "nonexistent promote should not be Forbidden (fail-closed), got {prom:?}"
+        );
+
+        // No denial audit may reference the nonexistent id.
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let denial_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_logs
+             WHERE action = 'authz.denied' AND actor_id = $1 AND resource_id = $2",
+        )
+        .bind(format!("credential:{}", issued.summary.id))
+        .bind(missing)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            denial_count, 0,
+            "nonexistent id should not produce a cross-tenant denial audit"
+        );
         tx.rollback().await.unwrap();
     }
 
