@@ -66,22 +66,19 @@ fn metadata_object(metadata: &str) -> serde_json::Map<String, Value> {
 }
 
 /// Builds the metadata for a promoted critical memory: marks it critical and
-/// stamps promotion, review, and expiry timestamps plus the promoting token
-/// index and optional reason. Those fields are the provenance surfaced by the
+/// stamps promotion, review, and expiry timestamps plus the acting credential
+/// label and optional reason. Those fields are the provenance surfaced by the
 /// context compiler and the audit trail.
 pub fn promote_critical_metadata(
     metadata: &str,
-    actor_token_index: usize,
+    actor: &str,
     reason: Option<&str>,
     now: DateTime<Utc>,
 ) -> String {
     let mut map = metadata_object(metadata);
     map.insert("critical".to_string(), json!(true));
     map.insert("critical_promoted_at".to_string(), json!(now.to_rfc3339()));
-    map.insert(
-        "critical_promoted_by".to_string(),
-        json!(format!("token:{actor_token_index}")),
-    );
+    map.insert("critical_promoted_by".to_string(), json!(actor));
     map.insert(
         "critical_review_at".to_string(),
         json!((now + Duration::days(CRITICAL_MEMORY_REVIEW_DAYS)).to_rfc3339()),
@@ -103,11 +100,7 @@ pub fn promote_critical_metadata(
 
 /// Builds the metadata for a demoted memory: strips critical promotion fields
 /// and records who demoted it and when.
-pub fn demote_critical_metadata(
-    metadata: &str,
-    actor_token_index: usize,
-    now: DateTime<Utc>,
-) -> String {
+pub fn demote_critical_metadata(metadata: &str, actor: &str, now: DateTime<Utc>) -> String {
     let mut map = metadata_object(metadata);
     for key in [
         "critical",
@@ -120,10 +113,7 @@ pub fn demote_critical_metadata(
         map.remove(key);
     }
     map.insert("critical_demoted_at".to_string(), json!(now.to_rfc3339()));
-    map.insert(
-        "critical_demoted_by".to_string(),
-        json!(format!("token:{actor_token_index}")),
-    );
+    map.insert("critical_demoted_by".to_string(), json!(actor));
     Value::Object(map).to_string()
 }
 
@@ -185,6 +175,107 @@ pub enum MemoryTransition {
 pub struct ContextPackageSummary {
     pub package: ContextPackage,
     pub item_count: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Agent credentials: revocable / rotatable agent+workspace+capability secrets
+// (issue #41; closes the revocation/rotation gap in #26).
+// ---------------------------------------------------------------------------
+
+/// A stored agent credential. `token_hash` is the SHA-256 hex of the bearer
+/// token; the plaintext is never persisted and is returned exactly once on
+/// issue/rotate.
+#[derive(Debug, Clone)]
+pub struct CredentialRecord {
+    pub id: Uuid,
+    pub agent_id: AgentId,
+    pub workspace_id: WorkspaceId,
+    pub organization_id: Option<OrganizationId>,
+    pub token_hash: String,
+    pub capabilities: Vec<crate::auth::Capability>,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_by: Option<String>,
+    pub replaced_by: Option<Uuid>,
+    pub note: Option<String>,
+}
+
+impl CredentialRecord {
+    /// Public projection that never leaks the token hash.
+    pub fn summary(&self) -> CredentialSummary {
+        CredentialSummary {
+            id: self.id,
+            agent_id: self.agent_id,
+            workspace_id: self.workspace_id,
+            organization_id: self.organization_id,
+            capabilities: self.capabilities.clone(),
+            status: self.status.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+            replaced_by: self.replaced_by,
+            note: self.note.clone(),
+        }
+    }
+}
+
+/// Public credential view (no secret material).
+#[derive(Debug, Clone)]
+pub struct CredentialSummary {
+    pub id: Uuid,
+    pub agent_id: AgentId,
+    pub workspace_id: WorkspaceId,
+    pub organization_id: Option<OrganizationId>,
+    pub capabilities: Vec<crate::auth::Capability>,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub replaced_by: Option<Uuid>,
+    pub note: Option<String>,
+}
+
+/// A newly issued credential; the plaintext `token` is returned exactly once.
+#[derive(Debug, Clone)]
+pub struct IssuedCredential {
+    pub summary: CredentialSummary,
+    pub token: String,
+}
+
+/// Input for issuing a credential, bound to an agent (whose workspace/organization
+/// supply the tenant scope) with an explicit, least-privilege capability set.
+#[derive(Debug, Clone)]
+pub struct NewCredential {
+    pub agent_id: AgentId,
+    pub capabilities: Vec<crate::auth::Capability>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub note: Option<String>,
+}
+
+/// SHA-256 hex of a bearer token; only ever stored/compared, never reversed.
+pub fn hash_token(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+/// Credential management is privileged: `sync_admin`, or `manage_orgs` + `write`.
+pub fn ensure_credential_admin(principal: &Principal) -> StoreResult<()> {
+    let privileged = principal.can(crate::auth::Capability::SyncAdmin)
+        || (principal.can_manage_orgs() && principal.can(crate::auth::Capability::Write));
+    if privileged {
+        Ok(())
+    } else {
+        Err(StoreError::Forbidden(
+            "credential management requires sync_admin or (manage_orgs + write)",
+        ))
+    }
 }
 
 /// Persistence for every entity the admin API manages.
@@ -467,6 +558,46 @@ pub trait AdminStore: Send + Sync {
         principal: &Principal,
         workspace_id: WorkspaceId,
     ) -> StoreResult<()>;
+
+    // ---- Agent credentials: issue / list / revoke / rotate / validate (#41) ----
+
+    /// Issue a new revocable credential bound to `input.agent_id` (whose workspace
+    /// and organization supply the tenant scope) with an explicit capability set.
+    /// Returns the plaintext token exactly once; only the hash is stored.
+    async fn issue_credential(
+        &self,
+        principal: &Principal,
+        input: NewCredential,
+    ) -> StoreResult<IssuedCredential>;
+
+    /// List credentials visible to `principal`, optionally scoped to a workspace.
+    async fn list_credentials(
+        &self,
+        principal: &Principal,
+        workspace_id: Option<WorkspaceId>,
+    ) -> StoreResult<Vec<CredentialSummary>>;
+
+    /// Revoke a credential immediately (status -> revoked, stamped with the
+    /// actor and time). The credential fails auth on its next request.
+    async fn revoke_credential(
+        &self,
+        principal: &Principal,
+        credential_id: Uuid,
+        reason: Option<&str>,
+    ) -> StoreResult<CredentialSummary>;
+
+    /// Rotate: issue a new credential for the same agent/scope/capabilities and
+    /// revoke the old one, returning the new plaintext token exactly once.
+    async fn rotate_credential(
+        &self,
+        principal: &Principal,
+        credential_id: Uuid,
+    ) -> StoreResult<IssuedCredential>;
+
+    /// Resolve a bearer token to a `Principal` if it is an active, unexpired,
+    /// non-revoked agent credential; `Ok(None)` otherwise. Enforcement is
+    /// immediate (no cache), so revocation takes effect on the next request.
+    async fn validate_credential(&self, bearer: &str) -> StoreResult<Option<Principal>>;
 }
 
 #[derive(Clone, Debug)]
@@ -628,6 +759,7 @@ pub struct InMemoryState {
     pub workspaces: HashMap<WorkspaceId, WorkspaceRow>,
     pub projects: HashMap<ProjectId, ProjectRow>,
     pub agents: HashMap<AgentId, AgentRow>,
+    pub credentials: HashMap<Uuid, CredentialRecord>,
     pub devices: HashMap<Uuid, DeviceRow>,
     pub memories: HashMap<MemoryId, Memory>,
     pub context_packages: HashMap<ContextPackageId, (ContextPackage, Vec<ContextItem>)>,
@@ -1203,6 +1335,161 @@ impl AdminStore for InMemoryStore {
             .collect())
     }
 
+    async fn issue_credential(
+        &self,
+        principal: &Principal,
+        input: NewCredential,
+    ) -> StoreResult<IssuedCredential> {
+        ensure_credential_admin(principal)?;
+        let (workspace_id, organization_id) = {
+            let state = self.inner.read().await;
+            let agent = state
+                .agents
+                .get(&input.agent_id)
+                .ok_or(StoreError::NotFound("agent"))?;
+            let workspace = state
+                .workspaces
+                .get(&agent.workspace_id)
+                .ok_or(StoreError::NotFound("workspace"))?;
+            if !auth::workspace_accessible(principal, workspace) {
+                return Err(StoreError::NotFound("agent"));
+            }
+            (agent.workspace_id, workspace.organization_id)
+        };
+        let token = format!("ck_{}", Uuid::new_v4());
+        let record = CredentialRecord {
+            id: Uuid::now_v7(),
+            agent_id: input.agent_id,
+            workspace_id,
+            organization_id,
+            token_hash: hash_token(&token),
+            capabilities: input.capabilities.clone(),
+            status: "active".to_string(),
+            created_at: Utc::now(),
+            expires_at: input.expires_at,
+            revoked_at: None,
+            revoked_by: None,
+            replaced_by: None,
+            note: input.note.clone(),
+        };
+        let summary = record.summary();
+        self.inner
+            .write()
+            .await
+            .credentials
+            .insert(record.id, record);
+        Ok(IssuedCredential { summary, token })
+    }
+
+    async fn list_credentials(
+        &self,
+        principal: &Principal,
+        workspace_id: Option<WorkspaceId>,
+    ) -> StoreResult<Vec<CredentialSummary>> {
+        ensure_credential_admin(principal)?;
+        let state = self.inner.read().await;
+        Ok(state
+            .credentials
+            .values()
+            .filter(|c| {
+                workspace_id.is_none_or(|w| c.workspace_id == w)
+                    && (principal.all_workspaces() || principal.allows_workspace(c.workspace_id))
+                    && (principal.all_organizations()
+                        || c.organization_id.is_none_or(|o| principal.allows_org(o)))
+            })
+            .map(|c| c.summary())
+            .collect())
+    }
+
+    async fn revoke_credential(
+        &self,
+        principal: &Principal,
+        credential_id: Uuid,
+        _reason: Option<&str>,
+    ) -> StoreResult<CredentialSummary> {
+        ensure_credential_admin(principal)?;
+        let mut state = self.inner.write().await;
+        let record = state
+            .credentials
+            .get_mut(&credential_id)
+            .ok_or(StoreError::NotFound("credential"))?;
+        if !principal.all_workspaces() && !principal.allows_workspace(record.workspace_id) {
+            return Err(StoreError::NotFound("credential"));
+        }
+        record.status = "revoked".to_string();
+        record.revoked_at = Some(Utc::now());
+        record.revoked_by = Some(principal.actor_id_string());
+        Ok(record.summary())
+    }
+
+    async fn rotate_credential(
+        &self,
+        principal: &Principal,
+        credential_id: Uuid,
+    ) -> StoreResult<IssuedCredential> {
+        ensure_credential_admin(principal)?;
+        let (agent_id, capabilities, expires_at, note) = {
+            let state = self.inner.read().await;
+            let old = state
+                .credentials
+                .get(&credential_id)
+                .ok_or(StoreError::NotFound("credential"))?;
+            if !principal.all_workspaces() && !principal.allows_workspace(old.workspace_id) {
+                return Err(StoreError::NotFound("credential"));
+            }
+            (
+                old.agent_id,
+                old.capabilities.clone(),
+                old.expires_at,
+                old.note.clone(),
+            )
+        };
+        let issued = self
+            .issue_credential(
+                principal,
+                NewCredential {
+                    agent_id,
+                    capabilities,
+                    expires_at,
+                    note,
+                },
+            )
+            .await?;
+        let mut state = self.inner.write().await;
+        if let Some(old) = state.credentials.get_mut(&credential_id) {
+            old.status = "revoked".to_string();
+            old.revoked_at = Some(Utc::now());
+            old.revoked_by = Some(principal.actor_id_string());
+            old.replaced_by = Some(issued.summary.id);
+        }
+        Ok(issued)
+    }
+
+    async fn validate_credential(&self, bearer: &str) -> StoreResult<Option<Principal>> {
+        let hash = hash_token(bearer);
+        let state = self.inner.read().await;
+        let Some(record) = state.credentials.values().find(|c| c.token_hash == hash) else {
+            return Ok(None);
+        };
+        if record.status != "active" {
+            return Ok(None);
+        }
+        if let Some(expires_at) = record.expires_at {
+            if expires_at <= Utc::now() {
+                return Ok(None);
+            }
+        }
+        if record.revoked_at.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(crate::auth::Principal::from_agent_credential(
+            record.id,
+            record.workspace_id,
+            record.organization_id,
+            record.capabilities.clone(),
+        )))
+    }
+
     async fn insert_device(
         &self,
         _principal: &Principal,
@@ -1470,12 +1757,12 @@ impl AdminStore for InMemoryStore {
         let metadata = if critical {
             promote_critical_metadata(
                 &memory.metadata,
-                principal.token_index(),
+                principal.actor_id_string().as_str(),
                 reason.as_deref(),
                 now,
             )
         } else {
-            demote_critical_metadata(&memory.metadata, principal.token_index(), now)
+            demote_critical_metadata(&memory.metadata, principal.actor_id_string().as_str(), now)
         };
         let stored = state
             .memories
@@ -2266,6 +2553,240 @@ mod tests {
         (store, workspace.id)
     }
 
+    async fn store_with_agent() -> (InMemoryStore, WorkspaceId, AgentId) {
+        let store = InMemoryStore::new();
+        let workspace = WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "ws".to_string(),
+            organization_id: None,
+            scope: "personal".to_string(),
+            created_at: Utc::now(),
+        };
+        store
+            .insert_workspace(&principal(), workspace.clone())
+            .await
+            .unwrap();
+        let agent = AgentRow {
+            id: Uuid::now_v7(),
+            workspace_id: workspace.id,
+            name: "agent".to_string(),
+            adapter: "test".to_string(),
+            created_at: Utc::now(),
+        };
+        store
+            .insert_agent(&principal(), agent.clone())
+            .await
+            .unwrap();
+        (store, workspace.id, agent.id)
+    }
+
+    #[tokio::test]
+    async fn credential_issue_validate_round_trip() {
+        let (store, ws, agent) = store_with_agent().await;
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![
+                        crate::auth::Capability::Read,
+                        crate::auth::Capability::Write,
+                    ],
+                    expires_at: None,
+                    note: Some("test-agent".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(issued.token.starts_with("ck_"));
+        assert_eq!(issued.summary.workspace_id, ws);
+        assert_eq!(issued.summary.organization_id, None);
+
+        let validated = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(validated.allows_workspace(ws));
+        assert!(validated.can(crate::auth::Capability::Write));
+        assert!(validated.can(crate::auth::Capability::Read));
+        assert!(validated.actor_id_string().starts_with("credential:"));
+    }
+
+    #[tokio::test]
+    async fn credential_revoke_is_immediate() {
+        let (store, _ws, agent) = store_with_agent().await;
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_some());
+        store
+            .revoke_credential(&principal(), issued.summary.id, Some("compromised"))
+            .await
+            .unwrap();
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+        let listed = store.list_credentials(&principal(), None).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|c| c.id == issued.summary.id)
+                .unwrap()
+                .status,
+            "revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_invalidates_old_and_keeps_scope_caps() {
+        let (store, ws, agent) = store_with_agent().await;
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let rotated = store
+            .rotate_credential(&principal(), issued.summary.id)
+            .await
+            .unwrap();
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+        let new = store
+            .validate_credential(&rotated.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(new.allows_workspace(ws));
+        assert!(new.can(crate::auth::Capability::Write));
+        let listed = store.list_credentials(&principal(), None).await.unwrap();
+        let old = listed.iter().find(|c| c.id == issued.summary.id).unwrap();
+        assert_eq!(old.status, "revoked");
+        assert_eq!(old.replaced_by, Some(rotated.summary.id));
+    }
+
+    #[tokio::test]
+    async fn credential_expired_is_invalid() {
+        let (store, _ws, agent) = store_with_agent().await;
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: Some(Utc::now() - chrono::Duration::seconds(1)),
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn credential_least_privilege_read_only_cannot_write() {
+        let (store, ws, agent) = store_with_agent().await;
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![crate::auth::Capability::Read],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let p = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(p.can(crate::auth::Capability::Read));
+        assert!(!p.can(crate::auth::Capability::Write));
+        assert!(
+            store.insert_memory(&p, candidate(ws)).await.is_err(),
+            "read-only credential must not write"
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_scope_isolation() {
+        let (store, ws_a, agent) = store_with_agent().await;
+        let ws_b = Uuid::now_v7();
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let p = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(p.allows_workspace(ws_a));
+        assert!(!p.allows_workspace(ws_b));
+    }
+
+    #[tokio::test]
+    async fn credential_management_requires_privileged_principal() {
+        let (store, _ws, agent) = store_with_agent().await;
+        let non_admin = Principal::scoped_with_capabilities(
+            std::collections::HashSet::new(),
+            [Uuid::now_v7()].into_iter().collect(),
+            vec![crate::auth::Capability::Read],
+        );
+        let err = store
+            .issue_credential(
+                &non_admin,
+                NewCredential {
+                    agent_id: agent,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await;
+        assert!(err.is_err(), "non-admin must not issue credentials");
+    }
+
     #[test]
     fn critical_metadata_requires_unexpired_timestamp() {
         let now = Utc::now();
@@ -2293,7 +2814,7 @@ mod tests {
     #[test]
     fn promote_and_demote_metadata_round_trip() {
         let now = Utc::now();
-        let promoted = promote_critical_metadata("{}", 3, Some("policy"), now);
+        let promoted = promote_critical_metadata("{}", "token:3", Some("policy"), now);
         assert!(metadata_is_critical(&promoted, now));
         let parsed: Value = serde_json::from_str(&promoted).unwrap();
         assert_eq!(parsed["critical_promoted_by"], "token:3");
@@ -2307,7 +2828,7 @@ mod tests {
             (now + Duration::days(CRITICAL_MEMORY_TTL_DAYS)).to_rfc3339()
         );
 
-        let demoted = demote_critical_metadata(&promoted, 4, now);
+        let demoted = demote_critical_metadata(&promoted, "token:4", now);
         assert!(!metadata_is_critical(&demoted, now));
         let parsed: Value = serde_json::from_str(&demoted).unwrap();
         assert!(parsed.get("critical").is_none());
