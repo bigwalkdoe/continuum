@@ -675,6 +675,87 @@ async fn record_memory_version(
     Ok(())
 }
 
+/// Format a float slice as a Postgres vector literal, e.g. `[0.1,0.2]`.
+fn vector_literal(embedding: &[f32]) -> String {
+    let values: Vec<String> = embedding.iter().map(|v| format!("{v:.6}")).collect();
+    format!("[{}]", values.join(","))
+}
+
+/// pgvector-backed semantic candidate path: return the top-k memories in the
+/// workspace by cosine similarity to `embedding`, or an empty list when
+/// pgvector/`memory_embeddings` is unavailable. Tenant isolation relies on RLS
+/// plus the explicit workspace filter; the hybrid ranker applies these
+/// similarities as its semantic component.
+pub async fn search_memory_embeddings(
+    pool: &sqlx::PgPool,
+    workspace_id: WorkspaceId,
+    embedding: &[f32],
+    limit: i64,
+) -> Result<Vec<(MemoryId, f64)>, sqlx::Error> {
+    let has_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.memory_embeddings') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let literal = vector_literal(embedding);
+    let rows: Vec<(MemoryId, f64)> = sqlx::query_as(
+        "SELECT m.id, 1 - (e.embedding <=> $1::vector(1536)) AS similarity
+         FROM memory_embeddings e
+         JOIN memories m ON m.id = e.memory_id
+         WHERE m.workspace_id = $2
+           AND m.lifecycle_status IN ('active', 'verified')
+         ORDER BY e.embedding <=> $1::vector(1536)
+         LIMIT $3",
+    )
+    .bind(&literal)
+    .bind(workspace_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Best-effort embed + persist a memory's vector in `memory_embeddings` when
+/// pgvector is available; no-op otherwise. Called after memory writes so the
+/// pgvector semantic candidate path stays current. Failures are non-fatal: the
+/// hybrid ranker falls back to in-process cosine similarity.
+pub async fn embed_and_store_memory(pool: &sqlx::PgPool, memory: &Memory) {
+    let has_table: bool =
+        match sqlx::query_scalar("SELECT to_regclass('public.memory_embeddings') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+    if !has_table {
+        return;
+    }
+    let provider = continuum_retrieval::HashEmbeddingProvider::new();
+    let text = format!("{} {} {}", memory.title, memory.content, memory.memory_type);
+    let Ok(embedding) = continuum_retrieval::EmbeddingProvider::embed(&provider, &text) else {
+        return;
+    };
+    let literal = vector_literal(&embedding);
+    // Replace any prior vector (keeps this independent of unique constraints).
+    let _ = sqlx::query("DELETE FROM memory_embeddings WHERE memory_id = $1")
+        .bind(memory.id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(
+        "INSERT INTO memory_embeddings (id, memory_id, embedding_model, dimensions, embedding)
+         VALUES ($1, $2, 'hash-v1', $3, $4::vector(1536))",
+    )
+    .bind(MemoryId::now_v7())
+    .bind(memory.id)
+    .bind(embedding.len() as i32)
+    .bind(&literal)
+    .execute(pool)
+    .await;
+}
+
 /// Extract an optional string from a JSON payload, rejecting empty strings.
 fn payload_opt_str(p: &serde_json::Value, k: &str) -> Option<String> {
     p.get(k)
@@ -1061,6 +1142,10 @@ async fn project_replicated_event(
 
 #[async_trait]
 impl AdminStore for PostgresStore {
+    fn pg_pool(&self) -> Option<&sqlx::PgPool> {
+        Some(&self.pool)
+    }
+
     async fn insert_organization(
         &self,
         principal: &Principal,
@@ -1547,6 +1632,9 @@ impl AdminStore for PostgresStore {
                 )
                 .await?;
                 tx.commit().await?;
+                // #20: persist the embedding for the pgvector semantic path
+                // (no-op when pgvector is unavailable).
+                crate::postgres::embed_and_store_memory(&self.pool, &memory).await;
                 let mut memory = memory;
                 memory.source_event_id = Some(event_id);
                 Ok(memory)
@@ -5947,6 +6035,92 @@ mod tests {
         assert_eq!(seq, max_seq, "receiver assigns its own next sequence");
 
         tx.rollback().await.unwrap();
+    }
+
+    /// #20: the pgvector semantic candidate path degrades gracefully when the
+    /// extension/table is absent (empty result, no error), and returns the
+    /// seeded memory as a top candidate when it is present.
+    #[tokio::test]
+    async fn pgvector_semantic_query_degrades_without_extension() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let ws = a_workspace(&store, &principal).await;
+
+        let memory = store
+            .insert_memory(&principal, {
+                let mut m = Memory::new_candidate(
+                    Uuid::now_v7(),
+                    ws.id,
+                    None,
+                    "fact".to_string(),
+                    "pgvector probe".to_string(),
+                    "semantic candidate path".to_string(),
+                );
+                m.accept().unwrap();
+                m.verify(true).unwrap();
+                m.activate().unwrap();
+                m
+            })
+            .await
+            .unwrap();
+
+        let pool = store.pg_pool().expect("postgres pool");
+        let has_table: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.memory_embeddings') IS NOT NULL")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+
+        let provider = continuum_retrieval::HashEmbeddingProvider::new();
+        let query_text = "pgvector probe semantic candidate path".to_string();
+        let query_embedding =
+            continuum_retrieval::EmbeddingProvider::embed(&provider, &query_text).unwrap();
+
+        if has_table {
+            // Persist an embedding for the memory, then confirm the candidate
+            // path returns it with high similarity for a matching query.
+            let memory_embedding =
+                continuum_retrieval::EmbeddingProvider::embed(&provider, &query_text).unwrap();
+            let literal = format!(
+                "[{}]",
+                memory_embedding
+                    .iter()
+                    .map(|v| format!("{v:.6}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            sqlx::query(
+                "INSERT INTO memory_embeddings (id, memory_id, embedding_model, dimensions, embedding)
+                 VALUES ($1, $2, 'hash-v1', $3, $4::vector(1536))
+                 ON CONFLICT (memory_id) DO UPDATE SET embedding = EXCLUDED.embedding",
+            )
+            .bind(Uuid::now_v7())
+            .bind(memory.id)
+            .bind(memory_embedding.len() as i32)
+            .bind(&literal)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let results = crate::postgres::search_memory_embeddings(pool, ws.id, &query_embedding, 10)
+            .await
+            .unwrap();
+        if has_table {
+            assert!(
+                results.iter().any(|(id, _)| *id == memory.id),
+                "seeded memory should be a semantic candidate: {results:?}"
+            );
+            assert!(results[0].1 > 0.5, "top candidate should be highly similar");
+        } else {
+            assert!(
+                results.is_empty(),
+                "without pgvector the candidate path degrades to empty"
+            );
+        }
     }
     // ---- Migration-chain tests (issue #24) --------------------------------
 

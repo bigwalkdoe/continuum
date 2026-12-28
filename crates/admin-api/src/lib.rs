@@ -23,7 +23,7 @@ use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage
 use continuum_core::{MemoryId, MemoryLifecycleState, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
-use continuum_retrieval::{count_tokens_for_model, RetrievalEngine, SimpleRetrievalEngine};
+use continuum_retrieval::{count_tokens_for_model, EmbeddingProvider, HybridRetrievalEngine, RetrievalEngine};
 use continuum_verification::VerificationEngine;
 use sha2::Digest;
 use uuid::Uuid;
@@ -1532,7 +1532,26 @@ async fn compile_context(
                 .collect();
             (ranked_items, token_count as i64, "premium-v1".to_string())
         } else {
-            let result = SimpleRetrievalEngine.search(
+            // #20: hybrid ranker (lexical + semantic + recency + confidence
+            // + lifecycle + provenance). When pgvector is available, semantic
+            // similarities come from the pgvector candidate path; otherwise the
+            // engine computes them in-process with the embedding provider.
+            let provider: Arc<dyn EmbeddingProvider> =
+                Arc::new(continuum_retrieval::HashEmbeddingProvider::new());
+            let task_embedding = provider.embed(&payload.task_description).ok();
+            let pg_semantic: HashMap<MemoryId, f64> =
+                match (state.store.pg_pool(), task_embedding.as_deref()) {
+                    (Some(pool), Some(embedding)) => {
+                        postgres::search_memory_embeddings(pool, workspace_id, embedding, 64)
+                            .await
+                            .ok()
+                            .map(|rows| rows.into_iter().collect())
+                    }
+                    _ => None,
+                }
+                .unwrap_or_default();
+            let engine = HybridRetrievalEngine::new(provider).with_pgvector_semantic(pg_semantic);
+            let result = engine.search(
                 &payload.task_description,
                 workspace_id,
                 remaining_budget,
@@ -3089,6 +3108,46 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_context_compile_hybrid_reason() {
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let workspace_id = create_workspace_id(&router).await;
+        let ws_uuid = Uuid::parse_str(&workspace_id).unwrap();
+        // Memory sharing vocabulary with the task; the hybrid ranker should
+        // surface it with a hybrid reason that includes the semantic component
+        // (in-process cosine, since test_state is an in-memory store with no
+        // pgvector pool).
+        let _memory = store_active_memory(
+            &state,
+            ws_uuid,
+            "automobile quick",
+            "the automobile is quick and swift",
+        )
+        .await;
+
+        let (status, body) = post_context(
+            &router,
+            format!(
+                r#"{{"workspace_id":"{workspace_id}","task_description":"automobile quick turbo","token_budget":1000}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        let reason = items[0]["inclusion_reason"].as_str().unwrap();
+        assert!(
+            reason.contains("hybrid"),
+            "expected hybrid reason: {reason}"
+        );
+        assert!(
+            reason.contains("sem="),
+            "expected semantic component: {reason}"
+        );
+        assert!(items[0]["relevance_score"].as_f64().unwrap() > 0.0);
     }
 
     #[tokio::test]
