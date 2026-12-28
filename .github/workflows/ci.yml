@@ -105,5 +105,9 @@ jobs:
 
       - name: Validate compose config
         env:
+          # docker-compose.yml requires three vars via :?; supply CI-only dummies
+          # (config validation only, no stack is started). Values are not secrets.
           CONTINUUM_API_TOKENS: '[{"token":"ci","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
+          CONTINUUM_POSTGRES_PASSWORD: ci
+          CONTINUUM_DATABASE_URL: postgres://continuum:continuum@localhost:5432/continuum
         run: docker compose config --quiet
