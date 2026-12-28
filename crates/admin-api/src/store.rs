@@ -141,7 +141,7 @@ pub enum StoreError {
     Conflict(&'static str),
     /// The request references a project that belongs to a different workspace.
     CrossWorkspaceProject(String),
-    /// The authenticated principal lacks a capability required for the action.
+    /// The principal lacks a required capability (403).
     Forbidden(&'static str),
     /// Any database failure, rendered as a 500.
     Database(String),
@@ -156,13 +156,19 @@ impl fmt::Display for StoreError {
             StoreError::InvalidTransition(msg) => write!(f, "invalid transition: {msg}"),
             StoreError::Conflict(msg) => write!(f, "conflict: {msg}"),
             StoreError::CrossWorkspaceProject(msg) => write!(f, "cross-workspace project: {msg}"),
-            StoreError::Forbidden(msg) => write!(f, "forbidden: {msg}"),
+            StoreError::Forbidden(cap) => write!(f, "missing required capability: {cap}"),
             StoreError::Database(msg) => write!(f, "database error: {msg}"),
         }
     }
 }
 
 impl std::error::Error for StoreError {}
+
+/// Ensures `principal` holds `cap`, else [`StoreError::Forbidden`]. Call at the
+/// top of sensitive store operations to enforce least privilege.
+pub fn ensure_capability(principal: &Principal, cap: crate::auth::Capability) -> StoreResult<()> {
+    principal.require(cap)
+}
 
 /// A lifecycle transition applied atomically by the store.
 #[derive(Clone, Copy, Debug)]
@@ -1203,6 +1209,7 @@ impl AdminStore for InMemoryStore {
     }
 
     async fn insert_memory(&self, principal: &Principal, memory: Memory) -> StoreResult<Memory> {
+        ensure_capability(principal, crate::auth::Capability::Write)?;
         let mut state = self.inner.write().await;
         if !state
             .workspaces
@@ -1301,6 +1308,12 @@ impl AdminStore for InMemoryStore {
         id: MemoryId,
         transition: MemoryTransition,
     ) -> StoreResult<Memory> {
+        match transition {
+            crate::store::MemoryTransition::Verify(_) => {
+                ensure_capability(principal, crate::auth::Capability::Verify)?
+            }
+            _ => ensure_capability(principal, crate::auth::Capability::Write)?,
+        }
         // Check accessibility with an immutable borrow first, then take a
         // mutable borrow for the transition.
         let accessible = {
@@ -1339,6 +1352,7 @@ impl AdminStore for InMemoryStore {
     }
 
     async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool> {
+        ensure_capability(principal, crate::auth::Capability::Write)?;
         let accessible = {
             let state = self.inner.read().await;
             state.memories.get(&id).is_some_and(|m| {
@@ -1378,6 +1392,7 @@ impl AdminStore for InMemoryStore {
         _superseded_by: MemoryId,
         _reason: Option<String>,
     ) -> StoreResult<Memory> {
+        ensure_capability(_principal, crate::auth::Capability::Write)?;
         Err(StoreError::InvalidTransition(
             "supersede not yet implemented",
         ))
@@ -1389,6 +1404,7 @@ impl AdminStore for InMemoryStore {
         _id: MemoryId,
         _contested: bool,
     ) -> StoreResult<Memory> {
+        ensure_capability(_principal, crate::auth::Capability::Write)?;
         Err(StoreError::InvalidTransition("contest not yet implemented"))
     }
 
@@ -1744,6 +1760,7 @@ impl AdminStore for InMemoryStore {
         workspace_id: WorkspaceId,
         sequence: i64,
     ) -> StoreResult<i64> {
+        ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
         let accessible = {
             let state = self.inner.read().await;
             state
@@ -1774,6 +1791,7 @@ impl AdminStore for InMemoryStore {
         _claim_ttl_secs: i64,
         max_attempts: i64,
     ) -> StoreResult<Vec<SyncOutboxRow>> {
+        ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
         let accessible = match workspace_id {
             Some(id) => {
                 let state = self.inner.read().await;
@@ -1888,6 +1906,7 @@ impl AdminStore for InMemoryStore {
         workspace_id: WorkspaceId,
         events: &[SyncIngestEvent],
     ) -> StoreResult<SyncIngestResponse> {
+        ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
         let accessible = {
             let state = self.inner.read().await;
             state
@@ -1971,6 +1990,7 @@ impl AdminStore for InMemoryStore {
         source_id: MemoryId,
         target_id: MemoryId,
     ) -> StoreResult<Memory> {
+        ensure_capability(principal, crate::auth::Capability::Write)?;
         if source_id == target_id {
             return self
                 .get_memory(principal, target_id)
@@ -2117,6 +2137,7 @@ impl AdminStore for InMemoryStore {
         _principal: &Principal,
         row: MemoryEvidenceRow,
     ) -> StoreResult<MemoryEvidenceRow> {
+        ensure_capability(_principal, crate::auth::Capability::Write)?;
         let mut state = self.inner.write().await;
         if !state.memories.contains_key(&row.memory_id) {
             return Err(StoreError::NotFound("memory"));
@@ -2344,7 +2365,7 @@ mod tests {
 
         // Authorization is enforced by the store itself, not only the handler.
         let error = store
-            .set_memory_critical(&principal(), eligible.id, true, None)
+            .set_memory_critical(&Principal::full_without_promote(), eligible.id, true, None)
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::Forbidden(_)));
