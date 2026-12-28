@@ -37,6 +37,9 @@ pub struct ContextPackage {
     pub session_id: Option<SessionId>,
     pub task_description: String,
     pub policy_version: String,
+    /// Target model/provider tokenizing the serialized payload for budget
+    /// accounting. Explicit in requests and metadata for attribution.
+    pub model: String,
     pub compiler_version: String,
     pub token_budget: i64,
     pub token_count: i64,
@@ -63,6 +66,7 @@ pub fn assemble_context_package(
     workspace_id: WorkspaceId,
     task: &str,
     policy_version: &str,
+    model: &str,
     compiler_version: &str,
     token_budget: i64,
     token_count: i64,
@@ -83,9 +87,10 @@ pub fn assemble_context_package(
         .collect();
 
     let manifest_str = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         task,
         policy_version,
+        model,
         compiler_version,
         items
             .iter()
@@ -103,6 +108,7 @@ pub fn assemble_context_package(
         session_id: None,
         task_description: task.to_string(),
         policy_version: policy_version.to_string(),
+        model: model.to_string(),
         compiler_version: compiler_version.to_string(),
         token_budget,
         token_count,
@@ -115,6 +121,7 @@ pub fn assemble_context_package(
 pub fn compile_task_context(
     task: &str,
     policy_version: &str,
+    model: &str,
     compiler_version: &str,
     token_budget: i64,
     memories: &[Memory],
@@ -161,6 +168,7 @@ pub fn compile_task_context(
         workspace_id,
         task,
         policy_version,
+        model,
         compiler_version,
         token_budget,
         token_count,
@@ -231,7 +239,7 @@ mod tests {
             make_memory(MemoryLifecycleState::Archived, "archived", "content"),
         ];
 
-        let (_pkg, items) = compile_task_context("task", "v1", "v1", 10000, &memories);
+        let (_pkg, items) = compile_task_context("task", "v1", "v1", "v1", 10000, &memories);
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|i| i.inclusion_reason.contains("active1")));
         assert!(items
@@ -248,7 +256,7 @@ mod tests {
             make_memory(MemoryLifecycleState::Active, "c", &long),
         ];
         let budget = 1500;
-        let (pkg, items) = compile_task_context("task", "v1", "v1", budget, &memories);
+        let (pkg, items) = compile_task_context("task", "v1", "v1", "v1", budget, &memories);
         assert!(pkg.token_count <= budget);
         assert!(!items.is_empty());
         assert_eq!(pkg.token_count, items.iter().map(|_| 1001).sum::<i64>());
@@ -261,7 +269,7 @@ mod tests {
             make_memory(MemoryLifecycleState::Active, "b", "content"),
             make_memory(MemoryLifecycleState::Active, "c", "content"),
         ];
-        let (_pkg, items) = compile_task_context("task", "v1", "v1", 10000, &memories);
+        let (_pkg, items) = compile_task_context("task", "v1", "v1", "v1", 10000, &memories);
         let ranks: Vec<i64> = items.iter().map(|i| i.rank).collect();
         assert_eq!(ranks, vec![1, 2, 3]);
     }
@@ -269,7 +277,7 @@ mod tests {
     #[test]
     fn test_manifest_hash_non_empty() {
         let memories = vec![make_memory(MemoryLifecycleState::Active, "a", "content")];
-        let (pkg, items) = compile_task_context("task", "v1", "v1", 10000, &memories);
+        let (pkg, items) = compile_task_context("task", "v1", "v1", "v1", 10000, &memories);
         assert!(!pkg.manifest_hash.is_empty());
         assert!(!items.is_empty());
     }
@@ -280,7 +288,7 @@ mod tests {
             make_memory(MemoryLifecycleState::Contested, "c", "content"),
             make_memory(MemoryLifecycleState::Superseded, "s", "content"),
         ];
-        let (_pkg, items) = compile_task_context("task", "v1", "v1", 10000, &memories);
+        let (_pkg, items) = compile_task_context("task", "v1", "v1", "v1", 10000, &memories);
         assert_eq!(items.len(), 0);
         assert_eq!(_pkg.token_count, 0);
     }
@@ -294,7 +302,8 @@ mod tests {
             (a, 1_i64, Some(0.9_f64), "first".to_string()),
             (b, 2_i64, None, "second".to_string()),
         ];
-        let (pkg, items) = assemble_context_package(ws, "task", "v1", "cv1", 100, 42, &ranked);
+        let (pkg, items) =
+            assemble_context_package(ws, "task", "v1", "v1", "cv1", 100, 42, &ranked);
         assert_eq!(pkg.workspace_id, ws);
         assert_eq!(pkg.token_count, 42);
         assert_eq!(pkg.token_budget, 100);
@@ -315,6 +324,7 @@ mod tests {
             ws,
             "t",
             "v1",
+            "v1",
             "cv1",
             10,
             1,
@@ -326,6 +336,7 @@ mod tests {
             ws,
             "t",
             "v1",
+            "v1",
             "cv1",
             10,
             1,
@@ -334,5 +345,33 @@ mod tests {
         .0
         .manifest_hash;
         assert_ne!(forward, backward);
+    }
+
+    #[test]
+    fn test_model_is_recorded_and_in_manifest() {
+        let ws = WorkspaceId::now_v7();
+        let a = MemoryId::now_v7();
+        let (pkg, _) = assemble_context_package(
+            ws,
+            "t",
+            "v1",
+            "gpt-test",
+            "cv1",
+            100,
+            1,
+            &[(a, 1, None, "x".into())],
+        );
+        assert_eq!(pkg.model, "gpt-test");
+        let (other, _) = assemble_context_package(
+            ws,
+            "t",
+            "v1",
+            "claude-test",
+            "cv1",
+            100,
+            1,
+            &[(a, 1, None, "x".into())],
+        );
+        assert_ne!(pkg.manifest_hash, other.manifest_hash);
     }
 }
