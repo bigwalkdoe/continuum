@@ -312,6 +312,11 @@ impl Principal {
         }
     }
 
+    /// True when this principal came from a DB-backed agent credential (#41).
+    pub(crate) fn is_credential(&self) -> bool {
+        self.credential_id.is_some()
+    }
+
     /// Builds a principal scoped to a single agent-credential's workspace (and
     /// optional organization) with an explicit capability set (#41).
     pub fn from_agent_credential(

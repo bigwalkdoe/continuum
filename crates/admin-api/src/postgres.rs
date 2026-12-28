@@ -508,6 +508,143 @@ async fn record_audit(
     Ok(())
 }
 
+/// High-impact capabilities whose ALLOW decisions are also audited (denials are
+/// always audited; high-impact allows are too, to control event volume).
+fn is_high_impact_capability(cap: crate::auth::Capability) -> bool {
+    matches!(
+        cap,
+        crate::auth::Capability::Promote | crate::auth::Capability::SyncAdmin
+    )
+}
+
+/// Resolve a memory's workspace under the principal's tenant scope (RLS).
+async fn memory_workspace(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    id: Uuid,
+) -> StoreResult<Uuid> {
+    let mut tx = begin_tenant_tx(pool, principal).await?;
+    let ws: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM memories WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    drop(tx);
+    ws.ok_or(StoreError::NotFound("memory"))
+}
+
+/// Append a capability-authorization decision to the audit log. Records no
+/// secrets (no bearer token, token hash, or other secret material); the
+/// per-decision `correlation_id` ties the record together. Written in its own
+/// tenant-scoped transaction so a denial persists even when the guarded
+/// operation aborts.
+#[allow(clippy::too_many_arguments)] // coherent audit-record fields
+async fn record_authz_decision(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    workspace_id: Uuid,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    operation: &str,
+    capability: crate::auth::Capability,
+    allowed: bool,
+) -> StoreResult<()> {
+    let mut tx = begin_tenant_tx(pool, principal).await?;
+    let action = if allowed {
+        "authz.allow"
+    } else {
+        "authz.denied"
+    };
+    let outcome = if allowed { "allowed" } else { "denied" };
+    let metadata = serde_json::json!({
+        "capability": capability_name(&capability),
+        "operation": operation,
+        "correlation_id": Uuid::now_v7(),
+        // no token/hash/secret material
+    });
+    let res = sqlx::query(
+        "INSERT INTO audit_logs (id, workspace_id, actor_type, actor_id, action, resource_type, resource_id, outcome, metadata, created_at)
+         VALUES ($1,$2,'credential',$3,$4,$5,$6,$7,$8::jsonb, now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(workspace_id)
+    .bind(principal.actor_id_string())
+    .bind(action)
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(outcome)
+    .bind(metadata.to_string())
+    .execute(&mut *tx)
+    .await;
+    match res {
+        Ok(_) => tx
+            .commit()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?,
+        Err(e) => {
+            tx.rollback().await.ok();
+            return Err(StoreError::Database(e.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Authorize a capability for a credential principal and audit the decision:
+/// denials are always recorded; high-impact allows (promote/sync_admin) too.
+/// Static operator tokens are not per-decision audited (trusted operators; #44
+/// scopes this to agent credentials). Returns the same result as the un-audited
+/// check so authorization behavior is unchanged.
+async fn authorize_pg(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    workspace_id: Option<Uuid>,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    operation: &str,
+    capability: crate::auth::Capability,
+) -> StoreResult<()> {
+    let result = principal.require(capability);
+    let is_credential = principal.is_credential();
+    let should_audit = is_credential && (result.is_err() || is_high_impact_capability(capability));
+    if should_audit {
+        if let Some(ws) = workspace_id {
+            let _ = record_authz_decision(
+                pool,
+                principal,
+                ws,
+                resource_type,
+                resource_id,
+                operation,
+                capability,
+                result.is_ok(),
+            )
+            .await;
+        }
+    }
+    result
+}
+
+/// Like [authorize_pg] but resolves the memory's workspace (tenant-scoped,
+/// best-effort) to scope the audit, for gates that take a memory id only.
+async fn authorize_memory_pg(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    memory_id: Uuid,
+    operation: &str,
+    capability: crate::auth::Capability,
+) -> StoreResult<()> {
+    let ws = memory_workspace(pool, principal, memory_id).await.ok();
+    authorize_pg(
+        pool,
+        principal,
+        ws,
+        "memory",
+        Some(memory_id),
+        operation,
+        capability,
+    )
+    .await
+}
+
 /// Returns the installation's persistent node ID, creating it on first use.
 ///
 /// The node ID is stored in `node_identity` and reused across restarts, so
@@ -1865,7 +2002,16 @@ impl AdminStore for PostgresStore {
     }
 
     async fn insert_memory(&self, principal: &Principal, memory: Memory) -> StoreResult<Memory> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
+        authorize_pg(
+            &self.pool,
+            principal,
+            Some(memory.workspace_id),
+            "memory",
+            Some(memory.id),
+            "insert_memory",
+            crate::auth::Capability::Write,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let workspace_exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)")
@@ -2052,9 +2198,25 @@ impl AdminStore for PostgresStore {
     ) -> StoreResult<Memory> {
         match transition {
             crate::store::MemoryTransition::Verify(_) => {
-                crate::store::ensure_capability(principal, crate::auth::Capability::Verify)?
+                authorize_memory_pg(
+                    &self.pool,
+                    principal,
+                    id,
+                    "transition_memory",
+                    crate::auth::Capability::Verify,
+                )
+                .await?
             }
-            _ => crate::store::ensure_capability(principal, crate::auth::Capability::Write)?,
+            _ => {
+                authorize_memory_pg(
+                    &self.pool,
+                    principal,
+                    id,
+                    "transition_memory",
+                    crate::auth::Capability::Write,
+                )
+                .await?
+            }
         }
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2189,7 +2351,14 @@ impl AdminStore for PostgresStore {
         superseded_by: MemoryId,
         reason: Option<String>,
     ) -> StoreResult<Memory> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
+        authorize_memory_pg(
+            &self.pool,
+            principal,
+            id,
+            "supersede_memory",
+            crate::auth::Capability::Write,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let target_row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -2370,6 +2539,25 @@ impl AdminStore for PostgresStore {
         critical: bool,
         reason: Option<String>,
     ) -> StoreResult<Memory> {
+        // Audited promote/demote authorization for credential principals
+        // (high-impact: allow and deny are recorded). Preserves the original
+        // error/message; the capability check itself is unchanged.
+        if principal.is_credential() {
+            if let Ok(ws) = memory_workspace(&self.pool, principal, id).await {
+                let allowed = principal.can_manage_critical_memories();
+                let _ = record_authz_decision(
+                    &self.pool,
+                    principal,
+                    ws,
+                    "memory",
+                    Some(id),
+                    "set_memory_critical",
+                    crate::auth::Capability::Promote,
+                    allowed,
+                )
+                .await;
+            }
+        }
         if !principal.can_manage_critical_memories() {
             return Err(StoreError::Forbidden(
                 "insufficient capability: manage_critical_memories required",
@@ -2726,7 +2914,14 @@ impl AdminStore for PostgresStore {
     }
 
     async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
+        authorize_memory_pg(
+            &self.pool,
+            principal,
+            id,
+            "delete_memory",
+            crate::auth::Capability::Write,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
@@ -2988,7 +3183,14 @@ impl AdminStore for PostgresStore {
         source_id: MemoryId,
         target_id: MemoryId,
     ) -> StoreResult<Memory> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
+        authorize_memory_pg(
+            &self.pool,
+            principal,
+            source_id,
+            "merge_memory",
+            crate::auth::Capability::Write,
+        )
+        .await?;
         if source_id == target_id {
             return self
                 .get_memory(principal, target_id)
@@ -3305,7 +3507,16 @@ impl AdminStore for PostgresStore {
         principal: &Principal,
         row: crate::store::MemoryEvidenceRow,
     ) -> StoreResult<crate::store::MemoryEvidenceRow> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::Write)?;
+        authorize_pg(
+            &self.pool,
+            principal,
+            Some(row.workspace_id),
+            "memory",
+            Some(row.memory_id),
+            "insert_memory_evidence",
+            crate::auth::Capability::Write,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         let inserted = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Option<Uuid>, String, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String, DateTime<Utc>)>(
             "INSERT INTO memory_evidence (id, memory_id, workspace_id, event_id, evidence_type, evidence_ref, evidence_hash, relationship, observed_at, metadata, created_at)
@@ -3799,7 +4010,16 @@ impl AdminStore for PostgresStore {
         workspace_id: Uuid,
         sequence: i64,
     ) -> StoreResult<i64> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
+        authorize_pg(
+            &self.pool,
+            principal,
+            Some(workspace_id),
+            "sync_cursor",
+            None,
+            "ack_sync",
+            crate::auth::Capability::SyncAdmin,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Verify the workspace is visible under this principal's scope before
         // touching the cursor (RLS enforces this on sync_cursors as well).
@@ -3995,7 +4215,16 @@ impl AdminStore for PostgresStore {
         workspace_id: Uuid,
         events: &[crate::store::SyncIngestEvent],
     ) -> StoreResult<crate::store::SyncIngestResponse> {
-        crate::store::ensure_capability(principal, crate::auth::Capability::SyncAdmin)?;
+        authorize_pg(
+            &self.pool,
+            principal,
+            Some(workspace_id),
+            "sync_event",
+            None,
+            "ingest_events",
+            crate::auth::Capability::SyncAdmin,
+        )
+        .await?;
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // RLS scopes the workspace read; an invisible workspace is not
         // ingestible.
@@ -4733,6 +4962,236 @@ mod tests {
                 .revoke_credential(&admin, winner.summary.id, Some("test-cleanup"))
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_authz_audit() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let ws = a_workspace(&store, &admin).await;
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    name: "authz-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        /// Issue a credential with `caps` and return its token, credential
+        /// principal (credential-bound) and id.
+        async fn cred(
+            store: &PostgresStore,
+            agent_id: Uuid,
+            caps: Vec<crate::auth::Capability>,
+        ) -> (String, Principal, Uuid) {
+            let issued = store
+                .issue_credential(
+                    &wildcard_principal(),
+                    crate::store::NewCredential {
+                        agent_id,
+                        capabilities: caps,
+                        expires_at: None,
+                        note: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let p = store
+                .validate_credential(&issued.token)
+                .await
+                .unwrap()
+                .expect("credential principal");
+            (issued.token, p, issued.summary.id)
+        }
+
+        // An active, promotable memory created by admin (so the id-keyed gates
+        // can resolve its workspace for the audit).
+        let mut m = a_memory(ws.id);
+        m.accept().unwrap();
+        m.verify(true).unwrap();
+        m.activate().unwrap();
+        let memory = store.insert_memory(&admin, m).await.unwrap();
+
+        // --- Denials (credential principal, in-tenant -> audited) ---
+        let (ro_token, ro, _ro_id) =
+            cred(&store, agent.id, vec![crate::auth::Capability::Read]).await;
+        // insert_memory (Write) denied
+        assert!(matches!(
+            store.insert_memory(&ro, a_memory(ws.id)).await.unwrap_err(),
+            StoreError::Forbidden(_)
+        ));
+        // delete_memory (Write) denied
+        assert!(matches!(
+            store.delete_memory(&ro, memory.id).await.unwrap_err(),
+            StoreError::Forbidden(_)
+        ));
+        // transition_memory Verify denied (cred has Write but not Verify)
+        let (wv_token, wv, _wv_id) =
+            cred(&store, agent.id, vec![crate::auth::Capability::Write]).await;
+        assert!(matches!(
+            store
+                .transition_memory(&wv, memory.id, crate::store::MemoryTransition::Verify(true))
+                .await
+                .unwrap_err(),
+            StoreError::Forbidden(_)
+        ));
+        // set_memory_critical Promote denied (cred has Write but not Promote)
+        let (np_token, np, _np_id) =
+            cred(&store, agent.id, vec![crate::auth::Capability::Write]).await;
+        assert!(store
+            .set_memory_critical(&np, memory.id, true, None)
+            .await
+            .is_err());
+        // ack_sync SyncAdmin denied (cred has Write but not SyncAdmin)
+        let (ns_token, ns, _ns_id) =
+            cred(&store, agent.id, vec![crate::auth::Capability::Write]).await;
+        assert!(store.ack_sync(&ns, Uuid::now_v7(), ws.id, 0).await.is_err());
+
+        // --- High-impact allows (audited) ---
+        let (prom_token, prom, _prom_id) = cred(
+            &store,
+            agent.id,
+            vec![
+                crate::auth::Capability::Promote,
+                crate::auth::Capability::Write,
+            ],
+        )
+        .await;
+        let promoted = store
+            .set_memory_critical(&prom, memory.id, true, Some("policy".into()))
+            .await
+            .expect("promote should succeed");
+        assert!(crate::store::memory_is_critical(&promoted, Utc::now()));
+        let (sync_token, sync, _sync_id) =
+            cred(&store, agent.id, vec![crate::auth::Capability::SyncAdmin]).await;
+        let seq = store
+            .ack_sync(&sync, Uuid::now_v7(), ws.id, 0)
+            .await
+            .expect("ack_sync should succeed");
+        assert!(seq >= 0);
+
+        // --- Assert the audit rows: attribution, decision, resource, workspace,
+        // correlation id, and NO secrets. ---
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        #[derive(sqlx::FromRow)]
+        struct AuthzRow {
+            workspace_id: Uuid,
+            actor_type: String,
+            actor_id: String,
+            action: String,
+            resource_type: String,
+            resource_id: Option<Uuid>,
+            outcome: String,
+            metadata: serde_json::Value,
+        }
+        let rows: Vec<AuthzRow> = sqlx::query_as(
+            "SELECT workspace_id, actor_type, actor_id, action, resource_type, resource_id, outcome, metadata
+             FROM audit_logs WHERE action IN ('authz.allow','authz.denied') AND workspace_id = $1",
+        )
+        .bind(ws.id)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            rows.len() >= 7,
+            "expected >=7 authz decisions, got {}",
+            rows.len()
+        );
+
+        let has = |action: &str, cap: &str| {
+            rows.iter()
+                .find(|r| r.action == action && r.metadata["capability"] == cap)
+                .is_some()
+        };
+        assert!(has("authz.denied", "write"), "missing write denial");
+        assert!(has("authz.denied", "verify"), "missing verify denial");
+        assert!(has("authz.denied", "promote"), "missing promote denial");
+        assert!(
+            has("authz.denied", "sync_admin"),
+            "missing sync_admin denial"
+        );
+        assert!(has("authz.allow", "promote"), "missing promote allow");
+        assert!(has("authz.allow", "sync_admin"), "missing sync_admin allow");
+
+        // Every authz row is attributed to a credential principal (not a static
+        // token), outcome matches action, workspace is the op's workspace, a
+        // correlation id is present, and no secret/hash leaked.
+        let secrets: Vec<String> = vec![
+            ro_token.clone(),
+            wv_token.clone(),
+            np_token.clone(),
+            ns_token.clone(),
+            prom_token.clone(),
+            sync_token.clone(),
+            crate::store::hash_token(&ro_token),
+            crate::store::hash_token(&wv_token),
+            crate::store::hash_token(&np_token),
+            crate::store::hash_token(&ns_token),
+            crate::store::hash_token(&prom_token),
+            crate::store::hash_token(&sync_token),
+        ];
+        for r in &rows {
+            assert_eq!(
+                r.actor_type, "credential",
+                "authz rows should be credential-attributed"
+            );
+            assert!(
+                r.actor_id.starts_with("credential:"),
+                "actor_id should be credential:<id>, got {}",
+                r.actor_id
+            );
+            assert_eq!(r.workspace_id, ws.id);
+            assert_eq!(
+                r.outcome,
+                if r.action == "authz.allow" {
+                    "allowed"
+                } else {
+                    "denied"
+                }
+            );
+            assert!(
+                r.metadata["correlation_id"].is_string(),
+                "missing correlation_id in metadata"
+            );
+            let meta_str = r.metadata.to_string();
+            for s in &secrets {
+                assert!(!meta_str.contains(s), "secret leaked into audit metadata");
+                assert!(!r.actor_id.contains(s), "secret leaked into actor_id");
+            }
+        }
+        // The promote allow row is a memory op on the promoted memory; the
+        // sync_admin allow row is a sync op (not a memory).
+        let prom_allow = rows
+            .iter()
+            .find(|r| r.action == "authz.allow" && r.metadata["capability"] == "promote")
+            .expect("promote allow row");
+        assert_eq!(prom_allow.resource_type, "memory");
+        assert_eq!(prom_allow.resource_id, Some(memory.id));
+        // The sync_admin allow row specifically targets the sync cursor, not a memory.
+        let sync_allow = rows
+            .iter()
+            .find(|r| r.action == "authz.allow" && r.metadata["capability"] == "sync_admin")
+            .expect("sync_admin allow row");
+        assert_eq!(sync_allow.resource_type, "sync_cursor");
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]
