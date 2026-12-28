@@ -392,6 +392,23 @@ impl Principal {
         principal
     }
 
+    /// A principal with organization-wide (all organizations) access but NO
+    /// workspace access, for tests that exercise organization-scoped grants
+    /// (e.g. agent credentials across an organization's workspaces).
+    #[allow(dead_code)]
+    pub(crate) fn all_organizations_no_workspaces(capabilities: Vec<Capability>) -> Self {
+        Self {
+            organization_ids: HashSet::new(),
+            workspace_ids: HashSet::new(),
+            all_organizations: true,
+            all_workspaces: false,
+            manage_orgs: false,
+            capabilities: capabilities.into_iter().collect(),
+            token_index: 0,
+            credential_id: None,
+        }
+    }
+
     /// Returns a scoped principal for tests.
     #[allow(dead_code)]
     pub(crate) fn scoped(

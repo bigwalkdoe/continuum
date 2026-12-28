@@ -1351,7 +1351,10 @@ impl AdminStore for InMemoryStore {
                 .workspaces
                 .get(&agent.workspace_id)
                 .ok_or(StoreError::NotFound("workspace"))?;
-            if !auth::workspace_accessible(principal, workspace) {
+            let org_ok = workspace
+                .organization_id
+                .is_some_and(|o| principal.allows_org(o));
+            if !auth::workspace_accessible(principal, workspace) && !org_ok {
                 return Err(StoreError::NotFound("agent"));
             }
             (agent.workspace_id, workspace.organization_id)
@@ -1392,10 +1395,15 @@ impl AdminStore for InMemoryStore {
             .credentials
             .values()
             .filter(|c| {
-                workspace_id.is_none_or(|w| c.workspace_id == w)
-                    && (principal.all_workspaces() || principal.allows_workspace(c.workspace_id))
-                    && (principal.all_organizations()
-                        || c.organization_id.is_none_or(|o| principal.allows_org(o)))
+                let ws_match = workspace_id.is_none_or(|w| c.workspace_id == w);
+                // Visibility: the principal may reach the credential via its
+                // workspace OR its organization (all_* are wildcards). Mirrors
+                // the RLS policy (OR, not AND).
+                let visible = principal.all_workspaces()
+                    || principal.allows_workspace(c.workspace_id)
+                    || principal.all_organizations()
+                    || c.organization_id.is_some_and(|o| principal.allows_org(o));
+                ws_match && visible
             })
             .map(|c| c.summary())
             .collect())
@@ -1413,7 +1421,11 @@ impl AdminStore for InMemoryStore {
             .credentials
             .get_mut(&credential_id)
             .ok_or(StoreError::NotFound("credential"))?;
-        if !principal.all_workspaces() && !principal.allows_workspace(record.workspace_id) {
+        let ws_ok = principal.allows_workspace(record.workspace_id);
+        let org_ok = record
+            .organization_id
+            .is_some_and(|o| principal.allows_org(o));
+        if !ws_ok && !org_ok {
             return Err(StoreError::NotFound("credential"));
         }
         record.status = "revoked".to_string();
@@ -1434,7 +1446,9 @@ impl AdminStore for InMemoryStore {
                 .credentials
                 .get(&credential_id)
                 .ok_or(StoreError::NotFound("credential"))?;
-            if !principal.all_workspaces() && !principal.allows_workspace(old.workspace_id) {
+            let ws_ok = principal.allows_workspace(old.workspace_id);
+            let org_ok = old.organization_id.is_some_and(|o| principal.allows_org(o));
+            if !ws_ok && !org_ok {
                 return Err(StoreError::NotFound("credential"));
             }
             (
@@ -2785,6 +2799,132 @@ mod tests {
             )
             .await;
         assert!(err.is_err(), "non-admin must not issue credentials");
+    }
+
+    #[tokio::test]
+    async fn credential_org_grants_and_all_orgs() {
+        let store = InMemoryStore::new();
+        let org_a = Uuid::now_v7();
+        let org_b = Uuid::now_v7();
+        let mk_ws = |org: Option<Uuid>| WorkspaceRow {
+            id: Uuid::now_v7(),
+            name: "ws".to_string(),
+            organization_id: org,
+            scope: "personal".to_string(),
+            created_at: Utc::now(),
+        };
+        let ws_a = store
+            .insert_workspace(&principal(), mk_ws(Some(org_a)))
+            .await
+            .unwrap();
+        let ws_b = store
+            .insert_workspace(&principal(), mk_ws(Some(org_b)))
+            .await
+            .unwrap();
+        let ag_a = store
+            .insert_agent(
+                &principal(),
+                AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    name: "a".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ag_b = store
+            .insert_agent(
+                &principal(),
+                AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_b.id,
+                    name: "b".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // finding 1: an org-scoped admin (orgA, NO workspace ids) may issue for
+        // an agent in its org but not another org's agent.
+        let org_scoped = Principal::scoped_with_capabilities(
+            [org_a].into_iter().collect(),
+            std::collections::HashSet::new(),
+            vec![
+                crate::auth::Capability::SyncAdmin,
+                crate::auth::Capability::Write,
+            ],
+        );
+        assert!(
+            store
+                .issue_credential(
+                    &org_scoped,
+                    NewCredential {
+                        agent_id: ag_a.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None
+                    },
+                )
+                .await
+                .is_ok(),
+            "org-scoped admin should issue for an agent in its org"
+        );
+        assert!(
+            store
+                .issue_credential(
+                    &org_scoped,
+                    NewCredential {
+                        agent_id: ag_b.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None
+                    },
+                )
+                .await
+                .is_err(),
+            "org-scoped admin must not issue for another org's agent"
+        );
+
+        // finding 2: an all-organizations / no-workspace principal can list and
+        // revoke credentials across its organizations (app_all_orgs).
+        let all_orgs = Principal::all_organizations_no_workspaces(vec![
+            crate::auth::Capability::SyncAdmin,
+            crate::auth::Capability::Write,
+        ]);
+        let issued = store
+            .issue_credential(
+                &principal(),
+                NewCredential {
+                    agent_id: ag_b.id,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_credentials(&all_orgs, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.id == issued.summary.id),
+            "all-orgs principal should list org credentials"
+        );
+        store
+            .revoke_credential(&all_orgs, issued.summary.id, None)
+            .await
+            .expect("all-orgs should revoke org credential");
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]

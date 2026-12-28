@@ -1541,12 +1541,32 @@ impl AdminStore for PostgresStore {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
         // Resolve the agent and its tenant scope (RLS-scoped: invisible if the
         // acting principal may not access that agent's workspace).
+        let all_ws = principal.all_workspaces();
+        let all_orgs = principal.all_organizations();
+        let ws_ids: Vec<Uuid> = if all_ws {
+            Vec::new()
+        } else {
+            principal.workspace_ids().iter().copied().collect()
+        };
+        let org_ids: Vec<Uuid> = if all_orgs {
+            Vec::new()
+        } else {
+            principal.organization_ids().iter().copied().collect()
+        };
+        // Explicit tenant scope on the agent lookup (defense in depth beyond the
+        // agents/workspaces RLS policies, so it holds under any connection role):
+        // an org-scoped admin may only resolve agents in their org(s).
         let (workspace_id, organization_id): (Uuid, Option<Uuid>) = sqlx::query_as(
             "SELECT a.workspace_id, w.organization_id \
              FROM agents a JOIN workspaces w ON w.id = a.workspace_id \
-             WHERE a.id = $1",
+             WHERE a.id = $1 \
+               AND ($2 OR a.workspace_id = ANY($3) OR ($4 AND w.organization_id IS NOT NULL) OR w.organization_id = ANY($5))",
         )
         .bind(input.agent_id)
+        .bind(all_ws)
+        .bind(ws_ids)
+        .bind(all_orgs)
+        .bind(org_ids)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("agent"))?;
@@ -1650,9 +1670,9 @@ impl AdminStore for PostgresStore {
         .bind(credential_id)
         .bind(principal.actor_id_string())
         .bind(all_ws)
-        .bind(&ws_ids)
+        .bind(ws_ids)
         .bind(all_orgs)
-        .bind(&org_ids)
+        .bind(org_ids)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("credential"))?;
@@ -1697,9 +1717,9 @@ impl AdminStore for PostgresStore {
         )
         .bind(credential_id)
         .bind(all_ws)
-        .bind(&ws_ids)
+        .bind(ws_ids)
         .bind(all_orgs)
-        .bind(&org_ids)
+        .bind(org_ids)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("credential"))?;
@@ -4359,6 +4379,191 @@ mod tests {
                 .execute(&mut *tx)
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_org_grants_and_all_orgs() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let org_a = Uuid::now_v7();
+        let org_b = Uuid::now_v7();
+        store
+            .insert_organization(
+                &admin,
+                OrganizationRow {
+                    id: org_a,
+                    name: "oa".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_organization(
+                &admin,
+                OrganizationRow {
+                    id: org_b,
+                    name: "ob".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ws_a = store
+            .insert_workspace(
+                &admin,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("wsa-{}", Uuid::new_v4()),
+                    organization_id: Some(org_a),
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ws_b = store
+            .insert_workspace(
+                &admin,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("wsb-{}", Uuid::new_v4()),
+                    organization_id: Some(org_b),
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ag_a = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    name: "a".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ag_b = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_b.id,
+                    name: "b".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // finding 1: org-scoped admin (orgA, no workspace ids) issues for its
+        // org's agent (agents RLS now honors org grants) but not another org's.
+        let org_scoped = Principal::scoped_with_capabilities(
+            [org_a].into_iter().collect(),
+            std::collections::HashSet::new(),
+            vec![
+                crate::auth::Capability::SyncAdmin,
+                crate::auth::Capability::Write,
+            ],
+        );
+        assert!(
+            store
+                .issue_credential(
+                    &org_scoped,
+                    crate::store::NewCredential {
+                        agent_id: ag_a.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None
+                    }
+                )
+                .await
+                .is_ok(),
+            "org-scoped admin should issue for an agent in its org"
+        );
+        assert!(
+            store
+                .issue_credential(
+                    &org_scoped,
+                    crate::store::NewCredential {
+                        agent_id: ag_b.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None
+                    }
+                )
+                .await
+                .is_err(),
+            "org-scoped admin must not issue for another org's agent"
+        );
+
+        // finding 2: all-organizations / no-workspace principal lists and revokes
+        // org credentials (agent_credentials RLS includes app_all_orgs).
+        let all_orgs = Principal::all_organizations_no_workspaces(vec![
+            crate::auth::Capability::SyncAdmin,
+            crate::auth::Capability::Write,
+        ]);
+        let issued = store
+            .issue_credential(
+                &admin,
+                crate::store::NewCredential {
+                    agent_id: ag_a.id,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_credentials(&all_orgs, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.id == issued.summary.id),
+            "all-orgs principal should list org credentials"
+        );
+        store
+            .revoke_credential(&all_orgs, issued.summary.id, None)
+            .await
+            .expect("all-orgs should revoke org credential");
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+
+        // cleanup
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        let ws_ids = [ws_a.id, ws_b.id];
+        let org_ids = [org_a, org_b];
+        let _ = sqlx::query("DELETE FROM agent_credentials WHERE workspace_id = ANY($1)")
+            .bind(ws_ids)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM agents WHERE workspace_id = ANY($1)")
+            .bind(ws_ids)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
+            .bind(ws_ids)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
+            .bind(org_ids)
+            .execute(&mut *tx)
+            .await;
     }
 
     #[tokio::test]
