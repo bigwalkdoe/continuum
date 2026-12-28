@@ -11,9 +11,11 @@ use uuid::Uuid;
 
 use crate::auth::Principal;
 use crate::store::{
-    demote_critical_metadata, memory_is_critical, metadata_is_critical, promote_critical_metadata,
-    AdminStore, AgentRow, ContextPackageSummary, DeviceRow, MemoryTransition, OrganizationRow,
-    ProjectRow, StoreError, StoreResult, WorkspaceRow, MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
+    demote_critical_metadata, ensure_credential_admin, hash_token, memory_is_critical,
+    metadata_is_critical, promote_critical_metadata, AdminStore, AgentRow, ContextPackageSummary,
+    CredentialSummary, DeviceRow, IssuedCredential, MemoryTransition, NewCredential,
+    OrganizationRow, ProjectRow, StoreError, StoreResult, WorkspaceRow,
+    MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
 };
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
@@ -1140,6 +1142,58 @@ async fn project_replicated_event(
     project_event(tx, workspace_id, event_id, event_type, payload).await
 }
 
+// ---- Agent credential persistence (#41) ----
+
+fn capability_name(c: &crate::auth::Capability) -> String {
+    use crate::auth::Capability;
+    match c {
+        Capability::Read => "read".to_string(),
+        Capability::Write => "write".to_string(),
+        Capability::Verify => "verify".to_string(),
+        Capability::Promote => "promote".to_string(),
+        Capability::SyncAdmin => "sync_admin".to_string(),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct CredentialRow {
+    id: Uuid,
+    agent_id: Uuid,
+    workspace_id: Uuid,
+    organization_id: Option<Uuid>,
+    capabilities: Vec<String>,
+    status: String,
+    created_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    replaced_by: Option<Uuid>,
+    note: Option<String>,
+}
+
+impl CredentialRow {
+    fn cap_list(&self) -> Vec<crate::auth::Capability> {
+        self.capabilities
+            .iter()
+            .filter_map(|n| crate::auth::Capability::parse(n))
+            .collect()
+    }
+    fn summary(&self) -> CredentialSummary {
+        CredentialSummary {
+            id: self.id,
+            agent_id: self.agent_id,
+            workspace_id: self.workspace_id,
+            organization_id: self.organization_id,
+            capabilities: self.cap_list(),
+            status: self.status.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+            replaced_by: self.replaced_by,
+            note: self.note.clone(),
+        }
+    }
+}
+
 #[async_trait]
 impl AdminStore for PostgresStore {
     fn pg_pool(&self) -> Option<&sqlx::PgPool> {
@@ -1260,7 +1314,7 @@ impl AdminStore for PostgresStore {
                     &mut tx,
                     id,
                     "api_token",
-                    Some(&principal.token_index().to_string()),
+                    Some(&principal.actor_id_string()),
                     "workspace.create",
                     "workspace",
                     Some(id),
@@ -1358,7 +1412,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "project.create",
             "project",
             Some(id),
@@ -1440,7 +1494,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "agent.create",
             "agent",
             Some(id),
@@ -1476,6 +1530,276 @@ impl AdminStore for PostgresStore {
                 created_at,
             })
             .collect())
+    }
+
+    async fn issue_credential(
+        &self,
+        principal: &Principal,
+        input: NewCredential,
+    ) -> StoreResult<IssuedCredential> {
+        ensure_credential_admin(principal)?;
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Resolve the agent and its tenant scope (RLS-scoped: invisible if the
+        // acting principal may not access that agent's workspace).
+        let all_ws = principal.all_workspaces();
+        let all_orgs = principal.all_organizations();
+        let ws_ids: Vec<Uuid> = if all_ws {
+            Vec::new()
+        } else {
+            principal.workspace_ids().iter().copied().collect()
+        };
+        let org_ids: Vec<Uuid> = if all_orgs {
+            Vec::new()
+        } else {
+            principal.organization_ids().iter().copied().collect()
+        };
+        // Explicit tenant scope on the agent lookup (defense in depth beyond the
+        // agents/workspaces RLS policies, so it holds under any connection role):
+        // an org-scoped admin may only resolve agents in their org(s).
+        let (workspace_id, organization_id): (Uuid, Option<Uuid>) = sqlx::query_as(
+            "SELECT a.workspace_id, w.organization_id \
+             FROM agents a JOIN workspaces w ON w.id = a.workspace_id \
+             WHERE a.id = $1 \
+               AND ($2 OR a.workspace_id = ANY($3) OR ($4 AND w.organization_id IS NOT NULL) OR w.organization_id = ANY($5))",
+        )
+        .bind(input.agent_id)
+        .bind(all_ws)
+        .bind(ws_ids)
+        .bind(all_orgs)
+        .bind(org_ids)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("agent"))?;
+        let token = format!("ck_{}", Uuid::new_v4());
+        let token_hash = hash_token(&token);
+        let cap_names: Vec<String> = input.capabilities.iter().map(capability_name).collect();
+        let row = sqlx::query_as::<_, CredentialRow>(
+            "INSERT INTO agent_credentials \
+               (id, agent_id, workspace_id, organization_id, token_hash, capabilities, manage_orgs, status, created_at, expires_at, note) \
+             VALUES ($1, $2, $3, $4, $5, $6::text[], false, 'active', now(), $7, $8) \
+             RETURNING id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note",
+        )
+        .bind(Uuid::now_v7())
+        .bind(input.agent_id)
+        .bind(workspace_id)
+        .bind(organization_id)
+        .bind(&token_hash)
+        .bind(&cap_names)
+        .bind(input.expires_at)
+        .bind(input.note.as_deref())
+        .fetch_one(&mut *tx)
+        .await?;
+        record_audit(
+            &mut tx,
+            workspace_id,
+            "api_token",
+            Some(&principal.actor_id_string()),
+            "credential.issue",
+            "agent_credential",
+            Some(row.id),
+            "success",
+            serde_json::json!({
+                "agent_id": input.agent_id,
+                "capabilities": cap_names,
+                "expires_at": input.expires_at.map(|d| d.to_rfc3339()),
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(IssuedCredential {
+            summary: row.summary(),
+            token,
+        })
+    }
+
+    async fn list_credentials(
+        &self,
+        principal: &Principal,
+        workspace_id: Option<WorkspaceId>,
+    ) -> StoreResult<Vec<CredentialSummary>> {
+        ensure_credential_admin(principal)?;
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows: Vec<CredentialRow> = match workspace_id {
+            Some(w) => sqlx::query_as::<_, CredentialRow>(
+                "SELECT id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note FROM agent_credentials WHERE workspace_id = $1 ORDER BY created_at",
+            )
+            .bind(w)
+            .fetch_all(&mut *tx)
+            .await?,
+            None => sqlx::query_as::<_, CredentialRow>(
+                "SELECT id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note FROM agent_credentials ORDER BY created_at",
+            )
+            .fetch_all(&mut *tx)
+            .await?,
+        };
+        tx.commit().await?;
+        Ok(rows.into_iter().map(|r| r.summary()).collect())
+    }
+
+    async fn revoke_credential(
+        &self,
+        principal: &Principal,
+        credential_id: Uuid,
+        reason: Option<&str>,
+    ) -> StoreResult<CredentialSummary> {
+        ensure_credential_admin(principal)?;
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Defense in depth: scope the revoke to the principal's tenants
+        // explicitly (RLS is the backstop for the app role; this holds even
+        // under a superuser connection), so a credential in another workspace
+        // can never be revoked here.
+        let all_ws = principal.all_workspaces();
+        let all_orgs = principal.all_organizations();
+        let ws_ids: Vec<Uuid> = if all_ws {
+            Vec::new()
+        } else {
+            principal.workspace_ids().iter().copied().collect()
+        };
+        let org_ids: Vec<Uuid> = if all_orgs {
+            Vec::new()
+        } else {
+            principal.organization_ids().iter().copied().collect()
+        };
+        let row = sqlx::query_as::<_, CredentialRow>(
+            "UPDATE agent_credentials \
+             SET status = 'revoked', revoked_at = now(), revoked_by = $2 \
+             WHERE id = $1 \
+               AND ($3 OR workspace_id = ANY($4) OR ($5 AND organization_id IS NOT NULL) OR organization_id = ANY($6)) \
+             RETURNING id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note",
+        )
+        .bind(credential_id)
+        .bind(principal.actor_id_string())
+        .bind(all_ws)
+        .bind(ws_ids)
+        .bind(all_orgs)
+        .bind(org_ids)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("credential"))?;
+        record_audit(
+            &mut tx,
+            row.workspace_id,
+            "api_token",
+            Some(&principal.actor_id_string()),
+            "credential.revoke",
+            "agent_credential",
+            Some(row.id),
+            "success",
+            serde_json::json!({"reason": reason}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row.summary())
+    }
+
+    async fn rotate_credential(
+        &self,
+        principal: &Principal,
+        credential_id: Uuid,
+    ) -> StoreResult<IssuedCredential> {
+        ensure_credential_admin(principal)?;
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let all_ws = principal.all_workspaces();
+        let all_orgs = principal.all_organizations();
+        let ws_ids: Vec<Uuid> = if all_ws {
+            Vec::new()
+        } else {
+            principal.workspace_ids().iter().copied().collect()
+        };
+        let org_ids: Vec<Uuid> = if all_orgs {
+            Vec::new()
+        } else {
+            principal.organization_ids().iter().copied().collect()
+        };
+        let old = sqlx::query_as::<_, CredentialRow>(
+            "SELECT id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note FROM agent_credentials \
+             WHERE id = $1 AND ($2 OR workspace_id = ANY($3) OR ($4 AND organization_id IS NOT NULL) OR organization_id = ANY($5))",
+        )
+        .bind(credential_id)
+        .bind(all_ws)
+        .bind(ws_ids)
+        .bind(all_orgs)
+        .bind(org_ids)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("credential"))?;
+        let token = format!("ck_{}", Uuid::new_v4());
+        let token_hash = hash_token(&token);
+        let cap_names: Vec<String> = old.cap_list().iter().map(capability_name).collect();
+        let new_row = sqlx::query_as::<_, CredentialRow>(
+            "INSERT INTO agent_credentials \
+               (id, agent_id, workspace_id, organization_id, token_hash, capabilities, manage_orgs, status, created_at, expires_at, note) \
+             VALUES ($1, $2, $3, $4, $5, $6::text[], false, 'active', now(), $7, $8) \
+             RETURNING id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note",
+        )
+        .bind(Uuid::now_v7())
+        .bind(old.agent_id)
+        .bind(old.workspace_id)
+        .bind(old.organization_id)
+        .bind(&token_hash)
+        .bind(&cap_names)
+        .bind(old.expires_at)
+        .bind(old.note.as_deref())
+        .fetch_one(&mut *tx)
+        .await?;
+        // Revoke the old credential, pointing it at its replacement.
+        sqlx::query(
+            "UPDATE agent_credentials \
+             SET status = 'revoked', revoked_at = now(), revoked_by = $2, replaced_by = $3 \
+             WHERE id = $1",
+        )
+        .bind(credential_id)
+        .bind(principal.actor_id_string())
+        .bind(new_row.id)
+        .execute(&mut *tx)
+        .await?;
+        record_audit(
+            &mut tx,
+            old.workspace_id,
+            "api_token",
+            Some(&principal.actor_id_string()),
+            "credential.rotate",
+            "agent_credential",
+            Some(credential_id),
+            "success",
+            serde_json::json!({"new_credential_id": new_row.id, "agent_id": old.agent_id}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(IssuedCredential {
+            summary: new_row.summary(),
+            token,
+        })
+    }
+
+    async fn validate_credential(&self, bearer: &str) -> StoreResult<Option<Principal>> {
+        let token_hash = hash_token(bearer);
+        let mut tx = self.pool.begin().await?;
+        // The auth lookup happens before tenant GUCs are known, so permit the
+        // single indexed token-hash lookup in this read-only transaction. The
+        // resolved principal carries the credential's real (narrow) scope and is
+        // enforced normally by subsequent scoped transactions.
+        sqlx::query(
+            "SELECT set_config('app.all_workspaces', 'true', true), \
+                    set_config('app.all_orgs', 'true', true)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query_as::<_, CredentialRow>(
+            "SELECT id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note FROM agent_credentials WHERE token_hash = $1 AND status = 'active' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        Ok(row.map(|r| {
+            crate::auth::Principal::from_agent_credential(
+                r.id,
+                r.workspace_id,
+                r.organization_id,
+                r.cap_list(),
+            )
+        }))
     }
 
     async fn insert_device(&self, principal: &Principal, row: DeviceRow) -> StoreResult<DeviceRow> {
@@ -1623,7 +1947,7 @@ impl AdminStore for PostgresStore {
                     &mut tx,
                     memory.workspace_id,
                     "api_token",
-                    Some(&principal.token_index().to_string()),
+                    Some(&principal.actor_id_string()),
                     "memory.create",
                     "memory",
                     Some(memory.id),
@@ -1772,7 +2096,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             memory.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             action,
             "memory",
             Some(memory.id),
@@ -1820,7 +2144,7 @@ impl AdminStore for PostgresStore {
                 &mut tx,
                 memory.workspace_id,
                 "api_token",
-                Some(&principal.token_index().to_string()),
+                Some(&principal.actor_id_string()),
                 "verification_run.create",
                 "verification_run",
                 Some(run_id),
@@ -1932,7 +2256,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             target.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "memory.supersede",
             "memory",
             Some(target.id),
@@ -2002,7 +2326,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             memory.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "memory.contest",
             "memory",
             Some(memory.id),
@@ -2073,12 +2397,12 @@ impl AdminStore for PostgresStore {
         let metadata = if critical {
             promote_critical_metadata(
                 &memory.metadata,
-                principal.token_index(),
+                principal.actor_id_string().as_str(),
                 reason.as_deref(),
                 now,
             )
         } else {
-            demote_critical_metadata(&memory.metadata, principal.token_index(), now)
+            demote_critical_metadata(&memory.metadata, principal.actor_id_string().as_str(), now)
         };
         sqlx::query("UPDATE memories SET metadata = $2::jsonb, updated_at = now() WHERE id = $1")
             .bind(memory.id)
@@ -2115,7 +2439,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             memory.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             audit_action,
             "memory",
             Some(memory.id),
@@ -2210,7 +2534,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             package.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "context.compile",
             "context_package",
             Some(package.id),
@@ -2454,7 +2778,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             memory.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "memory.delete",
             "memory",
             Some(memory.id),
@@ -2514,7 +2838,7 @@ impl AdminStore for PostgresStore {
                     &mut tx,
                     workspace_id,
                     "api_token",
-                    Some(&principal.token_index().to_string()),
+                    Some(&principal.actor_id_string()),
                     "relation.create",
                     "memory_relation",
                     Some(id),
@@ -2621,7 +2945,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "relation.delete",
             "memory_relation",
             Some(id),
@@ -2757,7 +3081,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             memory.workspace_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "memory.merge",
             "memory",
             Some(target_id),
@@ -2933,7 +3257,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             target_id,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "workspace.merge",
             "workspace",
             Some(target_id),
@@ -3009,7 +3333,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             inserted.2,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "memory_evidence.create",
             "memory_evidence",
             Some(inserted.0),
@@ -3105,7 +3429,7 @@ impl AdminStore for PostgresStore {
                 &mut tx,
                 ws,
                 "api_token",
-                Some(&principal.token_index().to_string()),
+                Some(&principal.actor_id_string()),
                 "verification_run.create",
                 "verification_run",
                 Some(inserted.0),
@@ -3168,7 +3492,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             r.1,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "session.start",
             "session",
             Some(r.0),
@@ -3226,7 +3550,7 @@ impl AdminStore for PostgresStore {
             &mut tx,
             r.1,
             "api_token",
-            Some(&principal.token_index().to_string()),
+            Some(&principal.actor_id_string()),
             "session.end",
             "session",
             Some(r.0),
@@ -3314,7 +3638,7 @@ impl AdminStore for PostgresStore {
                 &mut tx,
                 ws,
                 "api_token",
-                Some(&principal.token_index().to_string()),
+                Some(&principal.actor_id_string()),
                 "checkpoint.create",
                 "checkpoint",
                 Some(r.0),
@@ -3866,6 +4190,380 @@ mod tests {
         };
         let store = PostgresStore::connect(&url).await.expect("connect");
         Some((store, guard))
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_issue_revoke_rotate_audit_and_rls() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+
+        let ws = store
+            .insert_workspace(
+                &admin,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("cred-ws-{}", Uuid::new_v4()),
+                    organization_id: None,
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    name: "cred-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Issue a read/write credential and validate it into a scoped principal.
+        let issued = store
+            .issue_credential(
+                &admin,
+                crate::store::NewCredential {
+                    agent_id: agent.id,
+                    capabilities: vec![
+                        crate::auth::Capability::Write,
+                        crate::auth::Capability::Read,
+                    ],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(issued.token.starts_with("ck_"));
+        let validated = store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .expect("valid");
+        assert!(validated.allows_workspace(ws.id));
+        assert!(validated.can(crate::auth::Capability::Write));
+        assert!(validated.actor_id_string().starts_with("credential:"));
+
+        // Revoke -> immediately invalid; audit records it.
+        let revoked = store
+            .revoke_credential(&admin, issued.summary.id, Some("test"))
+            .await
+            .unwrap();
+        assert_eq!(revoked.status, "revoked");
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Rotate -> old invalid, new valid with same scope/caps, old.replaced_by = new.
+        let rotated = store
+            .rotate_credential(&admin, issued.summary.id)
+            .await
+            .unwrap();
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+        let new = store
+            .validate_credential(&rotated.token)
+            .await
+            .unwrap()
+            .expect("new valid");
+        assert!(new.allows_workspace(ws.id) && new.can(crate::auth::Capability::Write));
+        let listed = store.list_credentials(&admin, Some(ws.id)).await.unwrap();
+        let old = listed.iter().find(|c| c.id == issued.summary.id).unwrap();
+        assert_eq!(old.status, "revoked");
+        assert_eq!(old.replaced_by, Some(rotated.summary.id));
+
+        // Audit logged issue/revoke/rotate for the credential.
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        let audit: Vec<(String,)> = sqlx::query_as(
+            "SELECT action FROM audit_logs WHERE resource_type = 'agent_credential' ORDER BY created_at",
+        ).fetch_all(&mut *tx).await.unwrap();
+        let actions: Vec<&str> = audit.iter().map(|(a,)| a.as_str()).collect();
+        assert!(
+            actions.contains(&"credential.issue"),
+            "missing issue audit: {actions:?}"
+        );
+        assert!(
+            actions.contains(&"credential.revoke"),
+            "missing revoke audit: {actions:?}"
+        );
+        assert!(
+            actions.contains(&"credential.rotate"),
+            "missing rotate audit: {actions:?}"
+        );
+
+        // RLS/scope: a principal scoped to ws (admin-capable) cannot revoke a
+        // credential in a different workspace.
+        let ws_b = store
+            .insert_workspace(
+                &admin,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("other-ws-{}", Uuid::new_v4()),
+                    organization_id: None,
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let agent_b = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_b.id,
+                    name: "b".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let cred_b = store
+            .issue_credential(
+                &admin,
+                crate::store::NewCredential {
+                    agent_id: agent_b.id,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        let scoped_a = Principal::scoped_with_capabilities(
+            std::collections::HashSet::new(),
+            std::collections::HashSet::from([ws.id]),
+            vec![
+                crate::auth::Capability::Write,
+                crate::auth::Capability::SyncAdmin,
+            ],
+        );
+        assert!(
+            store
+                .revoke_credential(&scoped_a, cred_b.summary.id, None)
+                .await
+                .is_err(),
+            "cross-workspace revoke must be denied by scope/RLS"
+        );
+
+        // Cleanup (shared test DB): remove the rows this test created.
+        {
+            let mut tx = pool.begin().await.unwrap();
+            let ids = [ws.id, ws_b.id];
+            let _ = sqlx::query("DELETE FROM agent_credentials WHERE workspace_id = ANY($1)")
+                .bind(ids)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query("DELETE FROM agents WHERE workspace_id = ANY($1)")
+                .bind(ids)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
+                .bind(ids)
+                .execute(&mut *tx)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_org_grants_and_all_orgs() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let admin = wildcard_principal();
+        let org_a = Uuid::now_v7();
+        let org_b = Uuid::now_v7();
+        store
+            .insert_organization(
+                &admin,
+                OrganizationRow {
+                    id: org_a,
+                    name: "oa".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .insert_organization(
+                &admin,
+                OrganizationRow {
+                    id: org_b,
+                    name: "ob".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ws_a = store
+            .insert_workspace(
+                &admin,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("wsa-{}", Uuid::new_v4()),
+                    organization_id: Some(org_a),
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ws_b = store
+            .insert_workspace(
+                &admin,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("wsb-{}", Uuid::new_v4()),
+                    organization_id: Some(org_b),
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ag_a = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_a.id,
+                    name: "a".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let ag_b = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws_b.id,
+                    name: "b".into(),
+                    adapter: "t".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // finding 1: org-scoped admin (orgA, no workspace ids) issues for its
+        // org's agent (agents RLS now honors org grants) but not another org's.
+        let org_scoped = Principal::scoped_with_capabilities(
+            [org_a].into_iter().collect(),
+            std::collections::HashSet::new(),
+            vec![
+                crate::auth::Capability::SyncAdmin,
+                crate::auth::Capability::Write,
+            ],
+        );
+        assert!(
+            store
+                .issue_credential(
+                    &org_scoped,
+                    crate::store::NewCredential {
+                        agent_id: ag_a.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None
+                    }
+                )
+                .await
+                .is_ok(),
+            "org-scoped admin should issue for an agent in its org"
+        );
+        assert!(
+            store
+                .issue_credential(
+                    &org_scoped,
+                    crate::store::NewCredential {
+                        agent_id: ag_b.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None
+                    }
+                )
+                .await
+                .is_err(),
+            "org-scoped admin must not issue for another org's agent"
+        );
+
+        // finding 2: all-organizations / no-workspace principal lists and revokes
+        // org credentials (agent_credentials RLS includes app_all_orgs).
+        let all_orgs = Principal::all_organizations_no_workspaces(vec![
+            crate::auth::Capability::SyncAdmin,
+            crate::auth::Capability::Write,
+        ]);
+        let issued = store
+            .issue_credential(
+                &admin,
+                crate::store::NewCredential {
+                    agent_id: ag_a.id,
+                    capabilities: vec![crate::auth::Capability::Write],
+                    expires_at: None,
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_credentials(&all_orgs, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.id == issued.summary.id),
+            "all-orgs principal should list org credentials"
+        );
+        store
+            .revoke_credential(&all_orgs, issued.summary.id, None)
+            .await
+            .expect("all-orgs should revoke org credential");
+        assert!(store
+            .validate_credential(&issued.token)
+            .await
+            .unwrap()
+            .is_none());
+
+        // cleanup
+        let pool = store.pg_pool().expect("pg pool");
+        let mut tx = pool.begin().await.unwrap();
+        let ws_ids = [ws_a.id, ws_b.id];
+        let org_ids = [org_a, org_b];
+        let _ = sqlx::query("DELETE FROM agent_credentials WHERE workspace_id = ANY($1)")
+            .bind(ws_ids)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM agents WHERE workspace_id = ANY($1)")
+            .bind(ws_ids)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM workspaces WHERE id = ANY($1)")
+            .bind(ws_ids)
+            .execute(&mut *tx)
+            .await;
+        let _ = sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
+            .bind(org_ids)
+            .execute(&mut *tx)
+            .await;
     }
 
     #[tokio::test]

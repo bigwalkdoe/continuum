@@ -14,7 +14,7 @@ continuum-verification = { path = "../verification" }
 
 async-trait = "0.1"
 axum = { workspace = true }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"] }
 bytes = "1"
 sha2 = "0.10"
 tokio = { workspace = true }

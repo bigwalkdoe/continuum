@@ -7,14 +7,15 @@
 //! committed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 use continuum_core::{OrganizationId, WorkspaceId};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use axum::{
     body::Body,
-    extract::State as ExtractState,
+    extract::State,
     http::{header, Method, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -23,6 +24,7 @@ use axum::{
 use serde_json::json;
 
 use crate::store::WorkspaceRow;
+use crate::AppState;
 
 /// A configured bearer token and the tenants it may access.
 #[derive(Debug, Clone)]
@@ -174,6 +176,7 @@ impl AuthConfig {
             manage_orgs: token.manage_orgs,
             capabilities: token.capabilities.clone(),
             token_index: index,
+            credential_id: None,
         })
     }
 
@@ -272,6 +275,9 @@ pub struct Principal {
     manage_orgs: bool,
     capabilities: HashSet<Capability>,
     token_index: usize,
+    /// Set when this principal came from a DB-backed agent credential (#41);
+    /// `None` for static configured tokens.
+    credential_id: Option<Uuid>,
 }
 
 impl Principal {
@@ -295,6 +301,41 @@ impl Principal {
 
     pub fn token_index(&self) -> usize {
         self.token_index
+    }
+
+    /// Stable audit/actor label: `credential:{id}` for a DB-backed agent
+    /// credential (#41) or `token:{index}` for a static configured token.
+    pub fn actor_id_string(&self) -> String {
+        match self.credential_id {
+            Some(id) => format!("credential:{id}"),
+            None => format!("token:{}", self.token_index),
+        }
+    }
+
+    /// Builds a principal scoped to a single agent-credential's workspace (and
+    /// optional organization) with an explicit capability set (#41).
+    pub fn from_agent_credential(
+        credential_id: Uuid,
+        workspace_id: WorkspaceId,
+        organization_id: Option<OrganizationId>,
+        capabilities: Vec<Capability>,
+    ) -> Self {
+        let mut organization_ids = HashSet::new();
+        if let Some(org) = organization_id {
+            organization_ids.insert(org);
+        }
+        let mut workspace_ids = HashSet::new();
+        workspace_ids.insert(workspace_id);
+        Self {
+            organization_ids,
+            workspace_ids,
+            all_organizations: false,
+            all_workspaces: false,
+            manage_orgs: false,
+            capabilities: capabilities.into_iter().collect(),
+            token_index: 0,
+            credential_id: Some(credential_id),
+        }
     }
 
     /// True when the principal holds `cap`.
@@ -328,6 +369,7 @@ impl Principal {
             manage_orgs: false,
             capabilities: Capability::all(),
             token_index: 0,
+            credential_id: None,
         }
     }
 
@@ -350,6 +392,23 @@ impl Principal {
         principal
     }
 
+    /// A principal with organization-wide (all organizations) access but NO
+    /// workspace access, for tests that exercise organization-scoped grants
+    /// (e.g. agent credentials across an organization's workspaces).
+    #[allow(dead_code)]
+    pub(crate) fn all_organizations_no_workspaces(capabilities: Vec<Capability>) -> Self {
+        Self {
+            organization_ids: HashSet::new(),
+            workspace_ids: HashSet::new(),
+            all_organizations: true,
+            all_workspaces: false,
+            manage_orgs: false,
+            capabilities: capabilities.into_iter().collect(),
+            token_index: 0,
+            credential_id: None,
+        }
+    }
+
     /// Returns a scoped principal for tests.
     #[allow(dead_code)]
     pub(crate) fn scoped(
@@ -364,6 +423,7 @@ impl Principal {
             manage_orgs: false,
             capabilities: Capability::all(),
             token_index: 0,
+            credential_id: None,
         }
     }
 
@@ -385,6 +445,7 @@ impl Principal {
             manage_orgs: false,
             capabilities: capabilities.into_iter().collect(),
             token_index: 0,
+            credential_id: None,
         }
     }
 
@@ -440,10 +501,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Rejects requests without a valid bearer token; exempts `GET /health`.
 ///
-/// The principal is inserted into request extensions for handlers to scope
-/// their work with.
+/// Resolution order: static configured tokens (fast, in-memory) first, then
+/// DB-backed agent credentials (#41). Credential revocation/expiry are enforced
+/// immediately against the store on every request (no cache), so a revoked
+/// credential fails its very next request. The principal is inserted into
+/// request extensions for handlers to scope their work with.
 pub async fn auth_middleware(
-    ExtractState(config): ExtractState<Arc<AuthConfig>>,
+    State(app): State<AppState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
@@ -451,25 +515,46 @@ pub async fn auth_middleware(
         return next.run(request).await;
     }
 
-    let authenticated = request
+    let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty())
-        .and_then(|token| config.principal(token));
+        .filter(|token| !token.is_empty());
 
-    match authenticated {
-        Some(principal) => {
+    let Some(bearer) = bearer else {
+        return unauthorized();
+    };
+
+    // Fast path: static bootstrap tokens (in-memory, no I/O).
+    if let Some(principal) = app.auth.principal(bearer) {
+        request.extensions_mut().insert(principal);
+        return next.run(request).await;
+    }
+
+    // Slow path: DB-backed agent credential. Revocation/expiry are enforced
+    // immediately (no cache), so a revoked credential is rejected on the next
+    // request; unknown/expired tokens are denied.
+    match app.store.validate_credential(bearer).await {
+        Ok(Some(principal)) => {
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
+        Ok(None) => unauthorized(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "credential validation unavailable" })),
         )
             .into_response(),
     }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

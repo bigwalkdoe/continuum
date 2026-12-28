@@ -3,4 +3,4 @@
 -- to the default model key.
 
 ALTER TABLE context_packages
-    ADD COLUMN model TEXT NOT NULL DEFAULT 'v1';
+    ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT 'v1';

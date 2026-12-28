@@ -23,7 +23,9 @@ use continuum_continuity::{assemble_context_package, ContextItem, ContextPackage
 use continuum_core::{MemoryId, MemoryLifecycleState, RelationType, WorkspaceId};
 use continuum_graph::Graph;
 use continuum_memory::{Memory, MemoryRelation};
-use continuum_retrieval::{count_tokens_for_model, EmbeddingProvider, HybridRetrievalEngine, RetrievalEngine};
+use continuum_retrieval::{
+    count_tokens_for_model, EmbeddingProvider, HybridRetrievalEngine, RetrievalEngine,
+};
 use continuum_verification::VerificationEngine;
 use sha2::Digest;
 use uuid::Uuid;
@@ -35,8 +37,9 @@ pub mod store;
 pub use postgres::PostgresStore;
 
 use store::{
-    AdminStore, AgentRow, ContextPackageSummary, DeviceRow, MemoryTransition, OrganizationRow,
-    ProjectRow, StoreError, WorkspaceRow, MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
+    AdminStore, AgentRow, ContextPackageSummary, CredentialSummary, DeviceRow, IssuedCredential,
+    MemoryTransition, NewCredential, OrganizationRow, ProjectRow, StoreError, WorkspaceRow,
+    MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
 };
 
 /// Shared application state: one store behind an `Arc`.
@@ -96,7 +99,6 @@ impl AdminApiServer {
 
     /// Build the axum router with all admin routes.
     pub fn router(state: AppState) -> Router {
-        let auth = state.auth.clone();
         Router::new()
             .route("/health", get(health))
             // Organizations
@@ -111,6 +113,13 @@ impl AdminApiServer {
             .route("/projects", get(list_projects).post(create_project))
             // Agents
             .route("/agents", get(list_agents).post(create_agent))
+            // Agent credentials: issue / list / revoke / rotate (#41)
+            .route(
+                "/credentials",
+                get(list_credentials).post(create_credential),
+            )
+            .route("/credentials/{id}/revoke", post(revoke_credential))
+            .route("/credentials/{id}/rotate", post(rotate_credential))
             // Devices
             .route("/devices", get(list_devices).post(create_device))
             // Memories
@@ -163,7 +172,7 @@ impl AdminApiServer {
             // Premium
             .route("/premium/status", get(premium_status))
             .layer(axum::middleware::from_fn_with_state(
-                auth,
+                state.clone(),
                 auth::auth_middleware,
             ))
             .with_state(state)
@@ -2142,6 +2151,211 @@ fn memory_response(memory: &Memory) -> MemoryResponse {
 }
 
 /// Maps a store failure to the HTTP status and error body.
+// ---------------------------------------------------------------------------
+// Agent credentials: issue / list / revoke / rotate (#41)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateCredentialRequest {
+    agent_id: Uuid,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    expires_at: Option<String>, // RFC3339; null/absent = no expiry
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RevokeCredentialRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListCredentialsQuery {
+    workspace_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct IssuedCredentialResponse {
+    credential_id: Uuid,
+    agent_id: Uuid,
+    workspace_id: Uuid,
+    organization_id: Option<Uuid>,
+    capabilities: Vec<String>,
+    token: String, // returned exactly once; never recoverable
+    expires_at: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CredentialResponse {
+    id: Uuid,
+    agent_id: Uuid,
+    workspace_id: Uuid,
+    organization_id: Option<Uuid>,
+    capabilities: Vec<String>,
+    status: String,
+    created_at: String,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    replaced_by: Option<String>,
+    note: Option<String>,
+}
+
+fn parse_capabilities(
+    names: &[String],
+) -> Result<Vec<auth::Capability>, (StatusCode, Json<ErrorResponse>)> {
+    let mut caps = Vec::with_capacity(names.len());
+    for n in names {
+        match auth::Capability::parse(n) {
+            Some(c) => caps.push(c),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                        "unknown capability '{n}' (expected read/write/verify/promote/sync_admin)"
+                    ),
+                    }),
+                ))
+            }
+        }
+    }
+    Ok(caps)
+}
+
+fn capability_names(caps: &[auth::Capability]) -> Vec<String> {
+    use auth::Capability;
+    caps.iter()
+        .map(|c| match c {
+            Capability::Read => "read",
+            Capability::Write => "write",
+            Capability::Verify => "verify",
+            Capability::Promote => "promote",
+            Capability::SyncAdmin => "sync_admin",
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_expires_at(
+    raw: Option<&str>,
+) -> Result<Option<chrono::DateTime<Utc>>, (StatusCode, Json<ErrorResponse>)> {
+    match raw {
+        None => Ok(None),
+        Some(s) => s.parse::<chrono::DateTime<Utc>>().map(Some).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid expires_at (expected RFC3339)".to_string(),
+                }),
+            )
+        }),
+    }
+}
+
+fn issued_response(issued: &IssuedCredential) -> IssuedCredentialResponse {
+    let s = &issued.summary;
+    IssuedCredentialResponse {
+        credential_id: s.id,
+        agent_id: s.agent_id,
+        workspace_id: s.workspace_id,
+        organization_id: s.organization_id,
+        capabilities: capability_names(&s.capabilities),
+        token: issued.token.clone(),
+        expires_at: s.expires_at.map(|d| d.to_rfc3339()),
+        note: s.note.clone(),
+    }
+}
+
+fn credential_response(s: &CredentialSummary) -> CredentialResponse {
+    CredentialResponse {
+        id: s.id,
+        agent_id: s.agent_id,
+        workspace_id: s.workspace_id,
+        organization_id: s.organization_id,
+        capabilities: capability_names(&s.capabilities),
+        status: s.status.clone(),
+        created_at: s.created_at.to_rfc3339(),
+        expires_at: s.expires_at.map(|d| d.to_rfc3339()),
+        revoked_at: s.revoked_at.map(|d| d.to_rfc3339()),
+        replaced_by: s.replaced_by.map(|u| u.to_string()),
+        note: s.note.clone(),
+    }
+}
+
+async fn create_credential(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Json(payload): Json<CreateCredentialRequest>,
+) -> Result<Json<IssuedCredentialResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let capabilities = parse_capabilities(&payload.capabilities)?;
+    let expires_at = parse_expires_at(payload.expires_at.as_deref())?;
+    let input = NewCredential {
+        agent_id: payload.agent_id,
+        capabilities,
+        expires_at,
+        note: payload.note,
+    };
+    let issued = state
+        .store
+        .issue_credential(&principal, input)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(issued_response(&issued)))
+}
+
+async fn list_credentials(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Query(query): Query<ListCredentialsQuery>,
+) -> Result<Json<Vec<CredentialResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = match query.workspace_id.as_deref() {
+        Some(s) => Some(Uuid::parse_str(s).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid workspace_id".to_string(),
+                }),
+            )
+        })?),
+        None => None,
+    };
+    let creds = state
+        .store
+        .list_credentials(&principal, workspace_id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(creds.iter().map(credential_response).collect()))
+}
+
+async fn revoke_credential(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<RevokeCredentialRequest>,
+) -> Result<Json<CredentialResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let summary = state
+        .store
+        .revoke_credential(&principal, id, payload.reason.as_deref())
+        .await
+        .map_err(store_error)?;
+    Ok(Json(credential_response(&summary)))
+}
+
+async fn rotate_credential(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<IssuedCredentialResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let issued = state
+        .store
+        .rotate_credential(&principal, id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(issued_response(&issued)))
+}
+
 fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
     match error {
         StoreError::NotFound("memory") => (
@@ -2983,6 +3197,189 @@ mod tests {
         row
     }
 
+    async fn issue_credential_http(
+        router: &Router,
+        admin: &str,
+        agent_id: Uuid,
+        caps: &[&str],
+    ) -> (Uuid, String) {
+        let body = serde_json::json!({ "agent_id": agent_id.to_string(), "capabilities": caps })
+            .to_string();
+        let (status, v) =
+            json_request(router, "POST", "/credentials", Some(admin), Some(&body)).await;
+        assert!(status.is_success(), "issue failed: {status} {v}");
+        let id = v["credential_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+        let token = v["token"].as_str().unwrap().to_string();
+        (id, token)
+    }
+
+    async fn revoke_credential_http(router: &Router, admin: &str, id: Uuid) {
+        let (status, _) = json_request(
+            router,
+            "POST",
+            &format!("/credentials/{id}/revoke"),
+            Some(admin),
+            Some("{}"),
+        )
+        .await;
+        assert!(status.is_success(), "revoke failed: {status}");
+    }
+
+    async fn rotate_credential_http(router: &Router, admin: &str, id: Uuid) -> String {
+        let (status, v) = json_request(
+            router,
+            "POST",
+            &format!("/credentials/{id}/rotate"),
+            Some(admin),
+            Some("{}"),
+        )
+        .await;
+        assert!(status.is_success(), "rotate failed: {status} {v}");
+        v["token"].as_str().unwrap().to_string()
+    }
+
+    fn memory_body(ws: Uuid, n: u32) -> String {
+        format!(r#"{{"workspace_id":"{ws}","memory_type":"fact","title":"t{n}","content":"c{n}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn middleware_credential_revocation_is_immediate() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, _ws_b) = seed_tenants(&state).await;
+        let ws_a = Uuid::parse_str(&ws_a).unwrap();
+        let agent = seed_agent(&state, ws_a, "agent-1").await;
+        let (id, token) =
+            issue_credential_http(&router, WILDCARD_TOKEN, agent.id, &["write"]).await;
+
+        // Works for its workspace with its capabilities...
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&token),
+            Some(&memory_body(ws_a, 1)),
+        )
+        .await;
+        assert!(st.is_success(), "credential should write: {st}");
+        // ...and after revocation the very next request is rejected (no cache).
+        revoke_credential_http(&router, WILDCARD_TOKEN, id).await;
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&token),
+            Some(&memory_body(ws_a, 2)),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "revoked credential must be rejected immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn middleware_credential_is_workspace_scoped() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+        let ws_a = Uuid::parse_str(&ws_a).unwrap();
+        let ws_b = Uuid::parse_str(&ws_b).unwrap();
+        let agent = seed_agent(&state, ws_a, "agent-1").await;
+        let (_id, token) =
+            issue_credential_http(&router, WILDCARD_TOKEN, agent.id, &["write"]).await;
+
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&token),
+            Some(&memory_body(ws_a, 1)),
+        )
+        .await;
+        assert!(st.is_success(), "should write in own workspace: {st}");
+        // Confused-deputy / cross-scope: must not write another workspace.
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&token),
+            Some(&memory_body(ws_b, 1)),
+        )
+        .await;
+        assert!(
+            st == StatusCode::FORBIDDEN || st == StatusCode::NOT_FOUND,
+            "cross-workspace write must be denied, got {st}"
+        );
+    }
+
+    #[tokio::test]
+    async fn middleware_credential_rotation_invalidates_old() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, _ws_b) = seed_tenants(&state).await;
+        let ws_a = Uuid::parse_str(&ws_a).unwrap();
+        let agent = seed_agent(&state, ws_a, "agent-1").await;
+        let (id, old_token) =
+            issue_credential_http(&router, WILDCARD_TOKEN, agent.id, &["write"]).await;
+        let new_token = rotate_credential_http(&router, WILDCARD_TOKEN, id).await;
+
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&old_token),
+            Some(&memory_body(ws_a, 1)),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "old credential must be invalid after rotation"
+        );
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&new_token),
+            Some(&memory_body(ws_a, 2)),
+        )
+        .await;
+        assert!(st.is_success(), "new credential should work: {st}");
+    }
+
+    #[tokio::test]
+    async fn middleware_credential_least_privilege() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, _ws_b) = seed_tenants(&state).await;
+        let ws_a = Uuid::parse_str(&ws_a).unwrap();
+        let agent = seed_agent(&state, ws_a, "agent-1").await;
+        let (_id, token) =
+            issue_credential_http(&router, WILDCARD_TOKEN, agent.id, &["read"]).await;
+
+        let (st, _) = json_request(&router, "GET", "/workspaces", Some(&token), None).await;
+        assert!(st.is_success(), "read should succeed: {st}");
+        let (st, _) = json_request(
+            &router,
+            "POST",
+            "/memories",
+            Some(&token),
+            Some(&memory_body(ws_a, 1)),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "read-only credential must not write, got {st}"
+        );
+    }
+
     async fn seed_relation(
         state: &AppState,
         workspace_id: Uuid,
@@ -3388,7 +3785,7 @@ mod tests {
         memory.verify(true).unwrap();
         memory.activate().unwrap();
         memory.metadata =
-            store::promote_critical_metadata(&memory.metadata, 0, Some("test"), Utc::now());
+            store::promote_critical_metadata(&memory.metadata, "token:0", Some("test"), Utc::now());
         state
             .store
             .insert_memory(&principal(), memory.clone())

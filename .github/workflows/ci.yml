@@ -33,6 +33,9 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://continuum:continuum@localhost:5432/continuum
+      # The credential/RLS PG tests need an explicit test DB; the CI database
+      # is disposable and dedicated, so point it at the same service.
+      CONTINUUM_TEST_DATABASE_URL: postgres://continuum:continuum@localhost:5432/continuum
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -45,8 +48,26 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Load schema
-        run: psql "$DATABASE_URL" -f db/schema.sql
+      - name: Load schema + apply migrations
+        run: |
+          set -euo pipefail
+          DB_NAME="${DATABASE_URL##*/}"; DB_NAME="${DB_NAME%%\?*}"
+          # schema.sql is the canonical fresh base. It creates continuum_app
+          # WITHOUT a password (production sets one at deploy time), and CI did
+          # not apply migrations by default -- which left the RLS tests unable to
+          # authenticate as continuum_app and left the 009/010 objects absent.
+          # Provision the disposable test credential and replay the full migration
+          # chain on top of the base (validates 001-010 and creates the 009/010
+          # tables/policies the credential + RLS tests rely on).
+          sed "s/ON DATABASE continuum/ON DATABASE ${DB_NAME}/g" db/schema.sql \
+            | psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f -
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE continuum_app WITH PASSWORD 'continuum_app';"
+          for f in db/migrations/*.sql; do
+            echo "== applying $f =="
+            sed "s/ON DATABASE continuum/ON DATABASE ${DB_NAME}/g" "$f" \
+              | psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f -
+          done
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -84,5 +105,9 @@ jobs:
 
       - name: Validate compose config
         env:
+          # docker-compose.yml requires three vars via :?; supply CI-only dummies
+          # (config validation only, no stack is started). Values are not secrets.
           CONTINUUM_API_TOKENS: '[{"token":"ci","organization_ids":["*"],"workspace_ids":["*"],"manage_orgs":true}]'
+          CONTINUUM_POSTGRES_PASSWORD: ci
+          CONTINUUM_DATABASE_URL: postgres://continuum:continuum@localhost:5432/continuum
         run: docker compose config --quiet
