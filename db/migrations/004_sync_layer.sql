@@ -12,7 +12,7 @@
 --
 -- IMPORTANT: the local producer node id used by the admin API is
 --   00000000-0000-4000-8000-000000000001
--- and must match LOCAL_SYNC_NODE in crates/admin-api/src/postgres.rs.
+-- and must match DEFAULT_NODE_ID in continuum/src/sync_consumer.rs.
 
 BEGIN;
 

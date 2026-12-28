@@ -513,6 +513,32 @@ USING hnsw (embedding vector_cosine_ops);
 
 For production, the example uses a fixed 1536-dimensional embedding column. If supporting multiple dimensions, create separate tables or model-specific partitions. Do not silently mix incompatible embeddings.
 
+Hybrid retrieval and ranking (issue #20)
+
+The active retrieval engine combines several signals into one explainable
+score rather than relying on lexical substring matching alone:
+
+- **Lexical** overlap between the task and the memory text (token overlap).
+- **Semantic** cosine similarity between the task and memory embeddings. When
+  pgvector is available, similarities come from the `memory_embeddings`
+  candidate path (`embedding <=> query`, filtered by workspace and lifecycle);
+  otherwise they are computed in-process by the configured
+  [`EmbeddingProvider`](crates/retrieval/src/lib.rs). The hash provider is a
+  deterministic stand-in for tests/offline use; plug in a model-backed
+  provider for real semantic coverage.
+- **Recency**, **confidence**, **lifecycle** (Active/Verified eligible), and
+  **provenance** (authority) signals.
+
+`HybridRetrievalEngine` (crates/retrieval) blends these with configurable
+weights (default lexical 0.30, semantic 0.35, recency 0.15, confidence 0.10,
+lifecycle 0.10, authority 0.05) as a weighted mean over the components
+present, renormalizing when a component is unavailable (for example when no
+embedding provider is configured). Every result exposes its per-component
+scores and total in `inclusion_reason` for explainability. Candidate
+generation and all ranking are filtered to the caller's workspace before any
+result is exposed, and PostgreSQL row-level security enforces tenant
+isolation at the data layer.
+
 Evidence and verification
 
 CREATE TABLE memory_evidence (
@@ -726,3 +752,22 @@ The manifest_hash is computed from task_description, policy_version, compiler_ve
 1. Context must be task-specific, not a dump of historical conversations.
 2. Only active or verified memories are eligible unless a resolution record allows otherwise.
 3. A context item must not link to a memory from another workspace.
+
+## Database upgrades
+
+Fresh installations run `db/schema.sql` (the consolidated current schema).
+Existing installations that are behind the current migration head apply the
+chained scripts in `db/migrations/` in filename order (001 through 007); each
+is idempotent or additive and expects the base tables from `schema.sql` to be
+present. Supported starting points are any prior release whose schema is a
+prefix of this chain; the migration chain has been verified to upgrade a
+pre-007 schema to HEAD while preserving memories, evidence, relations,
+sessions and sync state, and to backfill the `context_packages.model` column.
+
+Migration-chain tests (`postgres_migration_chain_applies_cleanly_on_base` and
+`postgres_migration_upgrade_preserves_data_and_backfills` in the admin-api
+crate) build a scratch database, apply the base schema plus the full chain,
+seed rows across the main domains, and assert that upgrading to HEAD preserves
+the data and that re-applying 001-006 is a no-op. Additive migrations are
+forward-only and are not re-runnable; a migration failure fails the test run
+and therefore CI.

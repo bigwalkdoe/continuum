@@ -33,6 +33,7 @@ struct AuthToken {
     all_organizations: bool,
     all_workspaces: bool,
     manage_orgs: bool,
+    capabilities: HashSet<Capability>,
 }
 
 /// Organizations and workspaces granted to a token at runtime (for example,
@@ -60,6 +61,11 @@ struct RawToken {
     workspace_ids: Vec<String>,
     #[serde(default)]
     manage_orgs: bool,
+    /// Optional capability set; when absent/empty the token holds every
+    /// capability (full) for backward compatibility. A read-only agent sets
+    /// `["read"]`.
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 impl AuthConfig {
@@ -100,6 +106,24 @@ impl AuthConfig {
                 parse_scope(&raw.organization_ids).map_err(|e| format!("token {index}: {e}"))?;
             let (workspace_ids, all_workspaces) =
                 parse_scope(&raw.workspace_ids).map_err(|e| format!("token {index}: {e}"))?;
+            let capabilities = if raw.capabilities.is_empty() {
+                Capability::all()
+            } else {
+                let mut set = HashSet::new();
+                for name in &raw.capabilities {
+                    match Capability::parse(name) {
+                        Some(c) => {
+                            set.insert(c);
+                        }
+                        None => {
+                            return Err(format!(
+                                "token {index}: unknown capability '{name}' (expected read/write/verify/promote/sync_admin)"
+                            ))
+                        }
+                    }
+                }
+                set
+            };
             tokens.push(AuthToken {
                 token: raw.token,
                 organization_ids,
@@ -107,6 +131,7 @@ impl AuthConfig {
                 all_organizations,
                 all_workspaces,
                 manage_orgs: raw.manage_orgs,
+                capabilities,
             });
         }
 
@@ -147,6 +172,7 @@ impl AuthConfig {
             all_organizations: token.all_organizations,
             all_workspaces: token.all_workspaces,
             manage_orgs: token.manage_orgs,
+            capabilities: token.capabilities.clone(),
             token_index: index,
         })
     }
@@ -195,7 +221,48 @@ fn parse_scope(raw: &[String]) -> Result<(HashSet<OrganizationId>, bool), String
     Ok((ids, all))
 }
 
-/// A caller authenticated by a configured token, with its tenant scope.
+/// A delegated capability a token may hold. Tenant scopes (org/workspace)
+/// say WHAT a principal can reach; capabilities say WHAT it may DO.
+/// This is the first-class principal/capability model: a read-only agent holds
+/// only [`Capability::Read`] and cannot write, verify, promote, or administer
+/// sync, even within its own workspaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Capability {
+    Read,
+    Write,
+    Verify,
+    Promote,
+    SyncAdmin,
+}
+
+impl Capability {
+    /// Every capability (the default for a token that doesn't specify).
+    pub fn all() -> HashSet<Capability> {
+        [
+            Capability::Read,
+            Capability::Write,
+            Capability::Verify,
+            Capability::Promote,
+            Capability::SyncAdmin,
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// Parses a capability name from config (`"read"`, `"write"`, ...).
+    pub fn parse(name: &str) -> Option<Capability> {
+        Some(match name {
+            "read" => Capability::Read,
+            "write" => Capability::Write,
+            "verify" => Capability::Verify,
+            "promote" => Capability::Promote,
+            "sync_admin" | "sync-admin" => Capability::SyncAdmin,
+            _ => return None,
+        })
+    }
+}
+
+/// A caller authenticated by a configured token, with its tenant scope and capabilities.
 #[derive(Clone, Debug)]
 pub struct Principal {
     organization_ids: HashSet<OrganizationId>,
@@ -203,6 +270,7 @@ pub struct Principal {
     all_organizations: bool,
     all_workspaces: bool,
     manage_orgs: bool,
+    capabilities: HashSet<Capability>,
     token_index: usize,
 }
 
@@ -219,8 +287,34 @@ impl Principal {
         self.manage_orgs
     }
 
+    pub fn can_manage_critical_memories(&self) -> bool {
+        // #40's boolean slice is folded into #38's full capability model:
+        // managing critical memories requires the `promote` capability.
+        self.can(Capability::Promote)
+    }
+
     pub fn token_index(&self) -> usize {
         self.token_index
+    }
+
+    /// True when the principal holds `cap`.
+    pub fn can(&self, cap: Capability) -> bool {
+        self.capabilities.contains(&cap)
+    }
+
+    /// Ensures the principal holds `cap`, else a forbidden error.
+    pub fn require(&self, cap: Capability) -> Result<(), crate::store::StoreError> {
+        if self.can(cap) {
+            Ok(())
+        } else {
+            Err(crate::store::StoreError::Forbidden(match cap {
+                Capability::Read => "read",
+                Capability::Write => "write",
+                Capability::Verify => "verify",
+                Capability::Promote => "promote",
+                Capability::SyncAdmin => "sync_admin",
+            }))
+        }
     }
 
     /// Returns a principal with wildcard access to all tenants, for use by the
@@ -232,8 +326,28 @@ impl Principal {
             all_organizations: true,
             all_workspaces: true,
             manage_orgs: false,
+            capabilities: Capability::all(),
             token_index: 0,
         }
+    }
+
+    /// Returns a wildcard principal with the critical-memory capability for tests.
+    #[cfg(test)]
+    pub(crate) fn critical_principal() -> Self {
+        let mut principal = Self::wildcard_principal();
+        principal.capabilities.insert(Capability::Promote);
+        principal
+    }
+
+    /// An otherwise-privileged principal WITHOUT `promote`, for tests that need
+    /// a full-capability caller that must not manage critical memories (#40's
+    /// boolean slice assumed wildcard lacked the flag; under #38's model we
+    /// model that explicitly).
+    #[allow(dead_code)]
+    pub(crate) fn full_without_promote() -> Self {
+        let mut principal = Self::wildcard_principal();
+        principal.capabilities.remove(&Capability::Promote);
+        principal
     }
 
     /// Returns a scoped principal for tests.
@@ -248,6 +362,28 @@ impl Principal {
             all_organizations: false,
             all_workspaces: false,
             manage_orgs: false,
+            capabilities: Capability::all(),
+            token_index: 0,
+        }
+    }
+
+    /// Returns a scoped principal holding explicit capabilities, for tests
+    /// and for delegating least-privilege agents. Embedders building custom
+    /// auth front-ends can use it directly; otherwise it is exercised by the
+    /// in-crate test suite.
+    #[allow(dead_code)]
+    pub(crate) fn scoped_with_capabilities(
+        organization_ids: HashSet<OrganizationId>,
+        workspace_ids: HashSet<WorkspaceId>,
+        capabilities: Vec<Capability>,
+    ) -> Self {
+        Self {
+            organization_ids,
+            workspace_ids,
+            all_organizations: false,
+            all_workspaces: false,
+            manage_orgs: false,
+            capabilities: capabilities.into_iter().collect(),
             token_index: 0,
         }
     }
@@ -427,6 +563,21 @@ mod tests {
             ..workspace
         };
         assert!(!workspace_accessible(&principal, &foreign));
+    }
+
+    #[test]
+    fn critical_memory_capability_is_separate_from_manage_orgs() {
+        let raw = r#"[
+            {"token":"orgs","organization_ids":[],"workspace_ids":["*"],"manage_orgs":true,"capabilities":["read","write","verify","sync_admin"]},
+            {"token":"critical","organization_ids":[],"workspace_ids":["*"],"capabilities":["promote"]}
+        ]"#;
+        let config = AuthConfig::parse_str(raw).unwrap();
+        let orgs = config.principal("orgs").unwrap();
+        assert!(orgs.can_manage_orgs());
+        assert!(!orgs.can_manage_critical_memories());
+        let critical = config.principal("critical").unwrap();
+        assert!(critical.can_manage_critical_memories());
+        assert!(!critical.can_manage_orgs());
     }
 
     #[test]
