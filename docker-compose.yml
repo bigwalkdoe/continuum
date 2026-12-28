@@ -15,9 +15,16 @@ services:
     environment:
       POSTGRES_DB: continuum
       POSTGRES_USER: continuum
-      POSTGRES_PASSWORD: continuum
+      # Deployment-specific PostgreSQL superuser password. Required; the
+      # compose stack fails closed if unset so a clean deployment never
+      # starts with repository-default credentials.
+      POSTGRES_PASSWORD: ${CONTINUUM_POSTGRES_PASSWORD:?set CONTINUUM_POSTGRES_PASSWORD to a strong secret}
+    # Bind the development-only database port to loopback by default so a
+    # clean local deployment does not expose PostgreSQL on non-loopback
+    # interfaces. External exposure is explicit and documented.
     ports:
-      - "15532:5432"
+      - "127.0.0.1:15532:5432"
+    restart: unless-stopped
     volumes:
       - continuum_pgdata:/var/lib/postgresql
     healthcheck:
@@ -35,7 +42,7 @@ services:
     environment:
       # Use the restricted app role (NOBYPASSRLS) so Postgres RLS enforces
       # tenant scope. For existing volumes, apply db/migrations/002_app_role_and_rls.sql first.
-      DATABASE_URL: postgres://continuum_app:continuum_app@postgres:5432/continuum
+      DATABASE_URL: ${CONTINUUM_DATABASE_URL:?set CONTINUUM_DATABASE_URL to the runtime Postgres connection string}
       RUST_LOG: info
       HOST: 0.0.0.0
       PORT: 8080

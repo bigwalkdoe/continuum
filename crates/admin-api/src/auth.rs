@@ -287,6 +287,12 @@ impl Principal {
         self.manage_orgs
     }
 
+    pub fn can_manage_critical_memories(&self) -> bool {
+        // #40's boolean slice is folded into #38's full capability model:
+        // managing critical memories requires the `promote` capability.
+        self.can(Capability::Promote)
+    }
+
     pub fn token_index(&self) -> usize {
         self.token_index
     }
@@ -323,6 +329,25 @@ impl Principal {
             capabilities: Capability::all(),
             token_index: 0,
         }
+    }
+
+    /// Returns a wildcard principal with the critical-memory capability for tests.
+    #[cfg(test)]
+    pub(crate) fn critical_principal() -> Self {
+        let mut principal = Self::wildcard_principal();
+        principal.capabilities.insert(Capability::Promote);
+        principal
+    }
+
+    /// An otherwise-privileged principal WITHOUT `promote`, for tests that need
+    /// a full-capability caller that must not manage critical memories (#40's
+    /// boolean slice assumed wildcard lacked the flag; under #38's model we
+    /// model that explicitly).
+    #[allow(dead_code)]
+    pub(crate) fn full_without_promote() -> Self {
+        let mut principal = Self::wildcard_principal();
+        principal.capabilities.remove(&Capability::Promote);
+        principal
     }
 
     /// Returns a scoped principal for tests.
@@ -538,6 +563,21 @@ mod tests {
             ..workspace
         };
         assert!(!workspace_accessible(&principal, &foreign));
+    }
+
+    #[test]
+    fn critical_memory_capability_is_separate_from_manage_orgs() {
+        let raw = r#"[
+            {"token":"orgs","organization_ids":[],"workspace_ids":["*"],"manage_orgs":true,"capabilities":["read","write","verify","sync_admin"]},
+            {"token":"critical","organization_ids":[],"workspace_ids":["*"],"capabilities":["promote"]}
+        ]"#;
+        let config = AuthConfig::parse_str(raw).unwrap();
+        let orgs = config.principal("orgs").unwrap();
+        assert!(orgs.can_manage_orgs());
+        assert!(!orgs.can_manage_critical_memories());
+        let critical = config.principal("critical").unwrap();
+        assert!(critical.can_manage_critical_memories());
+        assert!(!critical.can_manage_orgs());
     }
 
     #[test]
