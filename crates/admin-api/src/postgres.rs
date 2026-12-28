@@ -1713,16 +1713,30 @@ impl AdminStore for PostgresStore {
         };
         let old = sqlx::query_as::<_, CredentialRow>(
             "SELECT id, agent_id, workspace_id, organization_id, capabilities, status, created_at, expires_at, revoked_at, replaced_by, note FROM agent_credentials \
-             WHERE id = $1 AND ($2 OR workspace_id = ANY($3) OR ($4 AND organization_id IS NOT NULL) OR organization_id = ANY($5))",
+             WHERE id = $1 AND ($2 OR workspace_id = ANY($3) OR ($4 AND organization_id IS NOT NULL) OR organization_id = ANY($5)) \
+             FOR UPDATE",
         )
         .bind(credential_id)
         .bind(all_ws)
-        .bind(ws_ids)
+        .bind(&ws_ids)
         .bind(all_orgs)
-        .bind(org_ids)
+        .bind(&org_ids)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("credential"))?;
+        // Re-check under the lock: a concurrent rotation may have revoked/rotated
+        // this row while we waited on FOR UPDATE. Reject deterministically instead
+        // of issuing a second active replacement.
+        if old.status != "active"
+            || old.revoked_at.is_some()
+            || old
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= Utc::now())
+        {
+            return Err(StoreError::Conflict(
+                "credential is not active (already revoked or rotated)",
+            ));
+        }
         let token = format!("ck_{}", Uuid::new_v4());
         let token_hash = hash_token(&token);
         let cap_names: Vec<String> = old.cap_list().iter().map(capability_name).collect();
@@ -1743,16 +1757,27 @@ impl AdminStore for PostgresStore {
         .fetch_one(&mut *tx)
         .await?;
         // Revoke the old credential, pointing it at its replacement.
-        sqlx::query(
+        // Tenant-scoped (defense in depth, matching revoke) and verified to
+        // affect exactly the row we locked.
+        let affected = sqlx::query(
             "UPDATE agent_credentials \
              SET status = 'revoked', revoked_at = now(), revoked_by = $2, replaced_by = $3 \
-             WHERE id = $1",
+             WHERE id = $1 \
+               AND ($4 OR workspace_id = ANY($5) OR ($6 AND organization_id IS NOT NULL) OR organization_id = ANY($7))",
         )
         .bind(credential_id)
         .bind(principal.actor_id_string())
         .bind(new_row.id)
+        .bind(all_ws)
+        .bind(&ws_ids)
+        .bind(all_orgs)
+        .bind(&org_ids)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        if affected != 1 {
+            return Err(StoreError::Conflict("credential changed during rotation"));
+        }
         record_audit(
             &mut tx,
             old.workspace_id,
@@ -4253,19 +4278,8 @@ mod tests {
         assert!(validated.can(crate::auth::Capability::Write));
         assert!(validated.actor_id_string().starts_with("credential:"));
 
-        // Revoke -> immediately invalid; audit records it.
-        let revoked = store
-            .revoke_credential(&admin, issued.summary.id, Some("test"))
-            .await
-            .unwrap();
-        assert_eq!(revoked.status, "revoked");
-        assert!(store
-            .validate_credential(&issued.token)
-            .await
-            .unwrap()
-            .is_none());
-
-        // Rotate -> old invalid, new valid with same scope/caps, old.replaced_by = new.
+        // Rotate (active credential) -> old invalid, new valid with same
+        // scope/caps, old.replaced_by = new.
         let rotated = store
             .rotate_credential(&admin, issued.summary.id)
             .await
@@ -4285,6 +4299,36 @@ mod tests {
         let old = listed.iter().find(|c| c.id == issued.summary.id).unwrap();
         assert_eq!(old.status, "revoked");
         assert_eq!(old.replaced_by, Some(rotated.summary.id));
+
+        // Revoke (active credential) -> immediately invalid; audit records it.
+        let revoked = store
+            .revoke_credential(&admin, rotated.summary.id, Some("test"))
+            .await
+            .unwrap();
+        assert_eq!(revoked.status, "revoked");
+        assert!(store
+            .validate_credential(&rotated.token)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Rotating an already-revoked credential is rejected and issues no
+        // replacement (regression for the row-lock/re-check behaviour).
+        assert!(matches!(
+            store.rotate_credential(&admin, rotated.summary.id).await,
+            Err(crate::store::StoreError::Conflict(_))
+        ));
+        let active_after = store
+            .list_credentials(&admin, Some(ws.id))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|c| c.status == "active")
+            .count();
+        assert_eq!(
+            active_after, 0,
+            "rejected rotate must not leave an active replacement"
+        );
 
         // Audit logged issue/revoke/rotate for the credential.
         let pool = store.pg_pool().expect("pg pool");
@@ -4564,6 +4608,131 @@ mod tests {
             .bind(org_ids)
             .execute(&mut *tx)
             .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_credential_rotate_concurrent_single_winner() {
+        let Some((pg, _guard)) = test_store().await else {
+            eprintln!("skipping: CONTINUUM_TEST_DATABASE_URL not set");
+            return;
+        };
+        let store = std::sync::Arc::new(pg);
+        let admin = wildcard_principal();
+        let ws = a_workspace(&store, &admin).await;
+        let agent = store
+            .insert_agent(
+                &admin,
+                crate::store::AgentRow {
+                    id: Uuid::now_v7(),
+                    workspace_id: ws.id,
+                    name: "rotate-race-agent".into(),
+                    adapter: "test".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Several rounds; each fires CONCURRENCY rotations at a single credential
+        // and asserts the invariants hold under any interleaving. rotate_credential
+        // must serialize on the row (FOR UPDATE) so exactly one rotation wins and
+        // the losers are rejected without leaving an extra active credential.
+        for round in 0..5 {
+            let issued = store
+                .issue_credential(
+                    &admin,
+                    crate::store::NewCredential {
+                        agent_id: agent.id,
+                        capabilities: vec![crate::auth::Capability::Write],
+                        expires_at: None,
+                        note: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let credential_id = issued.summary.id;
+            let old_caps = issued.summary.capabilities.clone();
+            let old_ws = issued.summary.workspace_id;
+            let old_agent = issued.summary.agent_id;
+
+            const CONCURRENCY: usize = 5; // == pool max_connections
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(CONCURRENCY));
+            let mut handles = Vec::with_capacity(CONCURRENCY);
+            for _ in 0..CONCURRENCY {
+                let store = std::sync::Arc::clone(&store);
+                let admin = admin.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    store.rotate_credential(&admin, credential_id).await
+                }));
+            }
+            let mut oks: Vec<crate::store::IssuedCredential> = Vec::new();
+            let mut losers: Vec<crate::store::StoreError> = Vec::new();
+            for handle in handles {
+                match handle.await.expect("rotate task panicked") {
+                    Ok(c) => oks.push(c),
+                    Err(e) => losers.push(e),
+                }
+            }
+
+            assert_eq!(
+                oks.len(),
+                1,
+                "round {round}: expected exactly one winning rotation, got {} ok / {} err",
+                oks.len(),
+                losers.len()
+            );
+            // Losers are deterministically rejected (not silently succeeding).
+            for err in &losers {
+                assert!(
+                    matches!(err, crate::store::StoreError::Conflict(_)),
+                    "round {round}: losing rotation should be Conflict, got {err:?}"
+                );
+            }
+
+            let winner = &oks[0];
+            // Winner preserves scope + capabilities.
+            assert_eq!(winner.summary.agent_id, old_agent);
+            assert_eq!(winner.summary.workspace_id, old_ws);
+            assert_eq!(winner.summary.capabilities, old_caps);
+
+            // Old token invalid; winner token valid.
+            assert!(store
+                .validate_credential(&issued.token)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(store
+                .validate_credential(&winner.token)
+                .await
+                .unwrap()
+                .is_some());
+
+            // Old revoked with exactly one valid replacement relationship.
+            let listed = store.list_credentials(&admin, Some(ws.id)).await.unwrap();
+            let old = listed
+                .iter()
+                .find(|c| c.id == credential_id)
+                .expect("old credential present");
+            assert_eq!(old.status, "revoked");
+            assert_eq!(old.replaced_by, Some(winner.summary.id));
+
+            // Exactly one active credential for the agent (the winner) — no orphans.
+            let active: Vec<_> = listed.iter().filter(|c| c.status == "active").collect();
+            assert_eq!(
+                active.len(),
+                1,
+                "round {round}: expected exactly one active credential, got {}",
+                active.len()
+            );
+            assert_eq!(active[0].id, winner.summary.id);
+
+            // Cleanup so each round starts with no stale active credentials.
+            let _ = store
+                .revoke_credential(&admin, winner.summary.id, Some("test-cleanup"))
+                .await;
+        }
     }
 
     #[tokio::test]

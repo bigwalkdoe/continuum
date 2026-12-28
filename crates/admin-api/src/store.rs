@@ -1440,8 +1440,12 @@ impl AdminStore for InMemoryStore {
         credential_id: Uuid,
     ) -> StoreResult<IssuedCredential> {
         ensure_credential_admin(principal)?;
-        let (agent_id, capabilities, expires_at, note) = {
-            let state = self.inner.read().await;
+        let mut state = self.inner.write().await;
+        // Re-read + re-check under the write lock: a concurrent rotation may have
+        // revoked this row while we waited, so reject deterministically instead
+        // of issuing a second active replacement. Holding the write lock for the
+        // whole rotate (issue + revoke) serializes concurrent rotations.
+        let (agent_id, workspace_id, organization_id, capabilities, expires_at, note) = {
             let old = state
                 .credentials
                 .get(&credential_id)
@@ -1451,32 +1455,53 @@ impl AdminStore for InMemoryStore {
             if !ws_ok && !org_ok {
                 return Err(StoreError::NotFound("credential"));
             }
+            if old.status != "active" || old.revoked_at.is_some() {
+                return Err(StoreError::Conflict(
+                    "credential is not active (already revoked or rotated)",
+                ));
+            }
+            if old
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= Utc::now())
+            {
+                return Err(StoreError::Conflict("credential expired"));
+            }
             (
                 old.agent_id,
+                old.workspace_id,
+                old.organization_id,
                 old.capabilities.clone(),
                 old.expires_at,
                 old.note.clone(),
             )
         };
-        let issued = self
-            .issue_credential(
-                principal,
-                NewCredential {
-                    agent_id,
-                    capabilities,
-                    expires_at,
-                    note,
-                },
-            )
-            .await?;
-        let mut state = self.inner.write().await;
+        // Issue the replacement and revoke the original atomically under the same
+        // write lock, so concurrent rotations serialize and exactly one wins.
+        let token = format!("ck_{}", Uuid::new_v4());
+        let record = CredentialRecord {
+            id: Uuid::now_v7(),
+            agent_id,
+            workspace_id,
+            organization_id,
+            token_hash: hash_token(&token),
+            capabilities,
+            status: "active".to_string(),
+            created_at: Utc::now(),
+            expires_at,
+            revoked_at: None,
+            revoked_by: None,
+            replaced_by: None,
+            note,
+        };
+        let summary = record.summary();
+        state.credentials.insert(record.id, record);
         if let Some(old) = state.credentials.get_mut(&credential_id) {
             old.status = "revoked".to_string();
             old.revoked_at = Some(Utc::now());
             old.revoked_by = Some(principal.actor_id_string());
-            old.replaced_by = Some(issued.summary.id);
+            old.replaced_by = Some(summary.id);
         }
-        Ok(issued)
+        Ok(IssuedCredential { summary, token })
     }
 
     async fn validate_credential(&self, bearer: &str) -> StoreResult<Option<Principal>> {
