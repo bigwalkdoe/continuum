@@ -152,6 +152,10 @@ ON memories(workspace_id, updated_at DESC);
 CREATE INDEX memories_validity_window_idx
 ON memories(workspace_id, valid_from, valid_until);
 
+-- Retention scan: expired memories ordered by expiration time (global + per-workspace).
+CREATE INDEX IF NOT EXISTS memories_valid_until_idx
+ON memories(valid_until)
+WHERE valid_until IS NOT NULL;
 CREATE INDEX memories_status_idx
 ON memories(workspace_id, lifecycle_status, verification_status);
 

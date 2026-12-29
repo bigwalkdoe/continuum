@@ -378,6 +378,16 @@ impl Principal {
         }
     }
 
+    /// A principal representing the retention background task (a system actor,
+    /// not a configured API token). Uses a sentinel token index so audit
+    /// records attribute erasures to the retention task rather than to the
+    /// first configured API token.
+    pub fn retention_system_principal() -> Self {
+        let mut p = Self::wildcard_principal();
+        p.token_index = usize::MAX;
+        p
+    }
+
     /// Returns a wildcard principal with the critical-memory capability for tests.
     #[cfg(test)]
     pub(crate) fn critical_principal() -> Self {

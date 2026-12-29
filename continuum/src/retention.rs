@@ -88,6 +88,10 @@ impl RetentionConfig {
         let mut poll_interval_secs: Option<u64> = None;
         let mut batch_size: Option<i64> = None;
         let mut workspace_id: Option<Uuid> = None;
+        // Track whether a provided workspace id failed to parse, so we can fail
+        // closed (disable the task) rather than silently widening to all
+        // workspaces.
+        let mut workspace_id_invalid = false;
 
         for (key, value) in env {
             match key {
@@ -105,16 +109,20 @@ impl RetentionConfig {
                 "CONTINUUM_RETENTION_BATCH_SIZE" => {
                     batch_size = value.parse::<i64>().ok();
                 }
-                "CONTINUUM_RETENTION_WORKSPACE_ID" => {
-                    if let Ok(id) = Uuid::parse_str(&value) {
-                        workspace_id = Some(id);
-                    }
-                }
+                "CONTINUUM_RETENTION_WORKSPACE_ID" => match Uuid::parse_str(&value) {
+                    Ok(id) => workspace_id = Some(id),
+                    Err(_) => workspace_id_invalid = true,
+                },
                 _ => {}
             }
         }
 
         if !enabled {
+            return None;
+        }
+        // Fail closed: an invalid workspace id would otherwise widen the scope
+        // to every workspace. Disable the task instead.
+        if workspace_id_invalid {
             return None;
         }
 
@@ -133,7 +141,7 @@ impl RetentionConfig {
 
 /// Evicts one batch of expired memories. Returns the number deleted.
 async fn retention_once(store: &Arc<dyn AdminStore>, config: &RetentionConfig) -> Result<i64> {
-    let principal = Principal::wildcard_principal();
+    let principal = Principal::retention_system_principal();
     // A memory is eligible for eviction once its `valid_until` is more than
     // `retention_ttl_days` in the past (a grace period after expiry).
     let cutoff = Utc::now()

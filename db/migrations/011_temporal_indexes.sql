@@ -26,6 +26,11 @@ CREATE INDEX IF NOT EXISTS memories_workspace_updated_idx
 CREATE INDEX IF NOT EXISTS memories_validity_window_idx
     ON memories(workspace_id, valid_from, valid_until);
 
+-- Retention scan: expired memories ordered by expiration time (global + per-workspace).
+CREATE INDEX IF NOT EXISTS memories_valid_until_idx
+    ON memories(valid_until)
+    WHERE valid_until IS NOT NULL;
+
 -- sync_outbox: processing by creation / retry scheduling
 CREATE INDEX IF NOT EXISTS sync_outbox_workspace_created_idx
     ON sync_outbox(workspace_id, created_at);
