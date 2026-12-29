@@ -412,6 +412,20 @@ pub trait AdminStore: Send + Sync {
     /// Returns false when the memory does not exist or is not accessible.
     async fn delete_memory(&self, principal: &Principal, id: MemoryId) -> StoreResult<bool>;
 
+    /// Return IDs of memories whose `valid_until` has passed (expired), up to
+    /// `limit`, oldest first. When `workspace_id` is `Some`, only that
+    /// workspace; `None` means all workspaces the principal can see. Used by
+    /// the retention background task; callers then delete each via
+    /// `delete_memory` (the controlled erasure path that appends an audited
+    /// `memory.deleted` event without bypassing the append-only ledger).
+    async fn list_expired_memories(
+        &self,
+        principal: &Principal,
+        workspace_id: Option<WorkspaceId>,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> StoreResult<Vec<MemoryId>>;
+
     /// Merge `source` memory into `target` (same workspace): move references, delete source.
     async fn merge_memory(
         &self,
@@ -1717,6 +1731,34 @@ impl AdminStore for InMemoryStore {
         }
         state.memories.remove(&id);
         Ok(true)
+    }
+
+    async fn list_expired_memories(
+        &self,
+        _principal: &Principal,
+        workspace_id: Option<WorkspaceId>,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> StoreResult<Vec<MemoryId>> {
+        let state = self.inner.read().await;
+        let mut expired: Vec<(MemoryId, DateTime<Utc>)> = state
+            .memories
+            .values()
+            .filter(|m| {
+                m.valid_until.is_some_and(|v| v < cutoff)
+                    && workspace_id.map(|w| m.workspace_id == w).unwrap_or(true)
+            })
+            .map(|m| (m.id, m.valid_until.expect("checked above")))
+            .collect();
+        drop(state);
+        // Oldest expired first (by valid_until), then stable by id.
+        expired.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let ids: Vec<MemoryId> = expired
+            .into_iter()
+            .map(|(id, _)| id)
+            .take(limit.max(0) as usize)
+            .collect();
+        Ok(ids)
     }
 
     async fn supersede_memory(
