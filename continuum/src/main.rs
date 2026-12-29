@@ -6,6 +6,7 @@
 //!   cargo run --bin continuum -- --host 0.0.0.0 --port 8080 --allow-remote
 
 use clap::Parser;
+mod retention;
 mod sync_consumer;
 use std::net::{IpAddr, SocketAddr};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
@@ -145,6 +146,19 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("CONTINUUM_SYNC_AUTH_TOKEN set without CONTINUUM_SYNC_REMOTE_URL; sync consumer disabled");
     } else {
         tracing::info!("sync consumer disabled (local-only)");
+    }
+
+    if let Some(config) = retention::RetentionConfig::from_env() {
+        tracing::info!(
+            ttl_days = %config.retention_ttl_days,
+            poll_interval_secs = %config.poll_interval_secs,
+            "retention task enabled"
+        );
+        let retention_store: std::sync::Arc<dyn continuum_admin_api::store::AdminStore> =
+            store.clone();
+        tokio::spawn(retention::run(retention_store, config));
+    } else {
+        tracing::info!("retention task disabled (local-only)");
     }
 
     tracing::info!("Continuum admin API listening on http://{}", addr);

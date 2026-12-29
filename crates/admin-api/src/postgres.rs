@@ -3136,6 +3136,31 @@ impl AdminStore for PostgresStore {
         Ok(true)
     }
 
+    async fn list_expired_memories(
+        &self,
+        principal: &Principal,
+        workspace_id: Option<WorkspaceId>,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> StoreResult<Vec<MemoryId>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<_, (Uuid,)>(
+            "SELECT id FROM memories
+             WHERE valid_until IS NOT NULL
+               AND valid_until < $1
+               AND ($2::uuid IS NULL OR workspace_id = $2)
+             ORDER BY valid_until ASC
+             LIMIT $3",
+        )
+        .bind(cutoff)
+        .bind(workspace_id)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
     async fn insert_relation(
         &self,
         principal: &Principal,
@@ -4573,8 +4598,8 @@ mod tests {
     use super::*;
     use crate::auth::Principal;
     use crate::store::{AdminStore, MemoryTransition, OrganizationRow, WorkspaceRow};
-    use chrono::Utc;
-    use continuum_core::{AgentId, OrganizationId, RelationType};
+    use chrono::{Duration, Utc};
+    use continuum_core::{AgentId, MemoryId, OrganizationId, RelationType};
     use continuum_memory::MemoryRelation;
 
     /// Serializes the DB tests: one corrupt-row test would otherwise poison
@@ -6176,6 +6201,55 @@ mod tests {
         );
         let listed = store.list_memories(&principal).await.unwrap();
         assert!(listed.iter().any(|m| m.id == memory.id));
+    }
+
+    #[tokio::test]
+    async fn postgres_list_expired_memories_returns_only_expired() {
+        let Some((store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let principal = wildcard_principal();
+        let workspace = a_workspace(&store, &principal).await;
+
+        // Expired: valid_until in the past.
+        let expired_id = MemoryId::now_v7();
+        let mut expired = a_memory(workspace.id);
+        expired.id = expired_id;
+        expired.valid_until = Some(Utc::now() - Duration::days(10));
+        store
+            .insert_memory(&principal, expired.clone())
+            .await
+            .unwrap();
+
+        // Not expired: valid_until in the future.
+        let future_id = MemoryId::now_v7();
+        let mut future = a_memory(workspace.id);
+        future.id = future_id;
+        future.valid_until = Some(Utc::now() + Duration::days(10));
+        store
+            .insert_memory(&principal, future.clone())
+            .await
+            .unwrap();
+
+        // No valid_until -> never expired.
+        let null_id = MemoryId::now_v7();
+        let mut nullm = a_memory(workspace.id);
+        nullm.id = null_id;
+        nullm.valid_until = None;
+        store
+            .insert_memory(&principal, nullm.clone())
+            .await
+            .unwrap();
+
+        let cutoff = Utc::now();
+        let expired_ids = store
+            .list_expired_memories(&principal, Some(workspace.id), cutoff, 10)
+            .await
+            .unwrap();
+        assert!(expired_ids.contains(&expired_id));
+        assert!(!expired_ids.contains(&future_id));
+        assert!(!expired_ids.contains(&null_id));
     }
 
     #[tokio::test]
