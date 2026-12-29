@@ -98,6 +98,10 @@ ON memory_events(workspace_id, recorded_at DESC);
 CREATE INDEX memory_events_project_idx
 ON memory_events(project_id, recorded_at DESC);
 
+CREATE INDEX memory_events_workspace_occurred_idx
+ON memory_events(workspace_id, occurred_at DESC)
+WHERE occurred_at IS NOT NULL;
+
 -- Application-level and database-level controls must prohibit UPDATE and DELETE on the authoritative event ledger for normal application roles.
 -- Administrative erasure workflows need a separately controlled mechanism for legally required data removal.
 
@@ -138,6 +142,15 @@ CREATE TABLE memories (
 
 CREATE INDEX memories_scope_idx
 ON memories(workspace_id, project_id, memory_type);
+
+CREATE INDEX memories_workspace_created_idx
+ON memories(workspace_id, created_at DESC);
+
+CREATE INDEX memories_workspace_updated_idx
+ON memories(workspace_id, updated_at DESC);
+
+CREATE INDEX memories_validity_window_idx
+ON memories(workspace_id, valid_from, valid_until);
 
 CREATE INDEX memories_status_idx
 ON memories(workspace_id, lifecycle_status, verification_status);
@@ -309,6 +322,10 @@ CREATE TABLE sync_outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE INDEX sync_outbox_workspace_created_idx
+ON sync_outbox(workspace_id, created_at);
+
 CREATE UNIQUE INDEX sync_outbox_node_ws_seq_key
     ON sync_outbox (node_id, workspace_id, sequence_number);
 CREATE UNIQUE INDEX sync_outbox_event_key
