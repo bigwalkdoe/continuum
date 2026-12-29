@@ -8,6 +8,7 @@
 use clap::Parser;
 mod retention;
 mod sync_consumer;
+mod tls;
 use std::net::{IpAddr, SocketAddr};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -117,11 +118,50 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // Optional app-layer TLS. Fail closed if only one of the cert/key pair is
+    // configured, or if the PEM material cannot be loaded.
+    let tls_acceptor = tls::acceptor_from_env()?;
+    if tls_acceptor.is_none() && !is_loopback(&args.host) {
+        tracing::warn!(
+            %addr,
+            "serving plain HTTP on a non-loopback address; terminate TLS at ingress/reverse proxy \
+             or set CONTINUUM_TLS_CERT_FILE and CONTINUUM_TLS_KEY_FILE. A production exposure \
+             without TLS is a misconfiguration."
+        );
+    }
+
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("DATABASE_URL is required (PostgreSQL connection string)"))?;
     validate_database_credentials(&database_url)?;
-    let store =
-        std::sync::Arc::new(continuum_admin_api::PostgresStore::connect(&database_url).await?);
+
+    // Resolve encryption configuration up front: if encryption is enabled but
+    // misconfigured, fail closed rather than silently writing plaintext.
+    let encryption_provider = match continuum_admin_api::encryption::EncryptionConfig::from_env() {
+        Some(Ok(config)) => match config.build_provider() {
+            Ok(provider) => {
+                tracing::info!(
+                    key_id = %config.provider.key_id,
+                    version = %config.provider.version,
+                    "encryption enabled"
+                );
+                Some(provider)
+            }
+            Err(error) => {
+                anyhow::bail!("encryption enabled but KEK provider could not be built: {error}");
+            }
+        },
+        Some(Err(error)) => {
+            anyhow::bail!("invalid encryption configuration: {error}");
+        }
+        None => {
+            tracing::info!("encryption disabled (local-only)");
+            None
+        }
+    };
+
+    let store = std::sync::Arc::new(
+        continuum_admin_api::PostgresStore::connect(&database_url, encryption_provider).await?,
+    );
     let auth = std::sync::Arc::new(
         continuum_admin_api::auth::AuthConfig::from_env()
             .map_err(|error| anyhow::anyhow!("{error}"))?,
@@ -161,10 +201,17 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("retention task disabled (local-only)");
     }
 
-    tracing::info!("Continuum admin API listening on http://{}", addr);
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    match tls_acceptor {
+        Some(acceptor) => {
+            tracing::info!("Continuum admin API listening on https://{}", addr);
+            axum::serve(tls::TlsListener::new(listener, acceptor), app).await?;
+        }
+        None => {
+            tracing::info!("Continuum admin API listening on http://{}", addr);
+            axum::serve(listener, app).await?;
+        }
+    }
 
     Ok(())
 }

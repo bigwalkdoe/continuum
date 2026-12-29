@@ -379,16 +379,23 @@ impl From<sqlx::Error> for StoreError {
 /// [`AdminStore`] backed by PostgreSQL.
 pub struct PostgresStore {
     pool: PgPool,
+    encryption: Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
 }
 
 impl PostgresStore {
     /// Connects to `database_url` and prepares a small connection pool.
-    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
+    ///
+    /// `encryption` is an optional KEK provider; when present, sensitive fields
+    /// are stored as ciphertext (envelope encryption) and decrypted on read.
+    pub async fn connect(
+        database_url: &str,
+        encryption: Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    ) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new()
             .max_connections(5)
             .connect(database_url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self { pool, encryption })
     }
 
     /// Returns the connection pool, for callers that need to execute setup
@@ -803,6 +810,7 @@ async fn record_memory_event(
     payload: serde_json::Value,
     event_id: Option<Uuid>,
     enqueue_outbox: bool,
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
 ) -> StoreResult<(Uuid, bool)> {
     // Idempotent receive path: when the caller supplies an event id and it
     // already exists, redelivery is a no-op. When it is None a fresh event is
@@ -834,9 +842,21 @@ async fn record_memory_event(
 
     let payload_str = payload.to_string();
     let payload_hash = compute_payload_hash(&payload_str);
+    // Encrypt the authoritative payload when a KEK provider is configured;
+    // the plaintext column holds an empty JSON placeholder in that case.
+    let enc_cols = encrypt_text(enc, &payload_str)?;
+    let (payload_enc, payload_ver, payload_wk) = match enc_cols {
+        Some((c, v, w)) => (Some(c), Some(v), Some(w)),
+        None => (None, None, None),
+    };
+    let stored_payload: &str = if payload_enc.is_some() {
+        "{}"
+    } else {
+        &payload_str
+    };
     let inserted: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_hash, occurred_at, recorded_at, schema_version)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10, now(), now(), 1)
+        "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_encrypted, payload_kek_version, payload_wrapped_key, payload_hash, occurred_at, recorded_at, schema_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13, now(), now(), 1)
          ON CONFLICT (id) DO NOTHING
          RETURNING id",
     )
@@ -848,7 +868,10 @@ async fn record_memory_event(
     .bind(source_type)
     .bind(source_ref)
     .bind(sequence)
-    .bind(payload_str)
+    .bind(stored_payload)
+    .bind(&payload_enc)
+    .bind(&payload_ver)
+    .bind(&payload_wk)
     .bind(payload_hash)
     .fetch_optional(&mut **tx)
     .await?;
@@ -885,6 +908,7 @@ async fn record_memory_version(
     content: &str,
     changed_by: &str,
     change_reason: &str,
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
 ) -> StoreResult<()> {
     // Allocate next version number per memory.
     let next_version: i32 = sqlx::query_scalar(
@@ -893,14 +917,23 @@ async fn record_memory_version(
     .bind(memory_id)
     .fetch_one(&mut **tx)
     .await?;
+    let enc_cols = encrypt_text(enc, content)?;
+    let (content_enc, content_ver, content_wk) = match enc_cols {
+        Some((c, v, w)) => (Some(c), Some(v), Some(w)),
+        None => (None, None, None),
+    };
+    let stored_content: &str = if content_enc.is_some() { "" } else { content };
     sqlx::query(
-        "INSERT INTO memory_versions (id, memory_id, version, content, metadata, changed_by, change_reason, created_at)
-         VALUES ($1,$2,$3,$4,'{}'::jsonb,$5,$6, now())",
+        "INSERT INTO memory_versions (id, memory_id, version, content, content_encrypted, content_kek_version, content_wrapped_key, metadata, changed_by, change_reason, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'{}'::jsonb,$8,$9, now())",
     )
     .bind(Uuid::now_v7())
     .bind(memory_id)
     .bind(next_version)
-    .bind(content)
+    .bind(stored_content)
+    .bind(&content_enc)
+    .bind(&content_ver)
+    .bind(&content_wk)
     .bind(changed_by)
     .bind(change_reason)
     .execute(&mut **tx)
@@ -1053,6 +1086,7 @@ async fn project_event(
     event_id: Uuid,
     event_type: &str,
     payload: &serde_json::Value,
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
 ) -> StoreResult<bool> {
     match event_type {
         "memory.created" => {
@@ -1090,13 +1124,20 @@ async fn project_event(
             let supersedes_id = payload_opt_uuid(payload, "supersedes_id");
             let metadata = payload_opt_str(payload, "metadata").unwrap_or_else(|| "{}".into());
             let created_at = payload_opt_dt(payload, "created_at").unwrap_or_else(Utc::now);
+            let content_enc_cols = encrypt_text(enc, &content)?;
+            let (content_enc, content_ver, content_wk) = match content_enc_cols {
+                Some((c, v, w)) => (Some(c), Some(v), Some(w)),
+                None => (None, None, None),
+            };
+            let stored_content: &str = if content_enc.is_some() { "" } else { &content };
             let inserted: Option<bool> = sqlx::query_scalar(
                 "INSERT INTO memories (
                     id, workspace_id, project_id, memory_type, title, content,
+                    content_encrypted, content_kek_version, content_wrapped_key,
                     subject_key, predicate, lifecycle_status, verification_status,
                     authority, confidence, valid_from, valid_until, source_event_id,
                     supersedes_id, metadata, created_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21)
                  ON CONFLICT (id) DO NOTHING
                  RETURNING true",
             )
@@ -1105,7 +1146,10 @@ async fn project_event(
             .bind(project_id)
             .bind(&memory_type)
             .bind(&title)
-            .bind(&content)
+            .bind(stored_content)
+            .bind(&content_enc)
+            .bind(&content_ver)
+            .bind(&content_wk)
             .bind(&subject_key)
             .bind(&predicate)
             .bind(lifecycle)
@@ -1319,10 +1363,20 @@ async fn replay_workspace(
     pool: &PgPool,
     principal: &Principal,
     workspace_id: Uuid,
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
 ) -> StoreResult<usize> {
     let mut tx = begin_tenant_tx(pool, principal).await?;
-    let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT id, event_type, payload FROM memory_events
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        serde_json::Value,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, event_type, payload, payload_encrypted, payload_kek_version, payload_wrapped_key
+         FROM memory_events
          WHERE workspace_id = $1
          ORDER BY sequence_number NULLS LAST, recorded_at",
     )
@@ -1330,8 +1384,18 @@ async fn replay_workspace(
     .fetch_all(&mut *tx)
     .await?;
     let mut applied = 0usize;
-    for (event_id, event_type, payload) in rows {
-        if project_replicated_event(&mut tx, workspace_id, event_id, &event_type, &payload).await? {
+    for (event_id, event_type, payload, payload_enc, payload_ver, payload_wk) in rows {
+        let payload = decrypt_payload(
+            enc,
+            Some(payload),
+            payload_enc.as_deref(),
+            payload_ver.as_deref(),
+            payload_wk.as_deref(),
+        )?
+        .unwrap_or_else(|| serde_json::json!({}));
+        if project_replicated_event(&mut tx, workspace_id, event_id, &event_type, &payload, enc)
+            .await?
+        {
             applied += 1;
         }
     }
@@ -1350,6 +1414,7 @@ async fn project_replicated_event(
     event_id: Uuid,
     event_type: &str,
     payload: &serde_json::Value,
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
 ) -> StoreResult<bool> {
     match event_type {
         "memory_evidence.created" => {
@@ -1370,7 +1435,7 @@ async fn project_replicated_event(
         }
         _ => {}
     }
-    project_event(tx, workspace_id, event_id, event_type, payload).await
+    project_event(tx, workspace_id, event_id, event_type, payload, enc).await
 }
 
 // ---- Agent credential persistence (#41) ----
@@ -1539,6 +1604,7 @@ impl AdminStore for PostgresStore {
                     serde_json::json!({"workspace_id": id.to_string(), "name": name, "scope": scope}),
                     None,
                     true,
+            &self.encryption
                 )
                 .await?;
                 record_audit(
@@ -1637,6 +1703,7 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"project_id": id.to_string(), "name": name}),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -1719,6 +1786,7 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"agent_id": id.to_string(), "name": name, "adapter": adapter}),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -2137,15 +2205,31 @@ impl AdminStore for PostgresStore {
                 Some(_) => {}
             }
         }
+        // Encrypt content when a KEK provider is configured.
+        let enc_cols = encrypt_text(&self.encryption, &memory.content)?;
+        let (content_enc, content_ver, content_wk) = match enc_cols {
+            Some((c, v, w)) => (Some(c), Some(v), Some(w)),
+            None => (None, None, None),
+        };
+        // Plaintext never reaches the DB when encryption is active; the
+        // plaintext column holds an empty placeholder to satisfy NOT NULL.
+        let stored_content: &str = if content_enc.is_some() {
+            ""
+        } else {
+            &memory.content
+        };
+
         let result = sqlx::query(
             "INSERT INTO memories (
                 id, workspace_id, project_id, memory_type, title, content,
+                content_encrypted, content_kek_version, content_wrapped_key,
                 subject_key, predicate, lifecycle_status, verification_status,
                 authority, confidence, valid_from, valid_until, source_event_id,
                 supersedes_id, metadata, created_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                $12::float8::numeric, $13, $14, $15, $16, $17::jsonb, $18
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                $13, $14, $15::float8::numeric, $16, $17, $18, $19,
+                $20::jsonb, $21
             )",
         )
         .bind(memory.id)
@@ -2153,7 +2237,10 @@ impl AdminStore for PostgresStore {
         .bind(memory.project_id)
         .bind(&memory.memory_type)
         .bind(&memory.title)
-        .bind(&memory.content)
+        .bind(stored_content)
+        .bind(&content_enc)
+        .bind(&content_ver)
+        .bind(&content_wk)
         .bind(&memory.subject_key)
         .bind(&memory.predicate)
         .bind(memory.lifecycle_status.as_str())
@@ -2199,6 +2286,7 @@ impl AdminStore for PostgresStore {
                     }),
                     None,
                     true,
+                    &self.encryption,
                 )
                 .await?;
                 sqlx::query("UPDATE memories SET source_event_id = $2 WHERE id = $1")
@@ -2206,8 +2294,15 @@ impl AdminStore for PostgresStore {
                     .bind(event_id)
                     .execute(&mut *tx)
                     .await?;
-                record_memory_version(&mut tx, memory.id, &memory.content, "admin_api", "create")
-                    .await?;
+                record_memory_version(
+                    &mut tx,
+                    memory.id,
+                    &memory.content,
+                    "admin_api",
+                    "create",
+                    &self.encryption,
+                )
+                .await?;
                 record_audit(
                     &mut tx,
                     memory.workspace_id,
@@ -2222,8 +2317,12 @@ impl AdminStore for PostgresStore {
                 .await?;
                 tx.commit().await?;
                 // #20: persist the embedding for the pgvector semantic path
-                // (no-op when pgvector is unavailable).
-                crate::postgres::embed_and_store_memory(&self.pool, &memory).await;
+                // (no-op when pgvector is unavailable). When encryption is
+                // active, content must remain opaque to indexing/retrieval, so
+                // skip embedding generation entirely.
+                if self.encryption.is_none() {
+                    crate::postgres::embed_and_store_memory(&self.pool, &memory).await;
+                }
                 let mut memory = memory;
                 memory.source_event_id = Some(event_id);
                 Ok(memory)
@@ -2254,7 +2353,9 @@ impl AdminStore for PostgresStore {
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        row.as_ref().map(memory_from_row).transpose()
+        row.as_ref()
+            .map(|r| memory_from_row(&self.encryption, r))
+            .transpose()
     }
 
     async fn list_memories(&self, principal: &Principal) -> StoreResult<Vec<Memory>> {
@@ -2265,7 +2366,9 @@ impl AdminStore for PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter().map(memory_from_row).collect()
+        rows.iter()
+            .map(|r| memory_from_row(&self.encryption, r))
+            .collect()
     }
 
     async fn list_memories_in_workspace(
@@ -2281,7 +2384,9 @@ impl AdminStore for PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter().map(memory_from_row).collect()
+        rows.iter()
+            .map(|r| memory_from_row(&self.encryption, r))
+            .collect()
     }
 
     async fn transition_memory(
@@ -2320,7 +2425,7 @@ impl AdminStore for PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("memory"))?;
-        let mut memory = memory_from_row(&row)?;
+        let mut memory = memory_from_row(&self.encryption, &row)?;
         let outcome = match transition {
             MemoryTransition::Accept => memory.accept(),
             MemoryTransition::Verify(verified) => memory.verify(verified),
@@ -2370,9 +2475,18 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
-        record_memory_version(&mut tx, memory.id, &memory.content, "admin_api", action).await?;
+        record_memory_version(
+            &mut tx,
+            memory.id,
+            &memory.content,
+            "admin_api",
+            action,
+            &self.encryption,
+        )
+        .await?;
         record_audit(
             &mut tx,
             memory.workspace_id,
@@ -2461,7 +2575,7 @@ impl AdminStore for PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("memory"))?;
-        let mut target = memory_from_row(&target_row)?;
+        let mut target = memory_from_row(&self.encryption, &target_row)?;
         let winner_row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 FOR UPDATE"
         )))
@@ -2469,7 +2583,7 @@ impl AdminStore for PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("memory"))?;
-        let winner = memory_from_row(&winner_row)?;
+        let winner = memory_from_row(&self.encryption, &winner_row)?;
         if target.workspace_id != winner.workspace_id {
             return Err(StoreError::InvalidTransition(
                 "superseded_by must be in the same workspace",
@@ -2538,6 +2652,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -2578,7 +2693,7 @@ impl AdminStore for PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("memory"))?;
-        let mut memory = memory_from_row(&row)?;
+        let mut memory = memory_from_row(&self.encryption, &row)?;
         match memory.lifecycle_status {
             MemoryLifecycleState::Active | MemoryLifecycleState::Contested => {}
             _ => {
@@ -2615,6 +2730,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -2697,7 +2813,7 @@ impl AdminStore for PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("memory"))?;
-        let mut memory = memory_from_row(&row)?;
+        let mut memory = memory_from_row(&self.encryption, &row)?;
         match memory.lifecycle_status {
             MemoryLifecycleState::Active | MemoryLifecycleState::Verified => {}
             _ => {
@@ -2772,6 +2888,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -2867,6 +2984,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -3059,7 +3177,7 @@ impl AdminStore for PostgresStore {
             tx.commit().await?;
             return Ok(false);
         };
-        let memory = memory_from_row(&row)?;
+        let memory = memory_from_row(&self.encryption, &row)?;
         // Clear pointers from memories that this memory supersedes.
         sqlx::query("UPDATE memories SET supersedes_id = NULL WHERE supersedes_id = $1")
             .bind(id)
@@ -3118,6 +3236,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         record_audit(
@@ -3204,7 +3323,8 @@ impl AdminStore for PostgresStore {
                 relation_type,
                 confidence,
             )) => {
-                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "workspace_id": workspace_id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type, "confidence": confidence}), None, true).await?;
+                let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "workspace_id": workspace_id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type, "confidence": confidence}), None, true,
+            &self.encryption).await?;
                 record_audit(
                     &mut tx,
                     workspace_id,
@@ -3441,7 +3561,7 @@ impl AdminStore for PostgresStore {
         .bind(target_id)
         .fetch_one(&mut *tx)
         .await?;
-        let memory = memory_from_row(&row)?;
+        let memory = memory_from_row(&self.encryption, &row)?;
         let (event_id, _inserted) = record_memory_event(
             &mut tx,
             memory.workspace_id,
@@ -3453,6 +3573,7 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"source_memory_id": source_id.to_string().to_string(), "target_memory_id": target_id.to_string().to_string()}),
             None,
             true,
+            &self.encryption
         )
         .await?;
         record_audit(
@@ -3629,6 +3750,7 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"source_workspace_id": source_id.to_string(), "target_workspace_id": target_id.to_string()}),
             None,
             true,
+            &self.encryption
         )
         .await?;
         record_audit(
@@ -3714,6 +3836,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption
         )
         .await?;
         record_audit(
@@ -3778,18 +3901,31 @@ impl AdminStore for PostgresStore {
         id: Uuid,
     ) -> StoreResult<Option<crate::store::MemoryEventRecord>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let row = sqlx::query_as::<_, (Uuid, Uuid, String)>(
-            "SELECT id, workspace_id, payload::text FROM memory_events WHERE id = $1",
+        let row = sqlx::query_as::<_, (Uuid, Uuid, Option<serde_json::Value>, Option<String>, Option<String>, Option<String>)>(
+            "SELECT id, workspace_id, payload, payload_encrypted, payload_kek_version, payload_wrapped_key FROM memory_events WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(row.map(|r| crate::store::MemoryEventRecord {
-            id: r.0,
-            workspace_id: r.1,
-            payload: serde_json::from_str(&r.2).unwrap_or_else(|_| serde_json::json!({})),
-        }))
+        match row {
+            Some(r) => {
+                let payload = decrypt_payload(
+                    &self.encryption,
+                    r.2,
+                    r.3.as_deref(),
+                    r.4.as_deref(),
+                    r.5.as_deref(),
+                )?
+                .unwrap_or_else(|| serde_json::json!({}));
+                Ok(Some(crate::store::MemoryEventRecord {
+                    id: r.0,
+                    workspace_id: r.1,
+                    payload,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn insert_verification_run(
@@ -3908,6 +4044,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         let _ = se_event_id;
@@ -3961,6 +4098,7 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
+            &self.encryption,
         )
         .await?;
         let _ = se_event_id;
@@ -4055,6 +4193,7 @@ impl AdminStore for PostgresStore {
                 }),
                 None,
                 true,
+                &self.encryption,
             )
             .await?;
             let _ = cp_event_id;
@@ -4103,8 +4242,8 @@ impl AdminStore for PostgresStore {
         limit: i64,
     ) -> StoreResult<Vec<crate::store::SyncOutboxRow>> {
         let mut tx = begin_tenant_tx(&self.pool, principal).await?;
-        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, Option<String>, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
-            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, e.source_type, e.source_ref, so.sync_status, so.attempts::bigint, so.created_at, e.payload, so.locked_at
+        let rows = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, Option<String>, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>, Option<String>, Option<String>, Option<String>)>(
+            "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, e.source_type, e.source_ref, so.sync_status, so.attempts::bigint, so.created_at, e.payload, so.locked_at, e.payload_encrypted, e.payload_kek_version, e.payload_wrapped_key
              FROM sync_outbox so
              JOIN memory_events e ON e.id = so.event_id
              WHERE so.workspace_id = $1
@@ -4118,8 +4257,7 @@ impl AdminStore for PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(
                 |(
                     id,
@@ -4134,8 +4272,18 @@ impl AdminStore for PostgresStore {
                     created_at,
                     payload,
                     locked_at,
+                    payload_enc,
+                    payload_ver,
+                    payload_wk,
                 )| {
-                    crate::store::SyncOutboxRow {
+                    let payload = decrypt_payload(
+                        &self.encryption,
+                        payload,
+                        payload_enc.as_deref(),
+                        payload_ver.as_deref(),
+                        payload_wk.as_deref(),
+                    )?;
+                    Ok(crate::store::SyncOutboxRow {
                         id,
                         event_id,
                         workspace_id: ws,
@@ -4148,10 +4296,10 @@ impl AdminStore for PostgresStore {
                         created_at,
                         payload,
                         locked_at,
-                    }
+                    })
                 },
             )
-            .collect())
+            .collect()
     }
 
     async fn ack_sync(
@@ -4273,11 +4421,27 @@ impl AdminStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
-        let rows = if claimed_ids.is_empty() {
+        let rows: Vec<(
+            Uuid,
+            Uuid,
+            Uuid,
+            i64,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            DateTime<Utc>,
+            Option<serde_json::Value>,
+            Option<DateTime<Utc>>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = if claimed_ids.is_empty() {
             Vec::new()
         } else {
-            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String, String, Option<String>, String, i64, DateTime<Utc>, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
-                "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, e.source_type, e.source_ref, so.sync_status, so.attempts::bigint, so.created_at, e.payload, so.locked_at
+            sqlx::query_as(
+                "SELECT so.id, so.event_id, so.workspace_id, so.sequence_number, e.event_type, e.source_type, e.source_ref, so.sync_status, so.attempts::bigint, so.created_at, e.payload, so.locked_at, e.payload_encrypted, e.payload_kek_version, e.payload_wrapped_key
                  FROM sync_outbox so
                  JOIN memory_events e ON e.id = so.event_id
                  WHERE so.id = ANY($1)
@@ -4286,10 +4450,35 @@ impl AdminStore for PostgresStore {
             .bind(&claimed_ids)
             .fetch_all(&mut *tx)
             .await?
-            .into_iter()
+        };
+        tx.commit().await?;
+        rows.into_iter()
             .map(
-                |(id, event_id, ws, seq, event_type, source_type, source_ref, sync_status, attempts, created_at, payload, locked_at)| {
-                    crate::store::SyncOutboxRow {
+                |(
+                    id,
+                    event_id,
+                    ws,
+                    seq,
+                    event_type,
+                    source_type,
+                    source_ref,
+                    sync_status,
+                    attempts,
+                    created_at,
+                    payload,
+                    locked_at,
+                    payload_enc,
+                    payload_ver,
+                    payload_wk,
+                )| {
+                    let payload = decrypt_payload(
+                        &self.encryption,
+                        payload,
+                        payload_enc.as_deref(),
+                        payload_ver.as_deref(),
+                        payload_wk.as_deref(),
+                    )?;
+                    Ok(crate::store::SyncOutboxRow {
                         id,
                         event_id,
                         workspace_id: ws,
@@ -4302,13 +4491,10 @@ impl AdminStore for PostgresStore {
                         created_at,
                         payload,
                         locked_at,
-                    }
+                    })
                 },
             )
             .collect()
-        };
-        tx.commit().await?;
-        Ok(rows)
     }
 
     async fn complete_sync_outbox(
@@ -4443,6 +4629,7 @@ impl AdminStore for PostgresStore {
                 event.payload.clone(),
                 Some(event.event_id),
                 false,
+                &self.encryption,
             )
             .await?;
             if inserted {
@@ -4455,6 +4642,7 @@ impl AdminStore for PostgresStore {
                     event_id,
                     &event.event_type,
                     &event.payload,
+                    &self.encryption,
                 )
                 .await;
             } else {
@@ -4494,7 +4682,8 @@ impl AdminStore for PostgresStore {
         // mean replay after partial/corrupt projection state converges to
         // the same result as live delivery.
         let rows = sqlx::query(
-            "SELECT id, event_type, payload FROM memory_events \
+            "SELECT id, event_type, payload, payload_encrypted, payload_kek_version, payload_wrapped_key \
+             FROM memory_events \
              WHERE workspace_id = $1 \
              ORDER BY recorded_at, id",
         )
@@ -4506,9 +4695,26 @@ impl AdminStore for PostgresStore {
             let event_id: Uuid = row.try_get("id")?;
             let event_type: String = row.try_get("event_type")?;
             let payload: serde_json::Value = row.try_get("payload")?;
-            let _ =
-                project_replicated_event(&mut tx, workspace_id, event_id, &event_type, &payload)
-                    .await?;
+            let payload_enc: Option<String> = row.try_get("payload_encrypted")?;
+            let payload_ver: Option<String> = row.try_get("payload_kek_version")?;
+            let payload_wk: Option<String> = row.try_get("payload_wrapped_key")?;
+            let payload = decrypt_payload(
+                &self.encryption,
+                Some(payload),
+                payload_enc.as_deref(),
+                payload_ver.as_deref(),
+                payload_wk.as_deref(),
+            )?
+            .unwrap_or_else(|| serde_json::json!({}));
+            let _ = project_replicated_event(
+                &mut tx,
+                workspace_id,
+                event_id,
+                &event_type,
+                &payload,
+                &self.encryption,
+            )
+            .await?;
         }
 
         tx.commit().await?;
@@ -4525,6 +4731,7 @@ fn parse_relation_type(text: &str) -> StoreResult<RelationType> {
 /// Columns selected when reading a memory; `confidence` and `metadata` are
 /// cast to types the domain model holds.
 const MEMORY_COLUMNS: &str = "id, workspace_id, project_id, memory_type, title, content, \
+     content_encrypted, content_kek_version, content_wrapped_key, \
      subject_key, predicate, lifecycle_status, verification_status, authority, \
      confidence::float8 AS confidence, valid_from, valid_until, source_event_id, \
      supersedes_id, metadata::text AS metadata, created_at";
@@ -4559,17 +4766,160 @@ fn memory_fk_violation(constraint: Option<&str>, memory: &Memory) -> StoreError 
     }
 }
 
+/// Base64-encode bytes (standard engine).
+fn b64_encode(b: &[u8]) -> String {
+    use base64::{engine::general_purpose, Engine as _};
+    general_purpose::STANDARD.encode(b)
+}
+
+/// Base64-decode a string (standard engine), returning a store error on bad input.
+fn b64_decode(s: &str) -> StoreResult<Vec<u8>> {
+    use base64::{engine::general_purpose, Engine as _};
+    general_purpose::STANDARD
+        .decode(s)
+        .map_err(|e| StoreError::Database(format!("invalid base64 encryption envelope: {e}")))
+}
+
+/// Encrypt `plaintext` under the KEK provider, returning
+/// `(encrypted_b64, kek_version, wrapped_key_b64)`. Returns `Ok(None)` when
+/// encryption is disabled.
+fn encrypt_text(
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    plaintext: &str,
+) -> StoreResult<Option<(String, String, String)>> {
+    let provider = match enc {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let env = crate::encryption::Envelope::new(provider.clone());
+    let packet = env
+        .encrypt(plaintext.as_bytes())
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    // Store the 12-byte nonce as a prefix of the ciphertext blob.
+    let mut blob = packet.nonce.clone();
+    blob.extend_from_slice(&packet.ciphertext);
+    Ok(Some((
+        b64_encode(&blob),
+        packet.kek_version,
+        b64_encode(&packet.wrapped_dek),
+    )))
+}
+
+/// Decrypt an encrypted envelope. When an encrypted column is populated the
+/// envelope must decrypt; missing keys or tampering surface as errors rather
+/// than silently returning placeholder plaintext.
+fn decrypt_encrypted(
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    encrypted: &str,
+    version: Option<&str>,
+    wrapped: &str,
+) -> StoreResult<Vec<u8>> {
+    let provider = enc.as_ref().ok_or_else(|| {
+        StoreError::Database(
+            "encrypted field present but no KEK provider is configured".to_string(),
+        )
+    })?;
+    let version = version.filter(|v| !v.is_empty()).ok_or_else(|| {
+        StoreError::Database("encrypted envelope is missing its KEK version".into())
+    })?;
+    let bytes = b64_decode(encrypted)?;
+    if bytes.len() < 12 {
+        return Err(StoreError::Database(
+            "encrypted envelope too short to contain nonce".to_string(),
+        ));
+    }
+    let (nonce, ct) = bytes.split_at(12);
+    let wrapped_dek = b64_decode(wrapped)?;
+    let packet = crate::encryption::EnvelopePacket {
+        ciphertext: ct.to_vec(),
+        nonce: nonce.to_vec(),
+        kek_version: version.to_string(),
+        wrapped_dek,
+    };
+    crate::encryption::Envelope::new(provider.clone())
+        .decrypt(&packet)
+        .map_err(|e| StoreError::Database(format!("failed to decrypt field: {e}")))
+}
+
+/// Decrypt an optional encrypted text field, falling back to `fallback` only
+/// when no encrypted envelope is present.
+fn decrypt_text(
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    fallback: &str,
+    encrypted: Option<&str>,
+    version: Option<&str>,
+    wrapped: Option<&str>,
+) -> StoreResult<String> {
+    match (
+        encrypted.filter(|s| !s.is_empty()),
+        wrapped.filter(|s| !s.is_empty()),
+    ) {
+        (Some(ct), Some(wk)) => {
+            let pt = decrypt_encrypted(enc, ct, version, wk)?;
+            String::from_utf8(pt)
+                .map_err(|e| StoreError::Database(format!("decrypted field is not UTF-8: {e}")))
+        }
+        (None, None) => Ok(fallback.to_string()),
+        _ => Err(StoreError::Database(
+            "incomplete encrypted envelope: ciphertext and wrapped key must both be present"
+                .to_string(),
+        )),
+    }
+}
+
+/// Decrypt an event row's JSON payload: uses the encrypted envelope when
+/// present, otherwise returns the plaintext JSONB value.
+fn decrypt_payload(
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    plaintext: Option<serde_json::Value>,
+    encrypted: Option<&str>,
+    version: Option<&str>,
+    wrapped: Option<&str>,
+) -> StoreResult<Option<serde_json::Value>> {
+    match (
+        encrypted.filter(|s| !s.is_empty()),
+        wrapped.filter(|s| !s.is_empty()),
+    ) {
+        (Some(ct), Some(wk)) => {
+            let pt = decrypt_encrypted(enc, ct, version, wk)?;
+            let value = serde_json::from_slice(&pt).map_err(|e| {
+                StoreError::Database(format!("decrypted event payload is not valid JSON: {e}"))
+            })?;
+            Ok(Some(value))
+        }
+        (None, None) => Ok(plaintext),
+        _ => Err(StoreError::Database(
+            "incomplete encrypted envelope: ciphertext and wrapped key must both be present"
+                .to_string(),
+        )),
+    }
+}
+
 /// Rebuilds a domain [`Memory`] from a `memories` row.
-fn memory_from_row(row: &PgRow) -> StoreResult<Memory> {
+fn memory_from_row(
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    row: &PgRow,
+) -> StoreResult<Memory> {
     let lifecycle_status: String = row.try_get("lifecycle_status")?;
     let verification_status: String = row.try_get("verification_status")?;
+    let content_plain: String = row.try_get("content")?;
+    let content_enc: Option<String> = row.try_get("content_encrypted").ok();
+    let content_ver: Option<String> = row.try_get("content_kek_version").ok();
+    let content_wk: Option<String> = row.try_get("content_wrapped_key").ok();
+    let content = decrypt_text(
+        enc,
+        &content_plain,
+        content_enc.as_deref(),
+        content_ver.as_deref(),
+        content_wk.as_deref(),
+    )?;
     Ok(Memory {
         id: row.try_get("id")?,
         workspace_id: row.try_get("workspace_id")?,
         project_id: row.try_get("project_id")?,
         memory_type: row.try_get("memory_type")?,
         title: row.try_get("title")?,
-        content: row.try_get("content")?,
+        content,
         subject_key: row.try_get("subject_key")?,
         predicate: row.try_get("predicate")?,
         lifecycle_status: MemoryLifecycleState::parse(&lifecycle_status).ok_or_else(|| {
@@ -4611,7 +4961,7 @@ mod tests {
         Principal::wildcard_principal()
     }
 
-    async fn test_store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
+    async fn test_db_url() -> Option<(String, tokio::sync::MutexGuard<'static, ()>)> {
         let guard = DB_LOCK.lock().await;
         // Prefer an explicit test DB URL to avoid accidental writes to shared/dev DBs.
         let url = match std::env::var("CONTINUUM_TEST_DATABASE_URL") {
@@ -4632,8 +4982,339 @@ mod tests {
                 url
             }
         };
-        let store = PostgresStore::connect(&url).await.expect("connect");
+        Some((url, guard))
+    }
+
+    async fn test_store() -> Option<(PostgresStore, tokio::sync::MutexGuard<'static, ()>)> {
+        let (url, guard) = test_db_url().await?;
+        let store = PostgresStore::connect(&url, None).await.expect("connect");
         Some((store, guard))
+    }
+
+    fn test_kek_provider() -> std::sync::Arc<dyn crate::encryption::KekProvider> {
+        std::sync::Arc::new(crate::encryption::MemoryKekProvider::new_for_test(
+            "test-key",
+            "v1",
+            &[0x42u8; 32],
+        ))
+    }
+
+    #[test]
+    fn encryption_helpers_round_trip_and_fail_closed() {
+        let enc: Option<std::sync::Arc<dyn crate::encryption::KekProvider>> =
+            Some(test_kek_provider());
+        let (ct, ver, wk) = encrypt_text(&enc, "secret memory").unwrap().unwrap();
+        assert_ne!(ct, "secret memory");
+        assert_eq!(ver, "v1");
+        assert_eq!(
+            decrypt_text(&enc, "", Some(&ct), Some(&ver), Some(&wk)).unwrap(),
+            "secret memory"
+        );
+        // Missing provider fails closed rather than returning placeholder data.
+        assert!(decrypt_text(&None, "", Some(&ct), Some(&ver), Some(&wk)).is_err());
+        // Partial envelopes and missing KV version fail closed.
+        assert!(decrypt_text(&enc, "", Some(&ct), Some(&ver), None).is_err());
+        assert!(decrypt_text(&enc, "", None, Some(&ver), Some(&wk)).is_err());
+        assert!(decrypt_text(&enc, "placeholder", Some(&ct), None, Some(&wk)).is_err());
+        // Tampered ciphertext fails.
+        let mut tampered = ct.clone();
+        tampered.push('A');
+        assert!(decrypt_text(&enc, "", Some(&tampered), Some(&ver), Some(&wk)).is_err());
+        // Plaintext rows without an envelope stay readable.
+        assert_eq!(
+            decrypt_text(&enc, "plain", None, None, None).unwrap(),
+            "plain"
+        );
+        // JSON payload round-trip.
+        let payload = serde_json::json!({"content":"secret","n":1}).to_string();
+        let (ct, ver, wk) = encrypt_text(&enc, &payload).unwrap().unwrap();
+        let decoded = decrypt_payload(
+            &enc,
+            Some(serde_json::json!({})),
+            Some(&ct),
+            Some(&ver),
+            Some(&wk),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(decoded["content"], "secret");
+        // Partial event envelopes also fail closed.
+        assert!(decrypt_payload(
+            &enc,
+            Some(serde_json::json!({})),
+            Some(&ct),
+            Some(&ver),
+            None,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn postgres_encryption_round_trip_and_ciphertext_at_rest() {
+        let Some((base_url, _guard)) = test_db_url().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        // Run in a scratch database so encrypted fixtures never leak into the
+        // shared test database (and tests without a KEK never see them).
+        let (scratch, url) = create_scratch_db(&base_url, "enc").await;
+        load_schema(&scratch, &url).await;
+        apply_migrations(&scratch, &url, migration_files().len()).await;
+        scratch.close().await;
+
+        let store = PostgresStore::connect(&url, Some(test_kek_provider()))
+            .await
+            .expect("connect encrypted");
+        let principal = wildcard_principal();
+        let ws = store
+            .insert_workspace(
+                &principal,
+                WorkspaceRow {
+                    id: Uuid::now_v7(),
+                    name: format!("enc-ws-{}", Uuid::new_v4()),
+                    organization_id: None,
+                    scope: "personal".into(),
+                    created_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let secret = format!("super-secret-{}", Uuid::new_v4());
+        let mut memory = a_memory(ws.id);
+        memory.content = secret.clone();
+        let inserted = store.insert_memory(&principal, memory).await.unwrap();
+        assert_eq!(inserted.content, secret);
+
+        // Encrypted content is not indexed: a different body under the same
+        // workspace/type/title must not collide on the empty placeholder.
+        let mut same_key = a_memory(ws.id);
+        same_key.memory_type = inserted.memory_type.clone();
+        same_key.title = inserted.title.clone();
+        same_key.content = format!("different-secret-{}", Uuid::new_v4());
+        let second = store
+            .insert_memory(&principal, same_key)
+            .await
+            .expect("distinct encrypted contents must not collide");
+        assert_ne!(second.id, inserted.id);
+
+        let fetched = store
+            .get_memory(&principal, inserted.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.content, secret);
+        let listed = store
+            .list_memories_in_workspace(&principal, ws.id)
+            .await
+            .unwrap();
+        assert!(listed
+            .iter()
+            .any(|m| m.id == inserted.id && m.content == secret));
+
+        // Raw storage must not contain plaintext for sensitive fields.
+        use sqlx::Acquire as _;
+        let mut conn = store.pool.acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (raw_content, raw_enc, raw_wk): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT content, content_encrypted, content_wrapped_key FROM memories WHERE id=$1",
+            )
+            .bind(inserted.id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(raw_content, "");
+        assert!(raw_enc.is_some() && raw_wk.is_some());
+
+        let (raw_payload, payload_enc): (String, Option<String>) = sqlx::query_as(
+            "SELECT payload::text, payload_encrypted FROM memory_events WHERE event_type='memory.created' AND source_ref=$1",
+        )
+        .bind(inserted.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(!raw_payload.contains(&secret));
+        assert!(payload_enc.is_some());
+
+        let raw_version_content: String = sqlx::query_scalar(
+            "SELECT content FROM memory_versions WHERE memory_id=$1 ORDER BY version DESC LIMIT 1",
+        )
+        .bind(inserted.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(raw_version_content, "");
+        tx.rollback().await.unwrap();
+
+        // Event payload decrypts through the API.
+        let event_id = inserted.source_event_id.expect("source event id");
+        let event = store
+            .get_memory_event(&principal, event_id)
+            .await
+            .unwrap()
+            .expect("event");
+        assert_eq!(event.payload["content"], secret);
+
+        // Sync outbox payload decrypts too.
+        let outbox = store
+            .list_sync_outbox(&principal, ws.id, None, 100)
+            .await
+            .unwrap();
+        let row = outbox
+            .iter()
+            .find(|r| r.event_type == "memory.created")
+            .expect("created outbox");
+        assert_eq!(row.payload.as_ref().unwrap()["content"], secret);
+
+        // Replay decrypts encrypted event payloads before projection.
+        store
+            .replay_workspace_events(&principal, ws.id)
+            .await
+            .expect("replay encrypted workspace");
+
+        // Rotation: keep v1 in the keyring, make v2 active. Existing rows
+        // remain decryptable and new rows are written under v2 without
+        // re-encrypting old ciphertext.
+        let rotated_provider: std::sync::Arc<dyn crate::encryption::KekProvider> =
+            std::sync::Arc::new(
+                crate::encryption::FileKekProvider::from_keys(
+                    "test-key",
+                    "v2",
+                    std::collections::HashMap::from([
+                        ("v1".to_string(), vec![0x42u8; 32]),
+                        ("v2".to_string(), vec![0x43u8; 32]),
+                    ]),
+                )
+                .expect("rotated keyring"),
+            );
+        let rotated = PostgresStore::connect(&url, Some(rotated_provider))
+            .await
+            .expect("connect rotated");
+        let old_fetched = rotated
+            .get_memory(&principal, inserted.id)
+            .await
+            .unwrap()
+            .expect("old memory after rotation");
+        assert_eq!(old_fetched.content, secret);
+
+        let new_secret = format!("rotated-secret-{}", Uuid::new_v4());
+        let mut new_memory = a_memory(ws.id);
+        new_memory.content = new_secret.clone();
+        let new_inserted = rotated.insert_memory(&principal, new_memory).await.unwrap();
+        assert_eq!(new_inserted.content, new_secret);
+        let new_fetched = rotated
+            .get_memory(&principal, new_inserted.id)
+            .await
+            .unwrap()
+            .expect("new memory");
+        assert_eq!(new_fetched.content, new_secret);
+
+        let mut conn = rotated.pool.acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let old_version: Option<String> =
+            sqlx::query_scalar("SELECT content_kek_version FROM memories WHERE id = $1")
+                .bind(inserted.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let new_version: Option<String> =
+            sqlx::query_scalar("SELECT content_kek_version FROM memories WHERE id = $1")
+                .bind(new_inserted.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(old_version.as_deref(), Some("v1"));
+        assert_eq!(new_version.as_deref(), Some("v2"));
+        tx.rollback().await.unwrap();
+
+        // Replicated events are encrypted on receipt and projected with the
+        // same envelope (never plaintext at rest).
+        let ingested_id = Uuid::now_v7();
+        let ingested_secret = format!("ingested-secret-{}", Uuid::new_v4());
+        let ingest_event = crate::store::SyncIngestEvent {
+            event_id: Uuid::now_v7(),
+            event_type: "memory.created".to_string(),
+            source_type: "admin_api".to_string(),
+            source_ref: Some(ingested_id.to_string()),
+            payload: serde_json::json!({
+                "memory_id": ingested_id.to_string(),
+                "workspace_id": ws.id.to_string(),
+                "memory_type": "fact",
+                "title": format!("ingested-{ingested_id}"),
+                "content": ingested_secret,
+                "lifecycle_status": "active",
+                "verification_status": "verified",
+                "authority": "admin_api",
+                "created_at": Utc::now().to_rfc3339(),
+            }),
+        };
+        let response = rotated
+            .ingest_events(&principal, ws.id, std::slice::from_ref(&ingest_event))
+            .await
+            .unwrap();
+        assert_eq!(response.accepted, 1);
+        let ingested = rotated
+            .get_memory(&principal, ingested_id)
+            .await
+            .unwrap()
+            .expect("ingested memory projected");
+        assert_eq!(ingested.content, ingested_secret);
+
+        let mut conn = rotated.pool.acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.all_workspaces','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('app.all_orgs','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (raw_content, raw_enc, raw_ver): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT content, content_encrypted, content_kek_version FROM memories WHERE id = $1",
+            )
+            .bind(ingested_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(raw_content, "");
+        assert!(raw_enc.is_some());
+        assert_eq!(raw_ver.as_deref(), Some("v2"));
+        tx.rollback().await.unwrap();
+
+        // A provider missing the retired version cannot read old ciphertext.
+        let only_v2: std::sync::Arc<dyn crate::encryption::KekProvider> = std::sync::Arc::new(
+            crate::encryption::FileKekProvider::from_keys(
+                "test-key",
+                "v2",
+                std::collections::HashMap::from([("v2".to_string(), vec![0x43u8; 32])]),
+            )
+            .unwrap(),
+        );
+        let missing_v1 = PostgresStore::connect(&url, Some(only_v2))
+            .await
+            .expect("connect missing-v1");
+        assert!(missing_v1
+            .get_memory(&principal, inserted.id)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -7294,10 +7975,12 @@ mod tests {
                 .replace("://continuum:", "://continuum_app:")
                 .replace(":continuum@", ":continuum_app@")
         });
-        let admin = PostgresStore::connect(&admin_url)
+        let admin = PostgresStore::connect(&admin_url, None)
             .await
             .expect("connect admin");
-        let app = PostgresStore::connect(&app_url).await.expect("connect app");
+        let app = PostgresStore::connect(&app_url, None)
+            .await
+            .expect("connect app");
         Some((admin, app, guard))
     }
 
@@ -8107,6 +8790,7 @@ mod tests {
             serde_json::json!({"probe": 1}),
             Some(eid),
             false,
+            &None,
         )
         .await
         .unwrap();
@@ -8124,6 +8808,7 @@ mod tests {
             serde_json::json!({"probe": 1}),
             Some(eid),
             false,
+            &None,
         )
         .await
         .unwrap();
@@ -8153,6 +8838,7 @@ mod tests {
             serde_json::json!({"probe": 2}),
             None,
             true,
+            &None,
         )
         .await
         .unwrap();
@@ -8819,11 +9505,11 @@ mod tests {
         let (pool_a, url_a) = create_scratch_db(&base, "zz1").await;
         build_prior(&pool_a, &url_a).await;
         apply_migrations(&pool_a, &url_a, migration_files().len()).await;
-        let store_a = PostgresStore::connect(&url_a).await.expect("store A");
+        let store_a = PostgresStore::connect(&url_a, None).await.expect("store A");
         let (pool_b, url_b) = create_scratch_db(&base, "zz2").await;
         build_prior(&pool_b, &url_b).await;
         apply_migrations(&pool_b, &url_b, migration_files().len()).await;
-        let store_b = PostgresStore::connect(&url_b).await.expect("store B");
+        let store_b = PostgresStore::connect(&url_b, None).await.expect("store B");
 
         let org_id = OrganizationId::now_v7();
         let ws_id = WorkspaceId::now_v7();
@@ -8934,11 +9620,11 @@ mod tests {
         let (pool_a, url_a) = create_scratch_db(&base, "zz3").await;
         build_prior(&pool_a, &url_a).await;
         apply_migrations(&pool_a, &url_a, migration_files().len()).await;
-        let store_a = PostgresStore::connect(&url_a).await.expect("store A");
+        let store_a = PostgresStore::connect(&url_a, None).await.expect("store A");
         let (pool_c, url_c) = create_scratch_db(&base, "zz4").await;
         build_prior(&pool_c, &url_c).await;
         apply_migrations(&pool_c, &url_c, migration_files().len()).await;
-        let store_c = PostgresStore::connect(&url_c).await.expect("store C");
+        let store_c = PostgresStore::connect(&url_c, None).await.expect("store C");
 
         let org_id = OrganizationId::now_v7();
         let ws_id = WorkspaceId::now_v7();
@@ -8983,7 +9669,9 @@ mod tests {
         );
 
         // Replay in order applies the deferred transition.
-        let applied = replay_workspace(&pool_c, &principal, ws_id).await.unwrap();
+        let applied = replay_workspace(&pool_c, &principal, ws_id, &store_c.encryption)
+            .await
+            .unwrap();
         assert!(applied >= 1, "replay applied at least one deferred event");
         let after = store_c.get_memory(&principal, m.id).await.unwrap().unwrap();
         assert_eq!(
@@ -8993,7 +9681,9 @@ mod tests {
         );
 
         // Replay is idempotent: a second run applies nothing new that changes state.
-        let applied2 = replay_workspace(&pool_c, &principal, ws_id).await.unwrap();
+        let applied2 = replay_workspace(&pool_c, &principal, ws_id, &store_c.encryption)
+            .await
+            .unwrap();
         assert_eq!(
             store_c
                 .get_memory(&principal, m.id)

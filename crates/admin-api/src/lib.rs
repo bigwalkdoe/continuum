@@ -31,6 +31,7 @@ use sha2::Digest;
 use uuid::Uuid;
 
 pub mod auth;
+pub mod encryption;
 pub mod postgres;
 pub mod store;
 
