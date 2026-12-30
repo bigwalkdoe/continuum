@@ -236,7 +236,7 @@ impl KekProvider for MemoryKekProvider {
 }
 
 /// Encrypt a 32-byte DEK under the KEK using AES-256-GCM.
-fn wrap_dek(kek: &[u8], dek: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn wrap_dek(kek: &[u8], dek: &[u8]) -> Result<Vec<u8>> {
     let cipher =
         aes_gcm::Aes256Gcm::new_from_slice(kek).map_err(|e| anyhow!("invalid KEK: {e}"))?;
     let nonce = new_nonce();
@@ -249,7 +249,7 @@ fn wrap_dek(kek: &[u8], dek: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Recover a DEK wrapped under the KEK.
-fn unwrap_dek(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unwrap_dek(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
     if wrapped.len() < 12 {
         return Err(anyhow!("wrapped DEK too short"));
     }
@@ -277,11 +277,45 @@ fn nonce_from_bytes(bytes: &[u8]) -> Result<AesNonce> {
     Ok(arr.into())
 }
 
-fn decode_key_b64(input: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_key_b64(input: &str) -> Result<Vec<u8>> {
     use base64::{engine::general_purpose, Engine as _};
     general_purpose::STANDARD
         .decode(input)
         .map_err(|e| anyhow!("invalid base64: {e}"))
+}
+
+/// Parse a KEK file's raw bytes into a versioned keyring keyed by `active_version`
+/// (or explicit versions from a JSON keyring). Used by the async re-wrap job's
+/// file provider so it reads the same formats as the sync provider.
+pub(crate) fn parse_keyring_bytes(
+    data: &[u8],
+    active_version: &str,
+) -> Result<HashMap<String, Vec<u8>>> {
+    // Raw 32-byte key material.
+    if data.len() == 32 {
+        let mut keys = HashMap::new();
+        keys.insert(active_version.to_string(), data.to_vec());
+        return Ok(keys);
+    }
+
+    let text = std::str::from_utf8(data).context("KEK file is not valid UTF-8")?;
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        let ring: KeyRingFile =
+            serde_json::from_str(trimmed).context("parsing JSON KEK keyring")?;
+        let mut keys = HashMap::new();
+        for (version, encoded) in ring.keys {
+            let key = decode_key_b64(encoded.trim())
+                .with_context(|| format!("decoding key version {version:?}"))?;
+            keys.insert(version, key);
+        }
+        return Ok(keys);
+    }
+
+    let key = decode_key_b64(trimmed).context("decoding base64 KEK file")?;
+    let mut keys = HashMap::new();
+    keys.insert(active_version.to_string(), key);
+    Ok(keys)
 }
 
 #[cfg(test)]

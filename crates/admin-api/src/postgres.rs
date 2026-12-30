@@ -415,6 +415,24 @@ impl PostgresStore {
         Ok(node_id)
     }
 
+    /// Re-wrap every encrypted row whose KEK version equals `from_version`
+    /// under the provider's active version, keeping data ciphertext unchanged.
+    ///
+    /// This is the offline re-wrap step of a KEK rotation: pass an async
+    /// provider that holds both the old version (to unwrap) and the new active
+    /// version (to wrap). Per-table transactions roll back on any failure so
+    /// the rotation is atomic per table. The old version may then be retired
+    /// once the report shows all rows moved to the new version.
+    pub async fn rewrap_kek_versions(
+        &self,
+        provider: std::sync::Arc<dyn crate::encryption::AsyncKekProvider>,
+        from_version: &str,
+    ) -> StoreResult<crate::encryption::RewrapReport> {
+        crate::encryption::rewrap_kek_versions(&self.pool, provider, from_version)
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
     /// List the version history of a memory, decrypting encrypted content when
     /// envelope encryption is enabled. Returns an empty list when the memory is
     /// not visible to the principal.
@@ -4434,27 +4452,15 @@ impl AdminStore for PostgresStore {
                     payload_ver,
                     payload_wk,
                 )| {
-                    // When envelope encryption is active on this node, ship the
-                    // opaque encrypted envelope instead of decrypting the
-                    // payload before transmission. The payload never travels
-                    // plaintext over the wire; it is decrypted by the receiver
-                    // only if it shares the sender's KEK material.
-                    let (payload, payload_enc, payload_ver, payload_wk) =
-                        if self.encryption.is_some()
-                            && payload_enc.is_some()
-                            && payload_wk.is_some()
-                        {
-                            (None, payload_enc, payload_ver, payload_wk)
-                        } else {
-                            let decrypted = decrypt_payload(
-                                &self.encryption,
-                                payload,
-                                payload_enc.as_deref(),
-                                payload_ver.as_deref(),
-                                payload_wk.as_deref(),
-                            )?;
-                            (decrypted, None, None, None)
-                        };
+                    // The list API always decrypts for the caller (read-back).
+                    // Encrypted-envelope shipping is handled by `claim_sync_outbox`.
+                    let payload = decrypt_payload(
+                        &self.encryption,
+                        payload,
+                        payload_enc.as_deref(),
+                        payload_ver.as_deref(),
+                        payload_wk.as_deref(),
+                    )?;
                     Ok(crate::store::SyncOutboxRow {
                         id,
                         event_id,
@@ -5531,6 +5537,108 @@ mod tests {
             .get_memory(&principal, inserted.id)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn postgres_rewrap_kek_versions_migrates_rows_to_new_version() {
+        let Some((_store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let url = std::env::var("CONTINUUM_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .expect("test database url");
+
+        // Stage 1: write rows under v1 (old) using a v1-only provider.
+        let v1_only: std::sync::Arc<dyn crate::encryption::KekProvider> = std::sync::Arc::new(
+            crate::encryption::FileKekProvider::from_keys(
+                "test-key",
+                "v1",
+                std::collections::HashMap::from([("v1".to_string(), vec![0x42u8; 32])]),
+            )
+            .expect("v1 provider"),
+        );
+        let old_store = PostgresStore::connect(&url, Some(v1_only))
+            .await
+            .expect("connect v1-only");
+        let principal = wildcard_principal();
+        let ws = a_workspace(&old_store, &principal).await;
+
+        let secret = format!("rewrap-secret-{}", Uuid::new_v4());
+        let mem = a_memory(ws.id);
+        let mut mem = mem;
+        mem.content = secret.clone();
+        let inserted = old_store.insert_memory(&principal, mem).await.unwrap();
+        {
+            let mut conn = old_store.pool.acquire().await.unwrap();
+            let old_version: String =
+                sqlx::query_scalar("SELECT content_kek_version FROM memories WHERE id = $1")
+                    .bind(inserted.id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            assert_eq!(old_version, "v1");
+        }
+
+        // Stage 2: rotate to v2 active (keyring still holds v1 + v2).
+        let rotated_sync: std::sync::Arc<dyn crate::encryption::KekProvider> = std::sync::Arc::new(
+            crate::encryption::FileKekProvider::from_keys(
+                "test-key",
+                "v2",
+                std::collections::HashMap::from([
+                    ("v1".to_string(), vec![0x42u8; 32]),
+                    ("v2".to_string(), vec![0x43u8; 32]),
+                ]),
+            )
+            .expect("rotated provider"),
+        );
+        let rotated_store = PostgresStore::connect(&url, Some(rotated_sync))
+            .await
+            .expect("connect rotated");
+
+        // Build the async re-wrap provider (v2 active, v1 retained to unwrap).
+        let async_provider = std::sync::Arc::new(
+            crate::encryption::file_keyring_async(
+                "test-key",
+                "v2",
+                std::collections::HashMap::from([
+                    ("v1".to_string(), vec![0x42u8; 32]),
+                    ("v2".to_string(), vec![0x43u8; 32]),
+                ]),
+            )
+            .expect("async file provider"),
+        );
+
+        // Re-wrap v1 rows under v2.
+        let report = rotated_store
+            .rewrap_kek_versions(async_provider, "v1")
+            .await
+            .unwrap();
+        assert_eq!(report.from_version, "v1");
+        assert_eq!(report.to_version, "v2");
+        assert!(
+            report.memories_rewrapped >= 1,
+            "memory should be re-wrapped"
+        );
+
+        // All rows are now v2 and still decrypt to the same content.
+        {
+            let mut conn = rotated_store.pool.acquire().await.unwrap();
+            let new_version: Option<String> =
+                sqlx::query_scalar("SELECT content_kek_version FROM memories WHERE id = $1")
+                    .bind(inserted.id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            assert_eq!(new_version.as_deref(), Some("v2"));
+        }
+
+        let fetched = rotated_store
+            .get_memory(&principal, inserted.id)
+            .await
+            .unwrap()
+            .expect("old memory readable after re-wrap");
+        assert_eq!(fetched.content, secret);
     }
 
     #[tokio::test]
