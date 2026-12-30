@@ -175,7 +175,7 @@ POST /memories/{id}/activate</code></pre>
         <article class="card pillar">
           <p class="card-index">04</p>
           <h3>Workspace isolation &amp; RLS</h3>
-          <p>Rust on PostgreSQL 18 with workspace-scoped foreign keys and Row-Level Security policies in the schema. The admin API persists every entity to PostgreSQL.</p>
+          <p>Rust on PostgreSQL 18 with workspace-scoped foreign keys and Row-Level Security policies in the schema. Envelope encryption at rest protects `memories.content`, `memory_versions.content`, and `memory_events.payload`; optional application-layer TLS (rustls) protects in-transit traffic. The admin API persists every entity to PostgreSQL.</p>
         </article>
         <article class="card pillar">
           <p class="card-index">05</p>
@@ -204,12 +204,16 @@ POST /memories/{id}/activate</code></pre>
             <li>PostgreSQL-backed admin API: every entity persists through a store trait, lifecycle transitions are transactional</li>
             <li>MCP stdio server with twenty-three tools covering memory lifecycle, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication in <code>crates/mcp</code>, with tests</li>
             <li>Sync outbox with per-workspace event sequences and monotonic per-node cursors in the admin API and PostgreSQL schema</li>
+            <li>Envelope encryption at rest (Phase 2): AES-256-GCM per-write data encryption key, KEK-wrapped DEK, optional file-based KEK provider with JSON keyring rotation, fail-closed startup on misconfiguration</li>
+            <li>Optional application-layer TLS (Phase 2): rustls-based HTTPS listener, fail-closed when only one of cert/key is configured, warning on plain-HTTP non-loopback binds</li>
           </ul>
         </article>
         <article class="status-card status-next">
           <h3>In build / next</h3>
           <ul>
-            <li>Remaining production controls described in the architecture specification, including encrypted cloud transport and cross-device replication clients.</li>
+            <li>KMS-based KEK provider and an offline re-wrap/retirement job for rotated key versions (Phase 3).</li>
+            <li>Client-side encrypted envelopes threaded through the sync replication protocol (Phase 3).</li>
+            <li>Cross-device replication clients with authenticated sync endpoints.</li>
             <li>Commercial enterprise extension for weighted evidence scoring, task-aware relevance compilation, and advanced policy gating.</li>
           </ul>
         </article>
