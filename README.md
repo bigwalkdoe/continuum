@@ -293,6 +293,14 @@ curl -s -X POST http://127.0.0.1:8080/sync/ack \
   -d "{\"node_id\":\"<NODE_ID>\",\"workspace_id\":\"$WORKSPACE\",\"sequence_number\":5}"
 
 # => {"node_id":"<NODE_ID>","workspace_id":"$WORKSPACE","last_acknowledged_sequence":5}
+
+A pull-side replication client polls `GET /sync/outbox` (with `after_seq` and
+a bearer token) and ingests events into another Continuum node's local store,
+then advances the remote cursor with `/sync/ack`. Enable it with
+`CONTINUUM_SYNC_PULL_URL` + `CONTINUUM_SYNC_PULL_AUTH_TOKEN`. Together with
+the push-side consumer (`CONTINUUM_SYNC_REMOTE_URL`), this enables
+cross-device replication where sensitive payloads travel as opaque encrypted
+envelopes and are decrypted only at rest by nodes sharing the sender's KEK.
 ```
 
 Cursors never move backwards when acknowledged with a lower sequence. Delivery is at-least-once: consumers should dedupe by `event_id`. Merging workspaces renumbers the source's events after the target's maximum sequence and keeps the lower cursor so a consumer re-reads rather than skips events.
