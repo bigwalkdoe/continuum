@@ -84,6 +84,12 @@ CREATE TABLE memory_events (
 
     sequence_number BIGINT,
     payload JSONB NOT NULL,
+    -- Encrypted envelope for payload (Phase 2). When populated, `payload`
+    -- holds a placeholder and the real plaintext is recovered by decrypting
+    -- payload_encrypted under payload_wrapped_key / payload_kek_version.
+    payload_encrypted TEXT,
+    payload_kek_version TEXT,
+    payload_wrapped_key TEXT,
     payload_hash TEXT NOT NULL,
 
     occurred_at TIMESTAMPTZ,
@@ -98,6 +104,10 @@ ON memory_events(workspace_id, recorded_at DESC);
 CREATE INDEX memory_events_project_idx
 ON memory_events(project_id, recorded_at DESC);
 
+CREATE INDEX memory_events_workspace_occurred_idx
+ON memory_events(workspace_id, occurred_at DESC)
+WHERE occurred_at IS NOT NULL;
+
 -- Application-level and database-level controls must prohibit UPDATE and DELETE on the authoritative event ledger for normal application roles.
 -- Administrative erasure workflows need a separately controlled mechanism for legally required data removal.
 
@@ -110,6 +120,13 @@ CREATE TABLE memories (
     memory_type TEXT NOT NULL,
     title TEXT NOT NULL,
     content TEXT NOT NULL,
+
+    -- Encrypted envelope for content (Phase 2). When populated, `content`
+    -- holds a placeholder and the real plaintext is recovered by decrypting
+    -- content_encrypted under content_wrapped_key / content_kek_version.
+    content_encrypted TEXT,
+    content_kek_version TEXT,
+    content_wrapped_key TEXT,
 
     subject_key TEXT,
     predicate TEXT,
@@ -139,13 +156,29 @@ CREATE TABLE memories (
 CREATE INDEX memories_scope_idx
 ON memories(workspace_id, project_id, memory_type);
 
+CREATE INDEX memories_workspace_created_idx
+ON memories(workspace_id, created_at DESC);
+
+CREATE INDEX memories_workspace_updated_idx
+ON memories(workspace_id, updated_at DESC);
+
+CREATE INDEX memories_validity_window_idx
+ON memories(workspace_id, valid_from, valid_until);
+
+-- Retention scan: expired memories ordered by expiration time (global + per-workspace).
+CREATE INDEX IF NOT EXISTS memories_valid_until_idx
+ON memories(valid_until)
+WHERE valid_until IS NOT NULL;
 CREATE INDEX memories_status_idx
 ON memories(workspace_id, lifecycle_status, verification_status);
 
 -- Data integrity: prevent duplicate memories.
--- 1) Exact content dedupe: same workspace+type+title+content cannot be inserted twice.
+-- 1) Exact content dedupe: same workspace+type+title+content cannot be inserted
+--    twice. Applies only to plaintext rows; encrypted content is opaque and
+--    cannot be indexed/deduped without leaking or re-encrypting plaintext.
 CREATE UNIQUE INDEX memories_exact_dedupe_uidx
-ON memories (workspace_id, memory_type, title, md5(content));
+ON memories (workspace_id, memory_type, title, md5(content))
+WHERE content_encrypted IS NULL;
 
 -- 2) Semantic key dedupe: when subject_key+predicate are present, they must be unique per workspace.
 CREATE UNIQUE INDEX memories_subject_predicate_uidx
@@ -158,6 +191,14 @@ CREATE TABLE memory_versions (
     memory_id UUID NOT NULL REFERENCES memories(id),
     version INTEGER NOT NULL,
     content TEXT NOT NULL,
+
+    -- Encrypted envelope for the version's content (Phase 2). When populated,
+    -- `content` holds a placeholder and the plaintext is stored only as
+    -- ciphertext here.
+    content_encrypted TEXT,
+    content_kek_version TEXT,
+    content_wrapped_key TEXT,
+
     metadata JSONB NOT NULL DEFAULT '{}',
     changed_by TEXT NOT NULL,
     change_reason TEXT,
@@ -309,6 +350,10 @@ CREATE TABLE sync_outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE INDEX sync_outbox_workspace_created_idx
+ON sync_outbox(workspace_id, created_at);
+
 CREATE UNIQUE INDEX sync_outbox_node_ws_seq_key
     ON sync_outbox (node_id, workspace_id, sequence_number);
 CREATE UNIQUE INDEX sync_outbox_event_key

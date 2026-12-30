@@ -109,6 +109,25 @@ Every admin route except `GET /health` requires `Authorization: Bearer <token>`.
 
 The admin API binds to loopback (`127.0.0.1`) by default and refuses to bind a non-loopback address (`0.0.0.0`, `::`, or any other interface) unless you pass `--allow-remote` or set `CONTINUUM_ALLOW_REMOTE=1`. The override logs a warning; non-loopback exposure is still only as safe as the token scopes you configure, so keep the API on loopback or behind a trusted network. Bind addresses must be numeric IP literals; hostnames (such as `localhost`) are not supported, even with the override.
 
+### Encryption at rest
+
+Envelope encryption for sensitive fields is opt-in and off by default. Enable it before starting the API:
+
+- `CONTINUUM_ENCRYPTION_ENABLED=1` — activates envelope encryption for `memories.content`, `memory_versions.content`, and `memory_events.payload`. Existing plaintext rows remain readable; new writes store ciphertext in the `*_encrypted`/`*_kek_version`/`*_wrapped_key` columns and a placeholder in the legacy plaintext column. If encryption is enabled but misconfigured (missing/weak key source, unknown provider), the binary fails closed at startup.
+- `CONTINUUM_ENC_KEY_PROVIDER=file` — KEK provider (only `file` is implemented; `kms` is reserved for a future provider).
+- `CONTINUUM_ENC_KEY_ID=continuum-enc-key` and `CONTINUUM_ENC_KEY_VERSION=v1` — logical key id and active key version recorded with each envelope.
+- `CONTINUUM_ENC_KEY_FILE=/path/to/kek` — key file that must not be accessible by group/others (`chmod 600`); accepts 32 raw bytes, a base64-encoded 32-byte key, or a JSON keyring `{"keys":{"v1":"<base64 32-byte key>","v2":"<base64 32-byte key>"}}`. Alternatively set `CONTINUUM_ENC_KEY_B64=<base64 32-byte key>` (set only one of the file/base64 variables).
+
+Each write generates a fresh random 256-bit DEK, encrypts the field with AES-256-GCM, and wraps the DEK under the active KEK. To rotate, add a new version to the JSON keyring file, update `CONTINUUM_ENC_KEY_VERSION`, and restart: existing envelopes keep their original `*_kek_version` and remain decryptable while new writes use the active version. Retain old versions until an offline re-wrap/retirement job is run (no automatic re-wrap job ships in this phase). Back up key material separately from database backups; losing the KEK means losing the ability to decrypt existing ciphertext. Titles, metadata, and timestamps remain plaintext for indexing/RLS — do not put secrets there.
+
+Version history (`memory_versions`) is also encrypted at rest and is decrypted on read through the store API. Memory event payloads (`memory_events.payload`) are encrypted at rest; their `payload_hash` column hashes the stored ciphertext envelope (not the plaintext) so the database cannot be used as an offline confirmation oracle for low-entropy payloads. Encrypted fields are opaque ciphertext: the service does not perform full-text or semantic search over them, skips embedding generation for encrypted writes, and SQL exact-content dedupe applies only to plaintext rows. Sync currently decrypts outbox payloads in the sender process and re-encrypts them on the receiver; threading opaque client-side envelopes through the sync protocol is Phase 3.
+
+### TLS in transit
+
+The admin API speaks plain HTTP on loopback by default (loopback traffic never leaves the host). To enable application-layer TLS, set both `CONTINUUM_TLS_CERT_FILE` (PEM certificate chain) and `CONTINUUM_TLS_KEY_FILE` (PEM private key); the server serves HTTPS using rustls. Setting only one of the pair or providing unreadable/invalid PEM material fails closed at startup.
+
+Production deployments that expose the API on a non-loopback address must terminate TLS at ingress (load balancer, reverse proxy, or Cloudflare) or enable application-layer TLS. A plain-HTTP production exposure is a misconfiguration; the binary logs a warning when binding a non-loopback address without app TLS. The Docker Compose example publishes `http://localhost:18081` for local development only. The replication client already uses HTTPS (`rustls`) and refuses plain HTTP to non-loopback hosts, and requires `CONTINUUM_SYNC_AUTH_TOKEN`.
+
 Or start PostgreSQL and the admin API together with Docker Compose:
 
 ```bash
