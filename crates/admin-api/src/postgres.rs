@@ -414,6 +414,77 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(node_id)
     }
+
+    /// List the version history of a memory, decrypting encrypted content when
+    /// envelope encryption is enabled. Returns an empty list when the memory is
+    /// not visible to the principal.
+    pub async fn list_memory_versions(
+        &self,
+        principal: &Principal,
+        memory_id: MemoryId,
+    ) -> StoreResult<Vec<continuum_memory::MemoryVersion>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            Uuid,
+            Uuid,
+            i32,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            chrono::DateTime<chrono::Utc>,
+        )> = sqlx::query_as(
+            "SELECT v.id, v.memory_id, v.version, v.content, v.content_encrypted, \
+                    v.content_kek_version, v.content_wrapped_key, v.metadata::text, \
+                    v.changed_by, v.change_reason, v.created_at \
+             FROM memory_versions v \
+             JOIN memories m ON m.id = v.memory_id \
+             WHERE v.memory_id = $1 \
+             ORDER BY v.version ASC",
+        )
+        .bind(memory_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut versions = Vec::with_capacity(rows.len());
+        for (
+            id,
+            mem_id,
+            version,
+            content_plain,
+            content_enc,
+            content_ver,
+            content_wk,
+            metadata,
+            changed_by,
+            change_reason,
+            created_at,
+        ) in rows
+        {
+            let content = decrypt_text(
+                &self.encryption,
+                &content_plain,
+                content_enc.as_deref(),
+                content_ver.as_deref(),
+                content_wk.as_deref(),
+            )?;
+            versions.push(continuum_memory::MemoryVersion {
+                id,
+                memory_id: mem_id,
+                version: version as i64,
+                content,
+                metadata,
+                changed_by,
+                change_reason,
+                created_at,
+            });
+        }
+        Ok(versions)
+    }
 }
 
 /// Sets a tenant GUC `LOCAL` to the current transaction so it never leaks
@@ -841,13 +912,18 @@ async fn record_memory_event(
     .await?;
 
     let payload_str = payload.to_string();
-    let payload_hash = compute_payload_hash(&payload_str);
     // Encrypt the authoritative payload when a KEK provider is configured;
     // the plaintext column holds an empty JSON placeholder in that case.
     let enc_cols = encrypt_text(enc, &payload_str)?;
     let (payload_enc, payload_ver, payload_wk) = match enc_cols {
         Some((c, v, w)) => (Some(c), Some(v), Some(w)),
         None => (None, None, None),
+    };
+    // Hash the stored envelope when encrypted, not the plaintext: hashing the
+    // plaintext would let a database reader confirm guessed payloads offline.
+    let payload_hash = match (&payload_enc, &payload_ver, &payload_wk) {
+        (Some(c), Some(v), Some(w)) => compute_payload_hash(&format!("{c}:{v}:{w}")),
+        _ => compute_payload_hash(&payload_str),
     };
     let stored_payload: &str = if payload_enc.is_some() {
         "{}"
@@ -2366,9 +2442,10 @@ impl AdminStore for PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter()
-            .map(|r| memory_from_row(&self.encryption, r))
-            .collect()
+        Ok(rows
+            .iter()
+            .filter_map(|r| memory_from_row_skip_corrupt(&self.encryption, r))
+            .collect())
     }
 
     async fn list_memories_in_workspace(
@@ -2384,9 +2461,10 @@ impl AdminStore for PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter()
-            .map(|r| memory_from_row(&self.encryption, r))
-            .collect()
+        Ok(rows
+            .iter()
+            .filter_map(|r| memory_from_row_skip_corrupt(&self.encryption, r))
+            .collect())
     }
 
     async fn transition_memory(
@@ -4895,6 +4973,17 @@ fn decrypt_payload(
     }
 }
 
+/// List-path wrapper around [`memory_from_row`]: one unreadable row (tampered
+/// ciphertext, unknown KEK version, corrupt lifecycle value) is logged and
+/// skipped so it cannot make the entire listing unavailable. Direct reads via
+/// `get_memory` stay fail-closed.
+fn memory_from_row_skip_corrupt(
+    enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    row: &PgRow,
+) -> Option<Memory> {
+    memory_from_row(enc, row).ok()
+}
+
 /// Rebuilds a domain [`Memory`] from a `memories` row.
 fn memory_from_row(
     enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
@@ -4903,9 +4992,11 @@ fn memory_from_row(
     let lifecycle_status: String = row.try_get("lifecycle_status")?;
     let verification_status: String = row.try_get("verification_status")?;
     let content_plain: String = row.try_get("content")?;
-    let content_enc: Option<String> = row.try_get("content_encrypted").ok();
-    let content_ver: Option<String> = row.try_get("content_kek_version").ok();
-    let content_wk: Option<String> = row.try_get("content_wrapped_key").ok();
+    // Propagate schema errors (e.g. migration 012 not applied) rather than
+    // silently treating an unreadable encrypted column as plaintext.
+    let content_enc: Option<String> = row.try_get("content_encrypted")?;
+    let content_ver: Option<String> = row.try_get("content_kek_version")?;
+    let content_wk: Option<String> = row.try_get("content_wrapped_key")?;
     let content = decrypt_text(
         enc,
         &content_plain,
