@@ -178,11 +178,7 @@ pub async fn pull_once(
 }
 
 /// Run the puller loop forever.
-pub async fn run_puller(
-    store: Arc<dyn AdminStore>,
-    mut config: PullConfig,
-    principal: Principal,
-) {
+pub async fn run_puller(store: Arc<dyn AdminStore>, mut config: PullConfig, principal: Principal) {
     let client = reqwest::Client::new();
     let interval = Duration::from_secs(config.poll_interval_secs.max(1));
     loop {

@@ -50,6 +50,14 @@ pub trait MemoryApi: Send + Sync {
     ) -> Result<Memory, String>;
     fn accept_memory(&self, memory_id: &str) -> Result<Memory, String>;
     fn verify_memory(&self, memory_id: &str, verified: bool) -> Result<Memory, String>;
+    /// Premium verification with a weighted evidence score (0..=1).
+    /// Requires `CONTINUUM_PREMIUM_ENABLED` on the target node.
+    fn verify_memory_premium(
+        &self,
+        memory_id: &str,
+        verified: bool,
+        force: bool,
+    ) -> Result<serde_json::Value, String>;
     fn add_memory_evidence(
         &self,
         memory_id: &str,
@@ -242,6 +250,21 @@ impl MemoryApi for HttpMemoryApi {
             Some(&payload),
         )?;
         serde_json::from_str(&body).map_err(|e| format!("parse memory: {e}"))
+    }
+
+    fn verify_memory_premium(
+        &self,
+        memory_id: &str,
+        verified: bool,
+        force: bool,
+    ) -> Result<serde_json::Value, String> {
+        let payload = serde_json::json!({ "verified": verified, "force": force });
+        let body = self.request(
+            "POST",
+            &format!("/memories/{memory_id}/verify-premium"),
+            Some(&payload),
+        )?;
+        serde_json::from_str(&body).map_err(|e| format!("parse premium verify: {e}"))
     }
 
     fn add_memory_evidence(
