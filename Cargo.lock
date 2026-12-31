@@ -376,7 +376,7 @@ dependencies = [
  "chrono",
  "clap",
  "continuum-admin-api",
- "continuum-core 0.1.0",
+ "continuum-core",
  "reqwest",
  "rustls",
  "rustls-pemfile",
@@ -393,7 +393,7 @@ dependencies = [
 name = "continuum-admin"
 version = "0.1.0"
 dependencies = [
- "continuum-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "continuum-core",
  "uuid",
 ]
 
@@ -409,7 +409,7 @@ dependencies = [
  "bytes",
  "chrono",
  "continuum-continuity",
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-graph",
  "continuum-memory",
  "continuum-premium",
@@ -432,7 +432,7 @@ name = "continuum-continuity"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-memory",
  "uuid",
 ]
@@ -441,22 +441,13 @@ dependencies = [
 name = "continuum-control"
 version = "0.1.0"
 dependencies = [
- "continuum-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "continuum-core",
  "uuid",
 ]
 
 [[package]]
 name = "continuum-core"
 version = "0.1.0"
-dependencies = [
- "uuid",
-]
-
-[[package]]
-name = "continuum-core"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1f2b620e3f9c517175e7a0575e183266cbe183a251cbd41f8362a101b1c7f4e"
 dependencies = [
  "uuid",
 ]
@@ -465,7 +456,7 @@ dependencies = [
 name = "continuum-graph"
 version = "0.1.0"
 dependencies = [
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-memory",
  "uuid",
 ]
@@ -474,7 +465,7 @@ dependencies = [
 name = "continuum-ingest"
 version = "0.1.0"
 dependencies = [
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-memory",
 ]
 
@@ -494,7 +485,7 @@ name = "continuum-memory"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "continuum-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "continuum-core",
  "uuid",
 ]
 
@@ -502,7 +493,7 @@ dependencies = [
 name = "continuum-premium"
 version = "0.1.0"
 dependencies = [
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-memory",
  "uuid",
 ]
@@ -512,7 +503,7 @@ name = "continuum-retrieval"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-memory",
 ]
 
@@ -521,7 +512,7 @@ name = "continuum-verification"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "continuum-core 0.1.0",
+ "continuum-core",
  "continuum-memory",
  "uuid",
 ]
