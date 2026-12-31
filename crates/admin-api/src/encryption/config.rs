@@ -8,6 +8,7 @@ use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
 use super::kek::KekProvider;
+use super::AsyncKekProvider;
 
 /// How the KEK is obtained.
 #[derive(Clone, Debug)]
@@ -15,6 +16,9 @@ pub enum ProviderKind {
     /// Read the KEK from a file (`CONTINUUM_ENC_KEY_FILE`) or base64 env var
     /// (`CONTINUUM_ENC_KEY_B64`).
     File,
+    /// Remote KMS via a `KmsClient` (async; used by the re-wrap job and
+    /// future async runtime paths).
+    Kms,
 }
 
 /// Fully resolved encryption configuration.
@@ -53,9 +57,10 @@ impl EncryptionConfig {
 
         let kind = match key_provider.as_str() {
             "file" => ProviderKind::File,
+            "kms" => ProviderKind::Kms,
             other => {
                 return Some(Err(anyhow!(
-                    "unknown CONTINUUM_ENC_KEY_PROVIDER {other:?}; expected 'file'"
+                    "unknown CONTINUUM_ENC_KEY_PROVIDER {other:?}; expected 'file' or 'kms'"
                 )));
             }
         };
@@ -86,6 +91,34 @@ impl EncryptionConfig {
                 .ok_or_else(|| anyhow!("CONTINUUM_ENCRYPTION_ENABLED but no KEK source set"))?;
                 Ok(Arc::new(provider))
             }
+            ProviderKind::Kms => anyhow::bail!(
+                "KMS provider needs a KmsClient; call build_kms_provider(client) instead"
+            ),
+        }
+    }
+
+    /// Build an async KMS-backed provider from a `KmsClient` (the narrow
+    /// trait a KMS SDK implements) and the full KEK keyring (all versions the
+    /// KMS still serves, including retired ones needed to unwrap old
+    /// envelopes). Used by the re-wrap job and future async runtime paths; the
+    /// sync runtime path remains file-based.
+    pub fn build_kms_provider(
+        &self,
+        client: Arc<dyn super::kms::KmsClient>,
+        versions: std::collections::HashMap<String, Vec<u8>>,
+    ) -> Result<Arc<dyn AsyncKekProvider>> {
+        match &self.provider.kind {
+            ProviderKind::Kms => {
+                let provider = super::kms_provider(
+                    &self.provider.key_id,
+                    &self.provider.version,
+                    client,
+                    versions,
+                )
+                .map_err(|e| anyhow!("building KMS KEK provider: {e}"))?;
+                Ok(Arc::new(provider))
+            }
+            ProviderKind::File => anyhow::bail!("build_kms_provider requires a KMS provider"),
         }
     }
 }

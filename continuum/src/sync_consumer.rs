@@ -220,6 +220,14 @@ fn group_by_workspace(rows: &[SyncOutboxRow]) -> Vec<(Uuid, Vec<SyncOutboxRow>)>
 
 /// Builds the inbound ingest event for an outbox row from its enriched fields.
 fn ingest_event(row: &SyncOutboxRow) -> SyncIngestEvent {
+    // When envelope encryption is active, ship only the opaque encrypted
+    // envelope (payload = Null) so the plaintext never travels over the wire.
+    // Otherwise ship the plaintext payload.
+    let payload = if row.payload_encrypted.is_some() {
+        Value::Null
+    } else {
+        row.payload.clone().unwrap_or(Value::Null)
+    };
     SyncIngestEvent {
         event_id: row.event_id,
         event_type: row.event_type.clone(),
@@ -229,7 +237,10 @@ fn ingest_event(row: &SyncOutboxRow) -> SyncIngestEvent {
             row.source_type.clone()
         },
         source_ref: row.source_ref.clone(),
-        payload: row.payload.clone().unwrap_or(Value::Null),
+        payload,
+        payload_encrypted: row.payload_encrypted.clone(),
+        payload_kek_version: row.payload_kek_version.clone(),
+        payload_wrapped_key: row.payload_wrapped_key.clone(),
     }
 }
 
@@ -348,6 +359,9 @@ mod tests {
             attempts: 0,
             created_at: Utc::now(),
             payload: Some(serde_json::json!({"memory_id": Uuid::now_v7()})),
+            payload_encrypted: None,
+            payload_kek_version: None,
+            payload_wrapped_key: None,
             locked_at: None,
         }
     }

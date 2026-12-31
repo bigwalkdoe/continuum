@@ -29,6 +29,7 @@ pub fn memory_tools(api: Arc<dyn MemoryApi>) -> Vec<Box<dyn McpTool>> {
         Box::new(CreateMemoryCandidate { api: api.clone() }),
         Box::new(AcceptMemory { api: api.clone() }),
         Box::new(VerifyMemory { api: api.clone() }),
+        Box::new(VerifyMemoryPremium { api: api.clone() }),
         Box::new(AddMemoryEvidence { api: api.clone() }),
         Box::new(ActivateMemory { api: api.clone() }),
         Box::new(GetMemory { api: api.clone() }),
@@ -169,6 +170,47 @@ impl McpTool for VerifyMemory {
             .unwrap_or(true);
         let memory = self.api.verify_memory(memory_id, verified)?;
         serde_json::to_string(&memory).map_err(|e| format!("serialize memory: {e}"))
+    }
+}
+
+/// Premium verification with a weighted evidence score. Requires
+/// `CONTINUUM_PREMIUM_ENABLED` on the target node; the API returns 403 when
+/// premium is disabled, which surfaces here as a tool error.
+struct VerifyMemoryPremium {
+    api: Arc<dyn MemoryApi>,
+}
+impl McpTool for VerifyMemoryPremium {
+    fn name(&self) -> &str {
+        "continuum_verify_memory_premium"
+    }
+    fn description(&self) -> &str {
+        "Verify or reject a memory with premium weighted evidence scoring. Returns a score in [0,1]; requires premium to be enabled on the target node."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "memory_id": { "type": "string" },
+                "verified": { "type": "boolean" },
+                "force": { "type": "boolean" }
+            },
+            "required": ["memory_id"],
+            "additionalProperties": false
+        })
+    }
+    fn call(&self, input: &str) -> Result<String, String> {
+        let params = parse_input(input)?;
+        let memory_id = field(&params, "memory_id")?;
+        let verified = params
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let force = params
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let result = self.api.verify_memory_premium(memory_id, verified, force)?;
+        serde_json::to_string(&result).map_err(|e| format!("serialize premium verify: {e}"))
     }
 }
 
@@ -769,6 +811,23 @@ mod tests {
             Ok(mem.clone())
         }
 
+        fn verify_memory_premium(
+            &self,
+            memory_id: &str,
+            verified: bool,
+            force: bool,
+        ) -> Result<serde_json::Value, String> {
+            self.calls.lock().unwrap().push(format!(
+                "verify_memory_premium {memory_id} {verified} {force}"
+            ));
+            Ok(json!({
+                "memory": {"id": memory_id, "verification_status": if verified { "verified" } else { "unverified" }},
+                "premium_available": true,
+                "verification_score": 0.85,
+                "premium_verified": true,
+            }))
+        }
+
         fn add_memory_evidence(
             &self,
             memory_id: &str,
@@ -1020,11 +1079,12 @@ mod tests {
         let api = Arc::new(FakeApi::new());
         let tools = memory_tools(api);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         assert!(names.contains(&"continuum_create_workspace"));
         assert!(names.contains(&"continuum_create_memory_candidate"));
         assert!(names.contains(&"continuum_accept_memory"));
         assert!(names.contains(&"continuum_verify_memory"));
+        assert!(names.contains(&"continuum_verify_memory_premium"));
         assert!(names.contains(&"continuum_add_memory_evidence"));
         assert!(names.contains(&"continuum_activate_memory"));
         assert!(names.contains(&"continuum_get_memory"));
@@ -1166,6 +1226,39 @@ mod tests {
         let mem: Memory = serde_json::from_str(&out).unwrap();
         assert_eq!(mem.lifecycle_status, "unverified");
         assert_eq!(mem.verification_status, "unverified");
+    }
+
+    #[test]
+    fn verify_memory_premium_reports_weighted_score() {
+        let api = Arc::new(FakeApi::new());
+        let tools = memory_tools(api.clone());
+        let mem_id = {
+            let create = tool_by_name(&tools, "continuum_create_memory_candidate");
+            let out = create
+                .call(r#"{"workspace_id":"ws1","memory_type":"fact","title":"t","content":"c"}"#)
+                .unwrap();
+            serde_json::from_str::<Memory>(&out).unwrap().id
+        };
+        let accept = tool_by_name(&tools, "continuum_accept_memory");
+        accept
+            .call(&format!(r#"{{"memory_id":"{mem_id}"}}"#))
+            .unwrap();
+
+        let verify = tool_by_name(&tools, "continuum_verify_memory_premium");
+        let out = verify
+            .call(&format!(r#"{{"memory_id":"{mem_id}","verified":true}}"#))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["premium_available"], true);
+        assert_eq!(v["verification_score"], 0.85);
+        assert_eq!(v["premium_verified"], true);
+        assert_eq!(v["memory"]["id"], mem_id);
+
+        // force defaults to false and is forwarded to the API
+        let calls = api.calls.lock().unwrap();
+        assert!(calls
+            .iter()
+            .any(|c| c == &format!("verify_memory_premium {mem_id} true false")));
     }
 
     #[test]
@@ -1325,7 +1418,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
         let list: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
 
         let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let text = call["result"]["content"][0]["text"].as_str().unwrap();

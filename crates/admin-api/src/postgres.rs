@@ -415,6 +415,24 @@ impl PostgresStore {
         Ok(node_id)
     }
 
+    /// Re-wrap every encrypted row whose KEK version equals `from_version`
+    /// under the provider's active version, keeping data ciphertext unchanged.
+    ///
+    /// This is the offline re-wrap step of a KEK rotation: pass an async
+    /// provider that holds both the old version (to unwrap) and the new active
+    /// version (to wrap). Per-table transactions roll back on any failure so
+    /// the rotation is atomic per table. The old version may then be retired
+    /// once the report shows all rows moved to the new version.
+    pub async fn rewrap_kek_versions(
+        &self,
+        provider: std::sync::Arc<dyn crate::encryption::AsyncKekProvider>,
+        from_version: &str,
+    ) -> StoreResult<crate::encryption::RewrapReport> {
+        crate::encryption::rewrap_kek_versions(&self.pool, provider, from_version)
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
     /// List the version history of a memory, decrypting encrypted content when
     /// envelope encryption is enabled. Returns an empty list when the memory is
     /// not visible to the principal.
@@ -882,6 +900,12 @@ async fn record_memory_event(
     event_id: Option<Uuid>,
     enqueue_outbox: bool,
     enc: &Option<std::sync::Arc<dyn crate::encryption::KekProvider>>,
+    // Encrypted envelope passthrough: when the sender already encrypted the
+    // payload (client-side encrypted sync), store these envelope columns
+    // directly instead of re-encrypting. All three must be present together.
+    payload_encrypted: Option<&str>,
+    payload_kek_version: Option<&str>,
+    payload_wrapped_key: Option<&str>,
 ) -> StoreResult<(Uuid, bool)> {
     // Idempotent receive path: when the caller supplies an event id and it
     // already exists, redelivery is a no-op. When it is None a fresh event is
@@ -911,25 +935,48 @@ async fn record_memory_event(
     .fetch_one(&mut **tx)
     .await?;
 
-    let payload_str = payload.to_string();
     // Encrypt the authoritative payload when a KEK provider is configured;
     // the plaintext column holds an empty JSON placeholder in that case.
-    let enc_cols = encrypt_text(enc, &payload_str)?;
-    let (payload_enc, payload_ver, payload_wk) = match enc_cols {
-        Some((c, v, w)) => (Some(c), Some(v), Some(w)),
-        None => (None, None, None),
-    };
-    // Hash the stored envelope when encrypted, not the plaintext: hashing the
-    // plaintext would let a database reader confirm guessed payloads offline.
-    let payload_hash = match (&payload_enc, &payload_ver, &payload_wk) {
-        (Some(c), Some(v), Some(w)) => compute_payload_hash(&format!("{c}:{v}:{w}")),
-        _ => compute_payload_hash(&payload_str),
-    };
-    let stored_payload: &str = if payload_enc.is_some() {
-        "{}"
-    } else {
-        &payload_str
-    };
+    // When an encrypted envelope was shipped by the sender (client-side
+    // encrypted sync), store it directly instead of re-encrypting.
+    let (payload_enc, payload_ver, payload_wk, stored_payload, payload_hash) =
+        if let (Some(ct), Some(v), Some(wk)) =
+            (payload_encrypted, payload_kek_version, payload_wrapped_key)
+        {
+            // Sender-shipped encrypted envelope: store at rest as-is.
+            let payload_hash = compute_payload_hash(&format!("{ct}:{v}:{wk}"));
+            (
+                Some(ct.to_string()),
+                Some(v.to_string()),
+                Some(wk.to_string()),
+                "{}".to_string(),
+                payload_hash,
+            )
+        } else {
+            let payload_str = payload.to_string();
+            let enc_cols = encrypt_text(enc, &payload_str)?;
+            let (payload_enc, payload_ver, payload_wk) = match enc_cols {
+                Some((c, v, w)) => (Some(c), Some(v), Some(w)),
+                None => (None, None, None),
+            };
+            // Hash the stored envelope when encrypted, not the plaintext.
+            let payload_hash = match (&payload_enc, &payload_ver, &payload_wk) {
+                (Some(c), Some(v), Some(w)) => compute_payload_hash(&format!("{c}:{v}:{w}")),
+                _ => compute_payload_hash(&payload_str),
+            };
+            let stored_payload: String = if payload_enc.is_some() {
+                "{}".to_string()
+            } else {
+                payload_str
+            };
+            (
+                payload_enc,
+                payload_ver,
+                payload_wk,
+                stored_payload,
+                payload_hash,
+            )
+        };
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO memory_events (id, workspace_id, project_id, agent_id, event_type, source_type, source_ref, sequence_number, payload, payload_encrypted, payload_kek_version, payload_wrapped_key, payload_hash, occurred_at, recorded_at, schema_version)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13, now(), now(), 1)
@@ -1680,7 +1727,10 @@ impl AdminStore for PostgresStore {
                     serde_json::json!({"workspace_id": id.to_string(), "name": name, "scope": scope}),
                     None,
                     true,
-            &self.encryption
+            &self.encryption,
+            None,
+            None,
+            None
                 )
                 .await?;
                 record_audit(
@@ -1780,6 +1830,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -1863,6 +1916,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -2363,6 +2419,9 @@ impl AdminStore for PostgresStore {
                     None,
                     true,
                     &self.encryption,
+                    None,
+                    None,
+                    None,
                 )
                 .await?;
                 sqlx::query("UPDATE memories SET source_event_id = $2 WHERE id = $1")
@@ -2554,6 +2613,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_memory_version(
@@ -2731,6 +2793,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -2809,6 +2874,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -2967,6 +3035,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -3063,6 +3134,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -3315,6 +3389,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -3402,7 +3479,10 @@ impl AdminStore for PostgresStore {
                 confidence,
             )) => {
                 let (event_id, _inserted) = record_memory_event(&mut tx, workspace_id, None, None, "relation.created", "admin_api", Some(&id.to_string()), serde_json::json!({"relation_id": id.to_string(), "workspace_id": workspace_id.to_string(), "source_memory_id": source_memory_id.to_string(), "target_memory_id": target_memory_id.to_string(), "relation_type": relation_type, "confidence": confidence}), None, true,
-            &self.encryption).await?;
+            &self.encryption,
+            None,
+            None,
+            None).await?;
                 record_audit(
                     &mut tx,
                     workspace_id,
@@ -3651,7 +3731,10 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"source_memory_id": source_id.to_string().to_string(), "target_memory_id": target_id.to_string().to_string()}),
             None,
             true,
-            &self.encryption
+            &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -3828,7 +3911,10 @@ impl AdminStore for PostgresStore {
             serde_json::json!({"source_workspace_id": source_id.to_string(), "target_workspace_id": target_id.to_string()}),
             None,
             true,
-            &self.encryption
+            &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -3914,7 +4000,10 @@ impl AdminStore for PostgresStore {
             }),
             None,
             true,
-            &self.encryption
+            &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         record_audit(
@@ -4123,6 +4212,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         let _ = se_event_id;
@@ -4177,6 +4269,9 @@ impl AdminStore for PostgresStore {
             None,
             true,
             &self.encryption,
+            None,
+            None,
+            None,
         )
         .await?;
         let _ = se_event_id;
@@ -4272,6 +4367,9 @@ impl AdminStore for PostgresStore {
                 None,
                 true,
                 &self.encryption,
+                None,
+                None,
+                None,
             )
             .await?;
             let _ = cp_event_id;
@@ -4354,6 +4452,8 @@ impl AdminStore for PostgresStore {
                     payload_ver,
                     payload_wk,
                 )| {
+                    // The list API always decrypts for the caller (read-back).
+                    // Encrypted-envelope shipping is handled by `claim_sync_outbox`.
                     let payload = decrypt_payload(
                         &self.encryption,
                         payload,
@@ -4373,6 +4473,9 @@ impl AdminStore for PostgresStore {
                         attempts,
                         created_at,
                         payload,
+                        payload_encrypted: payload_enc,
+                        payload_kek_version: payload_ver,
+                        payload_wrapped_key: payload_wk,
                         locked_at,
                     })
                 },
@@ -4568,6 +4671,9 @@ impl AdminStore for PostgresStore {
                         attempts,
                         created_at,
                         payload,
+                        payload_encrypted: payload_enc,
+                        payload_kek_version: payload_ver,
+                        payload_wrapped_key: payload_wk,
                         locked_at,
                     })
                 },
@@ -4708,10 +4814,32 @@ impl AdminStore for PostgresStore {
                 Some(event.event_id),
                 false,
                 &self.encryption,
+                event.payload_encrypted.as_deref(),
+                event.payload_kek_version.as_deref(),
+                event.payload_wrapped_key.as_deref(),
             )
             .await?;
             if inserted {
                 accepted += 1;
+                // When the sender shipped an encrypted envelope, decrypt it
+                // before projection so the read model gets the real payload.
+                // If this node lacks the sender's KEK, projection is skipped
+                // (fail-soft) and the encrypted row remains for later.
+                let projected_payload =
+                    if event.payload_encrypted.is_some() && event.payload_wrapped_key.is_some() {
+                        match decrypt_payload(
+                            &self.encryption,
+                            Some(event.payload.clone()),
+                            event.payload_encrypted.as_deref(),
+                            event.payload_kek_version.as_deref(),
+                            event.payload_wrapped_key.as_deref(),
+                        ) {
+                            Ok(Some(p)) => p,
+                            _ => event.payload.clone(),
+                        }
+                    } else {
+                        event.payload.clone()
+                    };
                 // #16+#33 unified projector: pr37 project_event for memory/relation
                 // core, pr33 granular for evidence/session/checkpoint/context.
                 let _ = project_replicated_event(
@@ -4719,7 +4847,7 @@ impl AdminStore for PostgresStore {
                     workspace_id,
                     event_id,
                     &event.event_type,
-                    &event.payload,
+                    &projected_payload,
                     &self.encryption,
                 )
                 .await;
@@ -5343,6 +5471,9 @@ mod tests {
             event_type: "memory.created".to_string(),
             source_type: "admin_api".to_string(),
             source_ref: Some(ingested_id.to_string()),
+            payload_encrypted: None,
+            payload_kek_version: None,
+            payload_wrapped_key: None,
             payload: serde_json::json!({
                 "memory_id": ingested_id.to_string(),
                 "workspace_id": ws.id.to_string(),
@@ -5406,6 +5537,108 @@ mod tests {
             .get_memory(&principal, inserted.id)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn postgres_rewrap_kek_versions_migrates_rows_to_new_version() {
+        let Some((_store, _guard)) = test_store().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let url = std::env::var("CONTINUUM_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .expect("test database url");
+
+        // Stage 1: write rows under v1 (old) using a v1-only provider.
+        let v1_only: std::sync::Arc<dyn crate::encryption::KekProvider> = std::sync::Arc::new(
+            crate::encryption::FileKekProvider::from_keys(
+                "test-key",
+                "v1",
+                std::collections::HashMap::from([("v1".to_string(), vec![0x42u8; 32])]),
+            )
+            .expect("v1 provider"),
+        );
+        let old_store = PostgresStore::connect(&url, Some(v1_only))
+            .await
+            .expect("connect v1-only");
+        let principal = wildcard_principal();
+        let ws = a_workspace(&old_store, &principal).await;
+
+        let secret = format!("rewrap-secret-{}", Uuid::new_v4());
+        let mem = a_memory(ws.id);
+        let mut mem = mem;
+        mem.content = secret.clone();
+        let inserted = old_store.insert_memory(&principal, mem).await.unwrap();
+        {
+            let mut conn = old_store.pool.acquire().await.unwrap();
+            let old_version: String =
+                sqlx::query_scalar("SELECT content_kek_version FROM memories WHERE id = $1")
+                    .bind(inserted.id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            assert_eq!(old_version, "v1");
+        }
+
+        // Stage 2: rotate to v2 active (keyring still holds v1 + v2).
+        let rotated_sync: std::sync::Arc<dyn crate::encryption::KekProvider> = std::sync::Arc::new(
+            crate::encryption::FileKekProvider::from_keys(
+                "test-key",
+                "v2",
+                std::collections::HashMap::from([
+                    ("v1".to_string(), vec![0x42u8; 32]),
+                    ("v2".to_string(), vec![0x43u8; 32]),
+                ]),
+            )
+            .expect("rotated provider"),
+        );
+        let rotated_store = PostgresStore::connect(&url, Some(rotated_sync))
+            .await
+            .expect("connect rotated");
+
+        // Build the async re-wrap provider (v2 active, v1 retained to unwrap).
+        let async_provider = std::sync::Arc::new(
+            crate::encryption::file_keyring_async(
+                "test-key",
+                "v2",
+                std::collections::HashMap::from([
+                    ("v1".to_string(), vec![0x42u8; 32]),
+                    ("v2".to_string(), vec![0x43u8; 32]),
+                ]),
+            )
+            .expect("async file provider"),
+        );
+
+        // Re-wrap v1 rows under v2.
+        let report = rotated_store
+            .rewrap_kek_versions(async_provider, "v1")
+            .await
+            .unwrap();
+        assert_eq!(report.from_version, "v1");
+        assert_eq!(report.to_version, "v2");
+        assert!(
+            report.memories_rewrapped >= 1,
+            "memory should be re-wrapped"
+        );
+
+        // All rows are now v2 and still decrypt to the same content.
+        {
+            let mut conn = rotated_store.pool.acquire().await.unwrap();
+            let new_version: Option<String> =
+                sqlx::query_scalar("SELECT content_kek_version FROM memories WHERE id = $1")
+                    .bind(inserted.id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            assert_eq!(new_version.as_deref(), Some("v2"));
+        }
+
+        let fetched = rotated_store
+            .get_memory(&principal, inserted.id)
+            .await
+            .unwrap()
+            .expect("old memory readable after re-wrap");
+        assert_eq!(fetched.content, secret);
     }
 
     #[tokio::test]
@@ -8882,6 +9115,9 @@ mod tests {
             Some(eid),
             false,
             &None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -8900,6 +9136,9 @@ mod tests {
             Some(eid),
             false,
             &None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -8930,6 +9169,9 @@ mod tests {
             None,
             true,
             &None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -8975,6 +9217,9 @@ mod tests {
             event_type: "memory.created".to_string(),
             source_type: "admin_api".to_string(),
             source_ref: None,
+            payload_encrypted: None,
+            payload_kek_version: None,
+            payload_wrapped_key: None,
             payload: serde_json::json!({"memory_id": eid.to_string()}),
         };
 
@@ -9549,6 +9794,9 @@ mod tests {
                     source_type,
                     source_ref,
                     payload,
+                    payload_encrypted: None,
+                    payload_kek_version: None,
+                    payload_wrapped_key: None,
                 }
             })
             .collect()
@@ -10011,6 +10259,9 @@ mod tests {
                 event_type: "memory.created".to_string(),
                 source_type: "admin_api".to_string(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "memory_id": mem_id.to_string(),
                     "workspace_id": ws.id,
@@ -10032,6 +10283,9 @@ mod tests {
                 event_type: "memory_evidence.created".to_string(),
                 source_type: "admin_api".to_string(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "evidence_id": ev_id.to_string(),
                     "memory_id": mem_id.to_string(),
@@ -10048,6 +10302,9 @@ mod tests {
                 event_type: "relation.created".to_string(),
                 source_type: "admin_api".to_string(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "relation_id": rel_id.to_string(),
                     "workspace_id": ws.id,
@@ -10063,6 +10320,9 @@ mod tests {
                 event_type: "session.start".to_string(),
                 source_type: "admin_api".to_string(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "session_id": sess_id.to_string(),
                     "workspace_id": ws.id,
@@ -10079,6 +10339,9 @@ mod tests {
                 event_type: "checkpoint.create".to_string(),
                 source_type: "admin_api".to_string(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "checkpoint_id": chk_id.to_string(),
                     "session_id": sess_id.to_string(),
@@ -10096,6 +10359,9 @@ mod tests {
                 event_type: "context.compiled".to_string(),
                 source_type: "admin_api".to_string(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "context_package_id": pkg_id.to_string(),
                     "workspace_id": ws.id,

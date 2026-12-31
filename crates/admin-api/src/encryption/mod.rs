@@ -8,9 +8,16 @@
 mod config;
 mod envelope;
 mod kek;
+mod kms;
+mod rotation;
 
 pub use config::{EncryptionConfig, ProviderConfig};
 pub use envelope::{open_with, Envelope, EnvelopePacket};
 #[cfg(test)]
 pub use kek::MemoryKekProvider;
 pub use kek::{FileKekProvider, KekProvider};
+pub use kms::{AsyncKekProvider, KmsClient, KmsKekProvider};
+pub use rotation::{
+    file_keyring_async, file_keyring_async_from_env, kms_provider, rewrap_kek_versions,
+    FileKeyringAsync, RewrapReport,
+};

@@ -49,7 +49,7 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 
 Continuum is open core. The core durability plane: the memory lifecycle, MCP server, Axum admin API, and PostgreSQL schema: is Apache-2.0 forever.
 
-Premium capabilities (weighted verification, relevance compilation, and feature gating) live in commercial builds. The `crates/premium` crate currently ships in-repo under Apache-2.0 as an unwired placeholder; it is not connected to the MCP server or admin API and carries no behavior yet.
+Premium capabilities (weighted verification, relevance compilation, and feature gating) live in commercial builds. The `crates/premium` crate ships in-repo under Apache-2.0 and is wired into the admin API and MCP server behind a configurable feature gate (see below); it is not a separate deployment yet.
 
 ## Getting Started
 
@@ -120,7 +120,13 @@ Envelope encryption for sensitive fields is opt-in and off by default. Enable it
 
 Each write generates a fresh random 256-bit DEK, encrypts the field with AES-256-GCM, and wraps the DEK under the active KEK. To rotate, add a new version to the JSON keyring file, update `CONTINUUM_ENC_KEY_VERSION`, and restart: existing envelopes keep their original `*_kek_version` and remain decryptable while new writes use the active version. Retain old versions until an offline re-wrap/retirement job is run (no automatic re-wrap job ships in this phase). Back up key material separately from database backups; losing the KEK means losing the ability to decrypt existing ciphertext. Titles, metadata, and timestamps remain plaintext for indexing/RLS — do not put secrets there.
 
-Version history (`memory_versions`) is also encrypted at rest and is decrypted on read through the store API. Memory event payloads (`memory_events.payload`) are encrypted at rest; their `payload_hash` column hashes the stored ciphertext envelope (not the plaintext) so the database cannot be used as an offline confirmation oracle for low-entropy payloads. Encrypted fields are opaque ciphertext: the service does not perform full-text or semantic search over them, skips embedding generation for encrypted writes, and SQL exact-content dedupe applies only to plaintext rows. Sync currently decrypts outbox payloads in the sender process and re-encrypts them on the receiver; threading opaque client-side envelopes through the sync protocol is Phase 3.
+Version history (`memory_versions`) is also encrypted at rest and is decrypted on read through the store API. Memory event payloads (`memory_events.payload`) are encrypted at rest; their `payload_hash` column hashes the stored ciphertext envelope (not the plaintext) so the database cannot be used as an offline confirmation oracle for low-entropy payloads. Encrypted fields are opaque ciphertext: the service does not perform full-text or semantic search over them, skips embedding generation for encrypted writes, and SQL exact-content dedupe applies only to plaintext rows.
+
+Phase 3 sync encryption: when envelope encryption is active on the sender, the sync outbox ships the opaque encrypted envelope (`payload_encrypted`, `payload_kek_version`, `payload_wrapped_key`) instead of the decrypted payload, so sensitive payloads never travel decrypted over the wire. The receiver stores the envelope directly at rest and decrypts only for projection, skipping projection when the sender's KEK is unavailable (fail-soft; the encrypted row remains for later). Plaintext-over-wire remains when the sender has encryption disabled; enable encryption on both endpoints for end-to-end secrecy in transit.
+
+### Premium feature gate
+
+Premium capabilities are gated behind `CONTINUUM_PREMIUM_ENABLED` (truthy values `1`, `true`, `yes`, case-insensitive; unset or anything else disables premium). When disabled, `POST /memories/{id}/verify-premium` returns `403` without changing memory state, the MCP tool `continuum_verify_memory_premium` errors, and `GET /premium/status` reports `premium_available: false`. When enabled, verification returns a weighted score in [0,1] derived from evidence type, confidence, and supporting/contradicting/contextual relationships: corroborating items combine via a noisy-OR, contradicting items discount the accumulated score, and a score >= 0.75 counts as verified. The score and outcome are recorded in a verification run. Missing confidence defaults to 0.8. Task-aware compilation with `compiler_version: "premium-v1"` uses keyword relevance when premium is enabled and otherwise falls back to the standard compiler. The open-core endpoints (`POST /memories/{id}/verify`) remain available either way.
 
 ### TLS in transit
 
@@ -291,6 +297,14 @@ curl -s -X POST http://127.0.0.1:8080/sync/ack \
   -d "{\"node_id\":\"<NODE_ID>\",\"workspace_id\":\"$WORKSPACE\",\"sequence_number\":5}"
 
 # => {"node_id":"<NODE_ID>","workspace_id":"$WORKSPACE","last_acknowledged_sequence":5}
+
+A pull-side replication client polls `GET /sync/outbox` (with `after_seq` and
+a bearer token) and ingests events into another Continuum node's local store,
+then advances the remote cursor with `/sync/ack`. Enable it with
+`CONTINUUM_SYNC_PULL_URL` + `CONTINUUM_SYNC_PULL_AUTH_TOKEN`. Together with
+the push-side consumer (`CONTINUUM_SYNC_REMOTE_URL`), this enables
+cross-device replication where sensitive payloads travel as opaque encrypted
+envelopes and are decrypted only at rest by nodes sharing the sender's KEK.
 ```
 
 Cursors never move backwards when acknowledged with a lower sequence. Delivery is at-least-once: consumers should dedupe by `event_id`. Merging workspaces renumbers the source's events after the target's maximum sequence and keeps the lower cursor so a consumer re-reads rather than skips events.

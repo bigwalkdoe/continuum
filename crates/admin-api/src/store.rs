@@ -657,7 +657,18 @@ pub struct SyncOutboxRow {
     pub attempts: i64,
     pub created_at: DateTime<Utc>,
     /// The event payload; populated by claim/list from `memory_events.payload`.
+    /// When envelope encryption is active on the sender, `payload` holds the
+    /// decrypted plaintext (for local list/claim APIs) and the encrypted
+    /// envelope lives in the fields below.
     pub payload: Option<Value>,
+    /// Encrypted envelope ciphertext (base64: nonce || AES-256-GCM ciphertext).
+    /// Populated by claim when envelope encryption is active on the sender;
+    /// shipped through `/sync/ingest` so the payload never travels decrypted.
+    pub payload_encrypted: Option<String>,
+    /// KEK version used to wrap the DEK for this envelope.
+    pub payload_kek_version: Option<String>,
+    /// DEK wrapped under the KEK (base64).
+    pub payload_wrapped_key: Option<String>,
     /// When the row was last claimed (`sending`); NULL means no active claim.
     pub locked_at: Option<DateTime<Utc>>,
 }
@@ -670,6 +681,13 @@ pub struct SyncIngestEvent {
     pub source_type: String,
     pub source_ref: Option<String>,
     pub payload: Value,
+    /// Encrypted envelope ciphertext (base64), shipped when the sender has
+    /// envelope encryption active. The receiver stores it directly at rest.
+    pub payload_encrypted: Option<String>,
+    /// KEK version used to wrap the DEK for this envelope.
+    pub payload_kek_version: Option<String>,
+    /// DEK wrapped under the KEK (base64).
+    pub payload_wrapped_key: Option<String>,
 }
 
 /// Result of ingesting a batch: events inserted (`accepted`) vs. already
@@ -3591,6 +3609,9 @@ mod tests {
                 event_type: "memory.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "memory_id": mem_id,
                     "workspace_id": ws_id,
@@ -3612,6 +3633,9 @@ mod tests {
                 event_type: "memory_evidence.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "evidence_id": ev_id,
                     "memory_id": mem_id,
@@ -3631,6 +3655,9 @@ mod tests {
                 event_type: "relation.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "relation_id": rel_id,
                     "workspace_id": ws_id,
@@ -3646,6 +3673,9 @@ mod tests {
                 event_type: "memory.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "memory_id": mem_id,
                     "workspace_id": ws_id,
@@ -3728,6 +3758,9 @@ mod tests {
                 event_type: "memory.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "memory_id": mem_id,
                     "workspace_id": ws_id,
@@ -3749,6 +3782,9 @@ mod tests {
                 event_type: "memory_evidence.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "evidence_id": ev_id,
                     "memory_id": mem_id,
@@ -3765,6 +3801,9 @@ mod tests {
                 event_type: "relation.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "relation_id": rel_id,
                     "workspace_id": ws_id,
@@ -3780,6 +3819,9 @@ mod tests {
                 event_type: "session.start".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "session_id": sess_id,
                     "workspace_id": ws_id,
@@ -3796,6 +3838,9 @@ mod tests {
                 event_type: "checkpoint.create".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "checkpoint_id": chk_id,
                     "session_id": sess_id,
@@ -3813,6 +3858,9 @@ mod tests {
                 event_type: "context.compiled".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "context_package_id": pkg_id,
                     "workspace_id": ws_id,
@@ -3970,6 +4018,9 @@ mod tests {
                 event_type: "memory.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "memory_id": mem_id,
                     "workspace_id": ws_id,
@@ -3991,6 +4042,9 @@ mod tests {
                 event_type: "memory_evidence.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "evidence_id": ev_id,
                     "memory_id": mem_id,
@@ -4007,6 +4061,9 @@ mod tests {
                 event_type: "relation.created".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "relation_id": rel_id,
                     "workspace_id": ws_id,
@@ -4022,6 +4079,9 @@ mod tests {
                 event_type: "session.start".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "session_id": sess_id,
                     "workspace_id": ws_id,
@@ -4038,6 +4098,9 @@ mod tests {
                 event_type: "checkpoint.create".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "checkpoint_id": chk_id,
                     "session_id": sess_id,
@@ -4055,6 +4118,9 @@ mod tests {
                 event_type: "context.compiled".to_string(),
                 source_type: "admin_api".into(),
                 source_ref: None,
+                payload_encrypted: None,
+                payload_kek_version: None,
+                payload_wrapped_key: None,
                 payload: serde_json::json!({
                     "context_package_id": pkg_id,
                     "workspace_id": ws_id,

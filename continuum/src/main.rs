@@ -8,6 +8,7 @@
 use clap::Parser;
 mod retention;
 mod sync_consumer;
+mod sync_puller;
 mod tls;
 use std::net::{IpAddr, SocketAddr};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
@@ -186,6 +187,18 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("CONTINUUM_SYNC_AUTH_TOKEN set without CONTINUUM_SYNC_REMOTE_URL; sync consumer disabled");
     } else {
         tracing::info!("sync consumer disabled (local-only)");
+    }
+
+    // Cross-device replication puller (Phase 3): pulls remote outbox into the
+    // local store when CONTINUUM_SYNC_PULL_URL is set.
+    if let Some(config) = sync_puller::PullConfig::from_env() {
+        tracing::info!(remote_url = %config.remote_url, "sync puller enabled");
+        let puller_store: std::sync::Arc<dyn continuum_admin_api::store::AdminStore> =
+            store.clone();
+        let principal = continuum_admin_api::auth::Principal::wildcard_principal();
+        tokio::spawn(sync_puller::run_puller(puller_store, config, principal));
+    } else {
+        tracing::info!("sync puller disabled (set CONTINUUM_SYNC_PULL_URL to enable)");
     }
 
     if let Some(config) = retention::RetentionConfig::from_env() {

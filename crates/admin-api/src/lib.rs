@@ -865,6 +865,30 @@ async fn create_device(
     }))
 }
 
+/// Map stored evidence rows to the premium crate's `MemoryEvidence` model.
+/// Rows do not carry a confidence value, so scoring falls back to its
+/// documented moderate default (0.8) for every item.
+fn evidence_rows_to_model(
+    rows: &[crate::store::MemoryEvidenceRow],
+) -> Vec<continuum_memory::MemoryEvidence> {
+    rows.iter()
+        .filter_map(|row| {
+            Some(continuum_memory::MemoryEvidence {
+                id: row.id,
+                memory_id: row.memory_id,
+                event_id: row.event_id,
+                evidence_type: row.evidence_type.clone(),
+                evidence_ref: row.evidence_ref.clone(),
+                evidence_hash: row.evidence_hash.clone(),
+                relationship: continuum_core::EvidenceRelationship::parse(&row.relationship)?,
+                observed_at: row.observed_at,
+                confidence: None,
+                metadata: row.metadata.clone(),
+            })
+        })
+        .collect()
+}
+
 async fn verify_memory_premium(
     State(state): State<AppState>,
     Extension(principal): Extension<auth::Principal>,
@@ -872,6 +896,16 @@ async fn verify_memory_premium(
     body: Result<Json<VerifyMemoryRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<PremiumVerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
     let memory_id = Uuid::parse_str(&id).map_err(|_| bad_request("invalid memory id"))?;
+    // Feature gate: premium-only endpoints refuse when the deployment has not
+    // opted in, before any state change or existence leak.
+    if !continuum_premium::is_premium_available() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "premium capabilities are disabled (set CONTINUUM_PREMIUM_ENABLED=true to enable)".to_string(),
+            }),
+        ));
+    }
     let (verified, force) = match body {
         Ok(Json(request)) => (request.verified, request.force),
         Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(_)) => (true, false),
@@ -897,39 +931,36 @@ async fn verify_memory_premium(
         .await
         .map_err(store_error)?;
 
-    let (verification_score, premium_verified) = if continuum_premium::is_premium_available() {
-        let result = continuum_premium::enhanced_verify(memory.id, &[], "admin_api")
-            .map_err(|_| bad_request("premium verification failed"))?;
-        let score = result.score.value();
-        let ok = result.score.is_verified();
-        let _ = state
-            .store
-            .insert_verification_run(
-                &principal,
-                crate::store::VerificationRunRow {
-                    id: Uuid::now_v7(),
-                    memory_id,
-                    verifier_type: "premium".to_string(),
-                    result: if ok {
-                        "pass".to_string()
-                    } else {
-                        "soft_fail".to_string()
-                    },
-                    score: Some(score),
-                    explanation: Some(if evidence.is_empty() {
-                        "unbacked (forced)".to_string()
-                    } else {
-                        "evidence-backed".to_string()
-                    }),
-                    evidence_ids: evidence.iter().map(|e| e.id).collect(),
-                    created_at: Utc::now(),
+    let evidence_model = evidence_rows_to_model(&evidence);
+    let result = continuum_premium::enhanced_verify(memory.id, &evidence_model, "admin_api")
+        .map_err(|_| bad_request("premium verification failed"))?;
+    let score = result.score.value();
+    let ok = result.score.is_verified();
+    let _ = state
+        .store
+        .insert_verification_run(
+            &principal,
+            crate::store::VerificationRunRow {
+                id: Uuid::now_v7(),
+                memory_id,
+                verifier_type: "premium".to_string(),
+                result: if ok {
+                    "pass".to_string()
+                } else {
+                    "soft_fail".to_string()
                 },
-            )
-            .await;
-        (Some(score), Some(ok))
-    } else {
-        (None, None)
-    };
+                score: Some(score),
+                explanation: Some(if evidence.is_empty() {
+                    "unbacked (forced)".to_string()
+                } else {
+                    "evidence-backed".to_string()
+                }),
+                evidence_ids: evidence.iter().map(|e| e.id).collect(),
+                created_at: Utc::now(),
+            },
+        )
+        .await;
+    let (verification_score, premium_verified) = (Some(score), Some(ok));
 
     Ok(Json(PremiumVerifyResponse {
         memory: memory_response(&memory),
@@ -3506,6 +3537,102 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    static PREMIUM_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    fn premium_env_lock() -> &'static tokio::sync::Mutex<()> {
+        PREMIUM_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[tokio::test]
+    async fn test_verify_premium_requires_enabled_gate() {
+        let _guard = premium_env_lock().lock().await;
+        let state = test_state();
+        let router = AdminApiServer::router(state.clone());
+        let ws = create_workspace_id(&router).await;
+        let (status, body) = post_memory(&router, &ws, None).await;
+        assert!(status.is_success(), "create failed: {status} {body}");
+        let id = body["id"].as_str().expect("memory id");
+
+        // Bring the memory to a verifiable lifecycle state (candidate -> accepted).
+        let (as_, _) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{id}/accept"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(as_, StatusCode::OK, "accept failed: {as_}");
+
+        // Three supporting observations: when enabled, the weighted premium
+        // score should clear the verification threshold.
+        for _ in 0..3 {
+            let (es, _) = json_request(
+                &router,
+                "POST",
+                &format!("/memories/{id}/evidence"),
+                Some(TEST_TOKEN),
+                Some(r#"{"evidence_type":"observation","relationship":"supporting"}"#),
+            )
+            .await;
+            assert_eq!(es, StatusCode::CREATED);
+        }
+
+        // Disabled: the premium endpoint refuses and must not transition the memory.
+        std::env::remove_var("CONTINUUM_PREMIUM_ENABLED");
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{id}/verify-premium"),
+            Some(TEST_TOKEN),
+            Some(r#"{"verified":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("premium"),
+            "error should mention the premium gate: {body}"
+        );
+        // The memory must not have been verified by the blocked request.
+        let (gs, gb) = json_request(
+            &router,
+            "GET",
+            &format!("/memories/{id}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(gs, StatusCode::OK);
+        assert_ne!(
+            gb["verification_status"], "verified",
+            "blocked request must not verify the memory"
+        );
+
+        // Enabled: the same request succeeds with a weighted score.
+        std::env::set_var("CONTINUUM_PREMIUM_ENABLED", "1");
+        let (status, body) = json_request(
+            &router,
+            "POST",
+            &format!("/memories/{id}/verify-premium"),
+            Some(TEST_TOKEN),
+            Some(r#"{"verified":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["premium_available"], true);
+        let score = body["verification_score"]
+            .as_f64()
+            .expect("score present when premium is enabled");
+        assert!(
+            score >= 0.75,
+            "expected verified score >= 0.75, got {score}"
+        );
+        assert_eq!(body["premium_verified"], true);
+
+        std::env::remove_var("CONTINUUM_PREMIUM_ENABLED");
     }
 
     #[tokio::test]
