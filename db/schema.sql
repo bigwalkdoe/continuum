@@ -390,12 +390,22 @@ CREATE TABLE audit_logs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Trigger to prohibit UPDATE and DELETE on memory_events for non-admin roles
+-- Trigger to prohibit UPDATE and DELETE on memory_events for non-admin roles.
+-- Superusers and the literal admin role are permitted: both are administrators
+-- by definition and may maintain append-only audit rows. The unprivileged app
+-- role (continuum_app, NOSUPERUSER) remains blocked. The check is privilege-based
+-- (not just a role-name check) so CI/superuser connections named differently
+-- from "admin" are not falsely rejected.
 CREATE OR REPLACE FUNCTION memory_events_protect()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' OR TG_OP = 'DELETE' THEN
-        IF current_user <> 'admin' THEN
+        IF current_user <> 'admin'
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_roles
+                WHERE rolname = current_user AND rolsuper
+            )
+        THEN
             RAISE EXCEPTION 'memory_events is immutable for non-admin roles';
         END IF;
     END IF;
