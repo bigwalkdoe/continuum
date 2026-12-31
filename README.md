@@ -153,7 +153,7 @@ weakening the loopback default for bare-metal runs. Export
 `CONTINUUM_API_TOKENS` before `docker compose up`; the stack refuses to start
 without them.
 
-The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. For a schema change on an existing volume, apply the migrations in `db/migrations/` in order (for example `psql "$DATABASE_URL" -f db/migrations/002_app_role_and_rls.sql`), or recreate the volume with `docker compose down -v` (this deletes local data). The API connects as the restricted `continuum_app` role (NOBYPASSRLS) so PostgreSQL RLS enforces tenant scope; `schema.sql` and the migration create this role for local dev.
+The schema in `db/schema.sql` is applied only when the PostgreSQL volume is first created. It is kept in sync with the migration chain, so a fresh volume gets the complete schema (CI verifies this on the `Schema base (fresh install)` job). For a schema change on an existing volume, apply the migrations in `db/migrations/` in order (for example `psql "$DATABASE_URL" -f db/migrations/002_app_role_and_rls.sql`), or recreate the volume with `docker compose down -v` (this deletes local data). The API connects as the restricted `continuum_app` role (NOBYPASSRLS) so PostgreSQL RLS enforces tenant scope; `schema.sql` and the migration create this role for local dev.
 
 ## Usage
 

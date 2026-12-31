@@ -52,13 +52,11 @@ jobs:
         run: |
           set -euo pipefail
           DB_NAME="${DATABASE_URL##*/}"; DB_NAME="${DB_NAME%%\?*}"
-          # schema.sql is the canonical fresh base. It creates continuum_app
-          # WITHOUT a password (production sets one at deploy time), and CI did
-          # not apply migrations by default -- which left the RLS tests unable to
-          # authenticate as continuum_app and left the 009/010 objects absent.
-          # Provision the disposable test credential and replay the full migration
-          # chain on top of the base (validates 001-010 and creates the 009/010
-          # tables/policies the credential + RLS tests rely on).
+          # schema.sql is the canonical fresh base (kept in sync with the migration
+          # chain; guarded by the schema-base job). It creates continuum_app
+          # WITHOUT a password (production sets one at deploy time). Provision
+          # the disposable test credential and replay the full migration chain
+          # on top to validate 001-013 and keep this test DB current.
           sed "s/ON DATABASE continuum/ON DATABASE ${DB_NAME}/g" db/schema.sql \
             | psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f -
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
@@ -77,6 +75,84 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  schema-base:
+    name: Schema base (fresh install)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: continuum
+          POSTGRES_USER: continuum
+          POSTGRES_PASSWORD: continuum
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://continuum:continuum@localhost:5432/continuum
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Apply schema.sql only (fresh-install path)
+        run: |
+          set -euo pipefail
+          # Fresh installs apply db/schema.sql alone (no migration replay).
+          # Guard against it drifting from the migration chain.
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/schema.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE continuum_app WITH PASSWORD 'continuum_app';"
+
+      - name: Assert schema.sql matches the migration chain
+        run: |
+          set -euo pipefail
+          query() { psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "$1"; }
+          fail() { echo "FAIL: $1"; exit 1; }
+
+          [[ "$(query "SELECT to_regclass('public.agent_credentials') IS NOT NULL")" == "t" ]] \
+            || fail "agent_credentials missing from schema.sql (migration 009)"
+          [[ "$(query "SELECT count(*) FROM information_schema.columns WHERE table_name='sync_outbox' AND column_name IN ('locked_at','payload')")" == "2" ]] \
+            || fail "sync_outbox locked_at/payload missing from schema.sql (migration 005)"
+          [[ "$(query "SELECT to_regclass('public.memory_events_ws_seq_key') IS NOT NULL")" == "t" ]] \
+            || fail "memory_events_ws_seq_key missing from schema.sql (migration 004)"
+          [[ "$(query "SELECT relforcerowsecurity FROM pg_class WHERE relname='agent_credentials'")" == "t" ]] \
+            || fail "agent_credentials RLS not forced in schema.sql"
+          [[ "$(query "SELECT count(*) FROM pg_policy WHERE polrelid='agent_credentials'::regclass AND polname='tenant_isolation_agent_credentials'")" == "1" ]] \
+            || fail "agent_credentials tenant policy missing in schema.sql"
+          [[ "$(query "SELECT has_table_privilege('continuum_app','public.agent_credentials','SELECT')")" == "t" ]] \
+            || fail "continuum_app lacks SELECT on agent_credentials in schema.sql"
+          # Migration 010: agents policy must include the org-level EXISTS clause.
+          agents_policy=$(psql "$DATABASE_URL" -Atc \
+            "SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname='tenant_isolation_agents' AND polrelid='agents'::regclass")
+          [[ "$agents_policy" == *"workspaces w"* ]] \
+            || fail "agents policy missing org-level clause from schema.sql (migration 010)"
+          # Migration 002: default privileges so future tables are reachable.
+          [[ "$(query "SELECT count(*) FROM pg_default_acl WHERE defaclacl::text LIKE '%continuum_app%'")" -ge 2 ]] \
+            || fail "default privileges for continuum_app missing from schema.sql (migration 002)"
+
+          # Immutability regression: a superuser may write the ledger (this is
+          # what failed in CI before the privilege-based trigger fix) while a
+          # non-superuser app role is still blocked.
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL' || fail "superuser cannot write memory_events (trigger regression)"
+          INSERT INTO organizations (id, name) VALUES (gen_random_uuid(), 'guard');
+          INSERT INTO workspaces (id, name) VALUES (gen_random_uuid(), 'guard-ws');
+          INSERT INTO memory_events (id, workspace_id, event_type, source_type, payload, payload_hash)
+          VALUES (gen_random_uuid(), (SELECT id FROM workspaces WHERE name='guard-ws'),
+                  'test', 'test', '{}', 'hash');
+          UPDATE memory_events SET payload_hash = payload_hash
+          WHERE workspace_id IN (SELECT id FROM workspaces WHERE name='guard-ws');
+          SQL
+          if psql "postgres://continuum_app:continuum_app@localhost:5432/continuum" -v ON_ERROR_STOP=1 \
+              -c "SET app.all_workspaces = 'true'; UPDATE memory_events SET payload_hash = payload_hash WHERE workspace_id IN (SELECT id FROM workspaces WHERE name='guard-ws');" \
+              >/dev/null 2>&1; then
+            fail "non-superuser was able to write memory_events (immutability broken)"
+          fi
+          echo "schema-base assertions passed"
 
   docker:
     name: Docker
