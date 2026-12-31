@@ -2,6 +2,12 @@
 name = "continuum-memory"
 version = "0.1.0"
 edition = "2021"
+description = "Memory models, lifecycle states, and evidence tracking for agent memory in Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "memory", "lifecycle", "evidence", "rust"]
+categories = ["data-structures", "async"]
 
 [dependencies]
 continuum-core = { path = "../core" }

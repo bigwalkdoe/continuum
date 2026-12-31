@@ -2,6 +2,12 @@
 name = "continuum-mcp"
 version = "0.1.0"
 edition = "2021"
+description = "MCP JSON-RPC stdio server with 24 tools for memory lifecycle and sync replication in Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "mcp", "json-rpc", "stdio", "sync", "replication", "rust"]
+categories = ["api-bindings", "async"]
 
 [dependencies]
 continuum-premium = { path = "../premium" }

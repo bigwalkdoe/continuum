@@ -2,6 +2,12 @@
 name = "continuum-control"
 version = "0.1.0"
 edition = "2021"
+description = "Agent control plane primitives including sessions, devices, and credentials for Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "control", "session", "device", "credential", "rust"]
+categories = ["api-bindings", "async"]
 
 [dependencies]
 continuum-core = { path = "../core" }
