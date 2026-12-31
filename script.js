@@ -5,21 +5,27 @@
 
   var navToggle = document.querySelector(".nav-toggle");
   var siteNav = document.getElementById("site-nav");
-  var navToggleLabel = navToggle && navToggle.querySelector(".nav-toggle-label");
+  var navBackdrop = document.getElementById("nav-backdrop");
 
   if (navToggle && siteNav) {
     function setNavOpen(open) {
       siteNav.classList.toggle("is-open", open);
-      navToggle.setAttribute("aria-expanded", String(open));
-      if (navToggleLabel) {
-        navToggleLabel.textContent = open ? "Close" : "Menu";
+      if (navBackdrop) {
+        navBackdrop.classList.toggle("is-visible", open);
       }
+      navToggle.setAttribute("aria-expanded", String(open));
     }
 
     navToggle.addEventListener("click", function () {
       var isOpen = !siteNav.classList.contains("is-open");
       setNavOpen(isOpen);
     });
+
+    if (navBackdrop) {
+      navBackdrop.addEventListener("click", function () {
+        setNavOpen(false);
+      });
+    }
 
     siteNav.addEventListener("click", function (event) {
       if (event.target.closest("a")) {
@@ -121,4 +127,64 @@
       });
     });
   });
+
+  /* Back to top button */
+
+  var backToTop = document.getElementById("back-to-top");
+
+  if (backToTop) {
+    var visible = false;
+
+    function updateBackToTop() {
+      var isVisible = window.scrollY > 300;
+      if (isVisible !== visible) {
+        visible = isVisible;
+        backToTop.classList.toggle("is-visible", visible);
+      }
+    }
+
+    backToTop.addEventListener("click", function () {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+
+    window.addEventListener("scroll", updateBackToTop, { passive: true });
+    updateBackToTop();
+  }
+
+  /* Scroll-based active section highlighting in nav */
+
+  var navLinks = Array.prototype.slice.call(
+    document.querySelectorAll(".site-nav a[href^='#']")
+  );
+  var sections = navLinks
+    .map(function (link) {
+      return document.getElementById(link.getAttribute("href").slice(1));
+    })
+    .filter(Boolean);
+
+  if (sections.length && "IntersectionObserver" in window) {
+    var observer = new IntersectionObserver(
+      function (entries) {
+        entries.forEach(function (entry) {
+          var link = document.querySelector(
+            ".site-nav a[href='#" + entry.target.id + "']"
+          );
+          if (!link) {
+            return;
+          }
+          if (entry.isIntersecting) {
+            navLinks.forEach(function (l) {
+              l.classList.remove("is-active");
+            });
+            link.classList.add("is-active");
+          }
+        });
+      },
+      { rootMargin: "-20% 0% -60% 0%", threshold: 0 }
+    );
+
+    sections.forEach(function (section) {
+      observer.observe(section);
+    });
+  }
 })();
