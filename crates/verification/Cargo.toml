@@ -6,8 +6,7 @@ description = "Evidence-gated verification lifecycle with seven-state memory sta
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "verification", "evidence", "lifecycle", "state-machine", "rust"]
-categories = ["algorithms", "async"]
+keywords = ["agent", "verification", "evidence", "lifecycle", "rust"]
 
 [dependencies]
 continuum-core = { path = "../core" }

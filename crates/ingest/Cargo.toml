@@ -6,8 +6,7 @@ description = "Idempotent data ingestion with sync outbox and per-workspace curs
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "ingest", "sync", "idempotent", "cursor", "rust"]
-categories = ["database", "async"]
+keywords = ["agent", "ingest", "sync", "idempotent", "rust"]
 
 [dependencies]
 continuum-core = { path = "../core" }

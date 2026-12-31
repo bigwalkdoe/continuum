@@ -29,3 +29,17 @@ rand = "0.8"
 base64 = "0.22"
 getrandom = "0.2"
 generic-array = "0.14"
+
+[patch.crates-io]
+continuum-core = { path = "crates/core" }
+continuum-memory = { path = "crates/memory" }
+continuum-continuity = { path = "crates/continuity" }
+continuum-retrieval = { path = "crates/retrieval" }
+continuum-graph = { path = "crates/graph" }
+continuum-verification = { path = "crates/verification" }
+continuum-control = { path = "crates/control" }
+continuum-ingest = { path = "crates/ingest" }
+continuum-mcp = { path = "crates/mcp" }
+continuum-admin = { path = "crates/admin" }
+continuum-admin-api = { path = "crates/admin-api" }
+continuum-premium = { path = "crates/premium" }
