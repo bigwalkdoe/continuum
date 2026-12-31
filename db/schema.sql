@@ -504,6 +504,8 @@ ALTER TABLE sync_outbox ENABLE ROW LEVEL SECURITY; ALTER TABLE sync_outbox FORCE
 ALTER TABLE agent_credentials ENABLE ROW LEVEL SECURITY; ALTER TABLE agent_credentials FORCE ROW LEVEL SECURITY;
 ALTER TABLE sync_cursors ENABLE ROW LEVEL SECURITY; ALTER TABLE sync_cursors FORCE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY; ALTER TABLE audit_logs FORCE ROW LEVEL SECURITY;
+-- node_identity is a deployment-global singleton (local sync-node identity, one row, no tenant/workspace column), so it gets a single global policy rather than a tenant policy.
+ALTER TABLE node_identity ENABLE ROW LEVEL SECURITY; ALTER TABLE node_identity FORCE ROW LEVEL SECURITY;
 
 -- Tenant-scoped policies (fail closed when GUCs are unset/empty).
 CREATE POLICY tenant_isolation_organizations ON organizations
@@ -581,6 +583,9 @@ CREATE POLICY tenant_isolation_context_items ON context_items
     WITH CHECK (app_all_workspaces() OR EXISTS (SELECT 1 FROM context_packages cp WHERE cp.id = context_items.context_id AND cp.workspace_id = ANY(app_workspace_ids())));
 CREATE POLICY tenant_isolation_devices ON devices
     USING (app_all_workspaces() OR app_all_orgs()) WITH CHECK (app_all_workspaces() OR app_all_orgs());
+-- Global policy for the node_identity singleton (no tenant dimension; deployment-wide identity).
+CREATE POLICY node_identity_global ON node_identity
+    FOR ALL USING (true) WITH CHECK (true);
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='memory_embeddings') THEN
