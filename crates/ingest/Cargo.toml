@@ -2,6 +2,12 @@
 name = "continuum-ingest"
 version = "0.1.0"
 edition = "2021"
+description = "Idempotent data ingestion with sync outbox and per-workspace cursors for Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "ingest", "sync", "idempotent", "cursor", "rust"]
+categories = ["database", "async"]
 
 [dependencies]
 continuum-core = { path = "../core" }

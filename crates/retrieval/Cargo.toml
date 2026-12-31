@@ -2,6 +2,12 @@
 name = "continuum-retrieval"
 version = "0.1.0"
 edition = "2021"
+description = "Ranked retrieval and relevance scoring for agent context packages in Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "retrieval", "ranked", "relevance", "context", "rust"]
+categories = ["algorithms", "data-structures"]
 
 [dependencies]
 continuum-core = { path = "../core" }

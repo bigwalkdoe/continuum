@@ -2,6 +2,12 @@
 name = "continuum-admin-api"
 version = "0.1.0"
 edition = "2021"
+description = "Axum-based admin API for workspace, device, and memory management with PostgreSQL persistence in Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "admin", "api", "axum", "postgres", "postgresql", "rust"]
+categories = ["api-bindings", "database-backends"]
 
 [dependencies]
 continuum-core = { path = "../core" }

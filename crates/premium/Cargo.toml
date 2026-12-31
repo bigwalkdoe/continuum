@@ -2,6 +2,12 @@
 name = "continuum-premium"
 version = "0.1.0"
 edition = "2021"
+description = "Premium extension with weighted evidence scoring and task-aware relevance compilation for Continuum"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/bigwalkdoe/continuum"
+keywords = ["agent", "premium", "evidence-scoring", "relevance", "compilation", "rust"]
+categories = ["algorithms", "async"]
 
 [dependencies]
 continuum-core = { path = "../core" }
