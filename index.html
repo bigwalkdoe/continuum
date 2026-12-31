@@ -86,6 +86,7 @@ POST /memories
 # gate it through the lifecycle
 POST /memories/{id}/accept
 POST /memories/{id}/verify
+POST /memories/{id}/verify-premium
 POST /memories/{id}/activate</code></pre>
         <button class="copy-button" type="button" data-copy-target="hero-api">Copy</button>
         <p class="code-note">Illustrative API shape. The admin API persists state to PostgreSQL 18.</p>
@@ -202,11 +203,10 @@ POST /memories/{id}/activate</code></pre>
             <li>Ranked retrieval and task-aware context compilation in <code>crates/retrieval</code> and <code>crates/continuity</code></li>
             <li>PostgreSQL 18 schema with workspace-scoped foreign keys and RLS policies in <code>db/schema.sql</code></li>
             <li>PostgreSQL-backed admin API: every entity persists through a store trait, lifecycle transitions are transactional</li>
-            <li>MCP stdio server with twenty-three tools covering memory lifecycle, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication in <code>crates/mcp</code>, with tests</li>
             <li>Sync outbox with per-workspace event sequences and monotonic per-node cursors in the admin API and PostgreSQL schema</li>
             <li>MCP stdio server with twenty-four tools covering memory lifecycle, relations, sessions, checkpoints, context compilation, idempotent ingest, and sync replication in <code>crates/mcp</code>, with tests</li>
             <li>Cross-device replication: push-side sync consumer and pull-side sync puller with authenticated bearer tokens, opt-in via env vars</li>
-            <li>Premium extension (Phase 4): weighted evidence scoring (type/confidence/relationship weights, noisy-OR corroboration, contradiction discounts) behind a configurable feature gate via <code>CONTINUUM_PREMIUM_ENABLED</code>; a 403-gated admin endpoint and MCP tool <code>continuum_verify_memory_premium</code>; premium-v1 task-aware compilation with standard fallback</li>
+            <li>Premium extension (Phase 4): weighted evidence scoring (type/confidence/relationship weights, noisy-OR corroboration, contradiction discounts) behind a configurable feature gate via <code>CONTINUUM_PREMIUM_ENABLED</code>; a 403-gated admin endpoint <code>POST /memories/{id}/verify-premium</code> and MCP tool <code>continuum_verify_memory_premium</code>; premium-v1 task-aware compilation with standard fallback</li>
             <li>Envelope encryption at rest (Phase 2): AES-256-GCM per-write data encryption key, KEK-wrapped DEK, optional file-based KEK provider with JSON keyring rotation, fail-closed startup on misconfiguration</li>
             <li>Optional application-layer TLS (Phase 2): rustls-based HTTPS listener, fail-closed when only one of cert/key is configured, warning on plain-HTTP non-loopback binds</li>
             <li>Client-side encrypted sync envelopes (Phase 3): when envelope encryption is active, sync outbox ships opaque encrypted envelopes instead of decrypted payloads; receiver stores at rest and decrypts only for projection, skipping when the sender KEK is unavailable</li>
