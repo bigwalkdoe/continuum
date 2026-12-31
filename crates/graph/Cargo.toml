@@ -9,6 +9,6 @@ repository = "https://github.com/bigwalkdoe/continuum"
 keywords = ["agent", "graph", "contradiction", "cycle-detection", "rust"]
 
 [dependencies]
-continuum-core = "0.1.0"
-continuum-memory = "0.1.0"
+continuum-core = { path = "../core" }
+continuum-memory = { path = "../memory" }
 uuid = { workspace = true }

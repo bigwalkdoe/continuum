@@ -9,13 +9,13 @@ repository = "https://github.com/bigwalkdoe/continuum"
 keywords = ["agent", "admin", "api", "axum", "rust"]
 
 [dependencies]
-continuum-core = "0.1.0"
-continuum-memory = "0.1.0"
-continuum-continuity = "0.1.0"
-continuum-retrieval = "0.1.0"
-continuum-graph = "0.1.0"
-continuum-premium = "0.1.0"
-continuum-verification = "0.1.0"
+continuum-core = { path = "../core" }
+continuum-memory = { path = "../memory" }
+continuum-continuity = { path = "../continuity" }
+continuum-retrieval = { path = "../retrieval" }
+continuum-graph = { path = "../graph" }
+continuum-premium = { path = "../premium" }
+continuum-verification = { path = "../verification" }
 
 async-trait = "0.1"
 axum = { workspace = true }
