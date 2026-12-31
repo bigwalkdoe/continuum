@@ -13,8 +13,8 @@ name = "continuum"
 path = "src/main.rs"
 
 [dependencies]
-continuum-core = { path = "../crates/core" }
-continuum-admin-api = { path = "../crates/admin-api" }
+continuum-core = "0.1.0"
+continuum-admin-api = "0.1.0"
 
 axum = { workspace = true }
 tokio = { workspace = true }

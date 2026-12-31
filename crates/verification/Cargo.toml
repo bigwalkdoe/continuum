@@ -9,7 +9,7 @@ repository = "https://github.com/bigwalkdoe/continuum"
 keywords = ["agent", "verification", "evidence", "lifecycle", "rust"]
 
 [dependencies]
-continuum-core = { path = "../core" }
-continuum-memory = { path = "../memory" }
+continuum-core = "0.1.0"
+continuum-memory = "0.1.0"
 chrono = { workspace = true }
 uuid = { workspace = true }

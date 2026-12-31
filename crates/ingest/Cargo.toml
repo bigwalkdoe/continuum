@@ -9,5 +9,5 @@ repository = "https://github.com/bigwalkdoe/continuum"
 keywords = ["agent", "ingest", "sync", "idempotent", "rust"]
 
 [dependencies]
-continuum-core = { path = "../core" }
-continuum-memory = { path = "../memory" }
+continuum-core = "0.1.0"
+continuum-memory = "0.1.0"
