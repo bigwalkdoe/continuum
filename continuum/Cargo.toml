@@ -6,7 +6,7 @@ description = "Continuum admin API server binary - PostgreSQL-backed agent conti
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "server", "admin", "api", "postgres", "continuity", "rust"]
+keywords = ["agent", "server", "admin", "api", "rust"]
 
 [[bin]]
 name = "continuum"

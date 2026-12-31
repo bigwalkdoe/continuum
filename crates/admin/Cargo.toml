@@ -6,7 +6,7 @@ description = "Admin entity models for organizations, workspaces, devices, and a
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "admin", "organization", "workspace", "tenant", "rust"]
+keywords = ["agent", "admin", "organization", "workspace", "rust"]
 
 [dependencies]
 continuum-core = "0.1.0"

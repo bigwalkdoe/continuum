@@ -6,7 +6,7 @@ description = "Agent control plane primitives including sessions, devices, and c
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "control", "session", "device", "credential", "rust"]
+keywords = ["agent", "control", "session", "device", "rust"]
 
 [dependencies]
 continuum-core = "0.1.0"

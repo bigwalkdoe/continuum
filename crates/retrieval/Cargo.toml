@@ -6,7 +6,7 @@ description = "Ranked retrieval and relevance scoring for agent context packages
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "retrieval", "ranked", "relevance", "context", "rust"]
+keywords = ["agent", "retrieval", "ranked", "relevance", "rust"]
 
 [dependencies]
 continuum-core = { path = "../core" }

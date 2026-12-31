@@ -6,7 +6,7 @@ description = "MCP JSON-RPC stdio server with 24 tools for memory lifecycle and 
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bigwalkdoe/continuum"
-keywords = ["agent", "mcp", "json-rpc", "stdio", "sync", "replication", "rust"]
+keywords = ["agent", "mcp", "json-rpc", "stdio", "rust"]
 
 [dependencies]
 continuum-premium = { path = "../premium" }
