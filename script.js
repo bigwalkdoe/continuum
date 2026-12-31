@@ -17,7 +17,8 @@
     }
 
     navToggle.addEventListener("click", function () {
-      setNavOpen(!siteNav.classList.contains("is-open"));
+      var isOpen = !siteNav.classList.contains("is-open");
+      setNavOpen(isOpen);
     });
 
     siteNav.addEventListener("click", function (event) {
@@ -106,6 +107,13 @@
             : "Copy failed — select the code and copy manually";
         }
         button.textContent = copied ? "Copied" : "Copy failed";
+
+        if (copied) {
+          button.classList.add("copy-flash");
+          window.setTimeout(function () {
+            button.classList.remove("copy-flash");
+          }, 600);
+        }
 
         window.setTimeout(function () {
           button.textContent = "Copy";
