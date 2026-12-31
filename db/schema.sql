@@ -108,6 +108,10 @@ CREATE INDEX memory_events_workspace_occurred_idx
 ON memory_events(workspace_id, occurred_at DESC)
 WHERE occurred_at IS NOT NULL;
 
+-- One event per sequence per workspace (migration 004).
+CREATE UNIQUE INDEX memory_events_ws_seq_key
+    ON memory_events (workspace_id, sequence_number);
+
 -- Application-level and database-level controls must prohibit UPDATE and DELETE on the authoritative event ledger for normal application roles.
 -- Administrative erasure workflows need a separately controlled mechanism for legally required data removal.
 
@@ -348,7 +352,11 @@ CREATE TABLE sync_outbox (
     sequence_number BIGINT NOT NULL,
     sync_status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Claim lock for crashed consumers (migration 005) and the event
+    -- payload retained for shipping.
+    locked_at TIMESTAMPTZ,
+    payload JSONB
 );
 
 CREATE INDEX sync_outbox_workspace_created_idx
@@ -418,6 +426,35 @@ CREATE TRIGGER memory_events_immutable
 BEFORE UPDATE OR DELETE ON memory_events
 FOR EACH ROW EXECUTE FUNCTION memory_events_protect();
 
+-- Revocable agent/service credentials (migration 009 / issue #41, #26).
+-- Only a SHA-256 hash of the bearer token is stored; the plaintext is
+-- returned exactly once at issue/rotate time. Revocation is enforced
+-- immediately by the auth path. The auth middleware resolves a credential by
+-- token hash before tenant GUCs are known, so its startup lookup runs a
+-- short-lived read-only transaction with all-workspaces/all-orgs enabled.
+CREATE TABLE agent_credentials (
+    id UUID PRIMARY KEY,
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    capabilities TEXT[] NOT NULL,
+    manage_orgs BOOLEAN NOT NULL DEFAULT false,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'revoked')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    revoked_by TEXT,
+    replaced_by UUID REFERENCES agent_credentials(id) ON DELETE SET NULL,
+    note TEXT
+);
+
+CREATE INDEX agent_credentials_agent_idx ON agent_credentials(agent_id);
+CREATE INDEX agent_credentials_workspace_idx ON agent_credentials(workspace_id);
+CREATE INDEX agent_credentials_active_idx
+    ON agent_credentials(workspace_id) WHERE status = 'active';
+
 -- Application role (used by the admin API). NOBYPASSRLS ensures RLS applies.
 -- The role is created without a password; the deployment operator must set
 -- one (e.g. ALTER ROLE continuum_app WITH PASSWORD '<strong secret>') before
@@ -434,6 +471,8 @@ GRANT CONNECT ON DATABASE continuum TO continuum_app;
 GRANT USAGE ON SCHEMA public TO continuum_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO continuum_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO continuum_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO continuum_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO continuum_app;
 
 -- Tenant GUC helpers (transaction-local settings set by the API).
 CREATE OR REPLACE FUNCTION app_all_orgs() RETURNS boolean
@@ -462,6 +501,7 @@ ALTER TABLE checkpoints ENABLE ROW LEVEL SECURITY; ALTER TABLE checkpoints FORCE
 ALTER TABLE context_packages ENABLE ROW LEVEL SECURITY; ALTER TABLE context_packages FORCE ROW LEVEL SECURITY;
 ALTER TABLE context_items ENABLE ROW LEVEL SECURITY; ALTER TABLE context_items FORCE ROW LEVEL SECURITY;
 ALTER TABLE sync_outbox ENABLE ROW LEVEL SECURITY; ALTER TABLE sync_outbox FORCE ROW LEVEL SECURITY;
+ALTER TABLE agent_credentials ENABLE ROW LEVEL SECURITY; ALTER TABLE agent_credentials FORCE ROW LEVEL SECURITY;
 ALTER TABLE sync_cursors ENABLE ROW LEVEL SECURITY; ALTER TABLE sync_cursors FORCE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY; ALTER TABLE audit_logs FORCE ROW LEVEL SECURITY;
 
@@ -475,7 +515,26 @@ CREATE POLICY tenant_isolation_workspaces ON workspaces
 CREATE POLICY tenant_isolation_projects ON projects
     USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
 CREATE POLICY tenant_isolation_agents ON agents
-    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
+    USING (
+        app_all_workspaces()
+        OR workspace_id = ANY(app_workspace_ids())
+        OR EXISTS (
+            SELECT 1 FROM workspaces w
+            WHERE w.id = agents.workspace_id
+              AND w.organization_id IS NOT NULL
+              AND (app_all_orgs() OR w.organization_id = ANY(app_org_ids()))
+        )
+    )
+    WITH CHECK (
+        app_all_workspaces()
+        OR workspace_id = ANY(app_workspace_ids())
+        OR EXISTS (
+            SELECT 1 FROM workspaces w
+            WHERE w.id = agents.workspace_id
+              AND w.organization_id IS NOT NULL
+              AND (app_all_orgs() OR w.organization_id = ANY(app_org_ids()))
+        )
+    );
 CREATE POLICY tenant_isolation_memory_events ON memory_events
     USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
 CREATE POLICY tenant_isolation_memories ON memories
@@ -491,6 +550,19 @@ CREATE POLICY tenant_isolation_context_packages ON context_packages
 CREATE POLICY tenant_isolation_sync_outbox ON sync_outbox
     USING (EXISTS (SELECT 1 FROM memory_events e WHERE e.id = sync_outbox.event_id))
     WITH CHECK (EXISTS (SELECT 1 FROM memory_events e WHERE e.id = sync_outbox.event_id));
+CREATE POLICY tenant_isolation_agent_credentials ON agent_credentials
+    USING (
+        app_all_workspaces()
+        OR app_all_orgs()
+        OR workspace_id = ANY(app_workspace_ids())
+        OR (organization_id IS NOT NULL AND organization_id = ANY(app_org_ids()))
+    )
+    WITH CHECK (
+        app_all_workspaces()
+        OR app_all_orgs()
+        OR workspace_id = ANY(app_workspace_ids())
+        OR (organization_id IS NOT NULL AND organization_id = ANY(app_org_ids()))
+    );
 CREATE POLICY tenant_isolation_sync_cursors ON sync_cursors
     USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids())) WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()));
 CREATE POLICY tenant_isolation_audit_logs ON audit_logs
