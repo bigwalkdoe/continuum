@@ -12,9 +12,14 @@ keywords = ["agent", "server", "admin", "api", "rust"]
 name = "continuum"
 path = "src/main.rs"
 
+[[bin]]
+name = "continuum-migrate"
+path = "src/migrate.rs"
+
 [dependencies]
 continuum-core = { path = "../crates/core" }
 continuum-admin-api = { path = "../crates/admin-api" }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 
 axum = { workspace = true }
 tokio = { workspace = true }
