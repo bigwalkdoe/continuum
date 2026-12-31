@@ -29,7 +29,16 @@
     <a class="wordmark" href="#top" aria-label="Continuum home">continuum<span class="wordmark-dot">.</span></a>
 
     <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
-      <span class="nav-toggle-label">Menu</span>
+      <span class="visually-hidden">Menu</span>
+      <svg class="nav-hamburger" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="3" y1="12" x2="21" y2="12"></line>
+        <line x1="3" y1="6" x2="21" y2="6"></line>
+        <line x1="3" y1="18" x2="21" y2="18"></line>
+      </svg>
+      <svg class="nav-close" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+      </svg>
     </button>
 
     <nav id="site-nav" class="site-nav" aria-label="Primary">
@@ -63,7 +72,7 @@
       <div class="hero-card" aria-label="Continuum lifecycle and API shape">
         <div class="hero-card-head">
           <span class="card-kicker">The write path</span>
-          <span class="card-live"><span class="status-dot" aria-hidden="true"></span> state-gated</span>
+          <span class="card-live"><span class="status-dot status-dot--live" aria-hidden="true"></span> state-gated</span>
         </div>
 
         <ol class="mini-lifecycle" aria-label="Memory lifecycle states">
@@ -97,6 +106,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">The problem</p>
         <h2 id="problem-title">Fuzzy recall breaks autonomous workflows.</h2>
+<a href="#problem-title" class="section-anchor" aria-label="Link to this section">#</a>
         <p class="section-lede">A chat memory tool is built to retrieve plausible text. An autonomous agent needs a record it can trust, conflict with, and resume from.</p>
       </div>
 
@@ -124,6 +134,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">How Continuum works</p>
         <h2 id="how-title">Deterministic state governance for non-deterministic agents.</h2>
+<a href="#how-title" class="section-anchor" aria-label="Link to this section">#</a>
         <p class="section-lede">Memories do not jump straight into prompt context. They move through an explicit lifecycle, with evidence and graph rules deciding what is allowed to compile.</p>
       </div>
 
@@ -190,6 +201,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">Current status</p>
         <h2 id="status-title">The core is real; the runtime is still early.</h2>
+<a href="#status-title" class="section-anchor" aria-label="Link to this section">#</a>
         <p class="section-lede">Continuum is Alpha. Here is exactly what a deploy today gets you, and what is still in build.</p>
       </div>
 
@@ -228,6 +240,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">Comparison</p>
         <h2 id="compare-title">Built for production systems, not just chat recall.</h2>
+<a href="#compare-title" class="section-anchor" aria-label="Link to this section">#</a>
       </div>
 
       <div class="table-wrap">
@@ -280,6 +293,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">Open core</p>
         <h2 id="open-core-title">Apache-2.0 core. Built for teams that scale.</h2>
+<a href="#open-core-title" class="section-anchor" aria-label="Link to this section">#</a>
       </div>
 
       <div class="open-grid">
@@ -300,6 +314,7 @@ POST /memories/{id}/activate</code></pre>
       <div class="section-head">
         <p class="eyebrow">Get started</p>
         <h2 id="get-started-title">Run the state plane locally.</h2>
+<a href="#get-started-title" class="section-anchor" aria-label="Link to this section">#</a>
         <p class="section-lede">Deploy with Docker Compose in about a minute, or compile from source with Cargo. Both paths run the PostgreSQL-backed admin API.</p>
       </div>
 
@@ -347,6 +362,7 @@ cargo run --bin continuum -- --host 127.0.0.1 --port 8080</code></pre>
     <section class="final-cta" id="final" aria-labelledby="final-title">
       <p class="eyebrow">Next</p>
       <h2 id="final-title">Give your agents a memory you can actually audit.</h2>
+<a href="#final-title" class="section-anchor" aria-label="Link to this section">#</a>
       <p class="final-lede">Deploy locally in about a minute with Docker Compose or compile directly from source with Cargo.</p>
       <div class="hero-actions">
         <a class="button button-primary" href="https://github.com/bigwalkdoe/continuum" target="_blank" rel="noopener noreferrer">Star on GitHub</a>
