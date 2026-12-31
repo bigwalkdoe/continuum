@@ -2049,8 +2049,11 @@ async fn workspaces_by_id(
         .collect())
 }
 
-/// Returns `403` when the workspace exists but is outside the principal's
-/// scope; a nonexistent workspace keeps its `400` contract.
+/// Authorizes access to `workspace_id`.
+///
+/// Both a nonexistent workspace and one outside the principal's scope return
+/// `400 "workspace not found"`: distinguishing them would let a credential
+/// enumerate workspace IDs, so the two cases share one non-leaking response.
 async fn workspace_permission(
     state: &AppState,
     principal: &auth::Principal,
@@ -2066,7 +2069,9 @@ async fn workspace_permission(
     }
     let workspaces = workspaces_by_id(state, principal).await?;
     if !workspaces.contains_key(&workspace_id) {
-        return Err(forbidden("workspace not accessible"));
+        // Out-of-scope but existing: same non-enumerating response as a
+        // nonexistent workspace, so the status code does not reveal existence.
+        return Err(bad_request("workspace not found"));
     }
     Ok(())
 }
@@ -3344,9 +3349,10 @@ mod tests {
             Some(&memory_body(ws_b, 1)),
         )
         .await;
-        assert!(
-            st == StatusCode::FORBIDDEN || st == StatusCode::NOT_FOUND,
-            "cross-workspace write must be denied, got {st}"
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "cross-workspace write must be denied (400, non-enumerating), got {st}"
         );
     }
 
@@ -5771,7 +5777,7 @@ mod tests {
             Some(format!(r#"{{"name":"x","workspace_id":"{ws_b}"}}"#).as_str()),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, _) = json_request(
             &router,
@@ -5802,7 +5808,7 @@ mod tests {
             Some(format!(r#"{{"name":"x","workspace_id":"{ws_b}","adapter":"test"}}"#).as_str()),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, _) = json_request(
             &router,
@@ -5958,7 +5964,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = json_request(
             &router,
@@ -6025,7 +6031,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = json_request(
             &router,
@@ -6090,7 +6096,7 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![relation_a.id.to_string()]);
 
-        // An explicit foreign workspace filter is 403.
+        // An explicit foreign workspace filter is 400 (non-enumerating).
         let (status, _) = json_request(
             &router,
             "GET",
@@ -6099,9 +6105,9 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // Creating a relation in a foreign workspace is 403.
+        // Creating a relation in a foreign workspace is 400 (non-enumerating).
         let (status, _) = json_request(
             &router,
             "POST",
@@ -6116,7 +6122,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Graph endpoints are scoped the same way.
         let (status, _) = json_request(
@@ -6127,7 +6133,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = json_request(
             &router,
@@ -6225,7 +6231,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.as_array().unwrap().is_empty());
 
-        // A foreign workspace is forbidden.
+        // A foreign workspace is rejected with the same non-enumerating 400
+        // as a nonexistent one.
         let (status, _) = json_request(
             &router,
             "GET",
@@ -6234,7 +6241,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Invalid workspace ids are 400.
         let (status, _) = json_request(
@@ -6313,7 +6320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sync_ingest_cross_workspace_is_403() {
+    async fn test_sync_ingest_cross_workspace_is_400() {
         let state = scoped_state();
         seed_tenants(&state).await;
         let router = AdminApiServer::router(state);
@@ -6326,7 +6333,7 @@ mod tests {
         .to_string();
         let (status, _) =
             json_request(&router, "POST", "/sync/ingest", Some(WS_TOKEN), Some(&body)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     // #26: agent principals are least-privilege. A read-only agent can read
