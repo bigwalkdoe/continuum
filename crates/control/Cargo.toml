@@ -9,5 +9,5 @@ repository = "https://github.com/bigwalkdoe/continuum"
 keywords = ["agent", "control", "session", "device", "credential", "rust"]
 
 [dependencies]
-continuum-core = { path = "../core" }
+continuum-core = "0.1.0"
 uuid = { workspace = true }
