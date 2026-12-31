@@ -1,4 +1,4 @@
--- 009_node_identity_rls.sql
+-- 014_node_identity_rls.sql
 --
 -- Enable RLS on the node_identity singleton with a global policy.
 --

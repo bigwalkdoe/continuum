@@ -28,6 +28,11 @@ primary_region = "iad"
   cpu_kind = "shared"
   cpus = 1
 
+[deploy]
+  # Apply pending migrations before new machines receive traffic. Fails the
+  # deploy if the schema can't be brought up to date. No-op when current.
+  release_command = "continuum-migrate --dir /app/migrations"
+
 [[mounts]]
   source = "continuum_data"
   destination = "/app/db"

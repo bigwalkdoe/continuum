@@ -19,19 +19,22 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY continuum ./continuum
 
-# Build the binary in release mode.
-RUN cargo build --release --bin continuum
+# Build the binaries in release mode.
+RUN cargo build --release --bin continuum --bin continuum-migrate
 
 # Runtime image.
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y \
+    ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 continuum \
     && useradd --system --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin continuum \
     && chown -R continuum:continuum /app
 COPY --from=builder /build/target/release/continuum /usr/local/bin/continuum
+COPY --from=builder /build/target/release/continuum-migrate /usr/local/bin/continuum-migrate
 COPY db/schema.sql /app/db/schema.sql
-RUN chown continuum:continuum /usr/local/bin/continuum /app/db/schema.sql
+COPY db/migrations /app/migrations
+RUN chown continuum:continuum /usr/local/bin/continuum /usr/local/bin/continuum-migrate /app/db/schema.sql
 
 EXPOSE 8080
 ENV RUST_LOG=info

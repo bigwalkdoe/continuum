@@ -36,6 +36,7 @@ For deeper design/architecture notes, use the docs that are part of the public p
 - `cargo test`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo fmt --check`
+- `cargo run --bin continuum-migrate -- --dir db/migrations`   # apply pending migrations (records in schema_migrations); `--baseline` only when bootstrapping an existing env
 
 If a command is not available or the repo uses a different toolchain, follow the
 CI workflow (`.github/workflows/`) and the project README; the canonical check
