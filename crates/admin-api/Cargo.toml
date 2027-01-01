@@ -22,6 +22,9 @@ axum = { workspace = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"] }
 bytes = "1"
 sha2 = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tracing = "0.1"
+hmac = "0.13"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

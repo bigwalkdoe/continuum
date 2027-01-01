@@ -225,6 +225,7 @@ POST /memories/{id}/activate</code></pre>
             <li>Optional application-layer TLS (Phase 2): rustls-based HTTPS listener, fail-closed when only one of cert/key is configured, warning on plain-HTTP non-loopback binds</li>
             <li>Client-side encrypted sync envelopes (Phase 3): when envelope encryption is active, sync outbox ships opaque encrypted envelopes instead of decrypted payloads; receiver stores at rest and decrypts only for projection, skipping when the sender KEK is unavailable</li>
             <li>KMS-based KEK provider and offline re-wrap/retirement job (Phase 3): pluggable KmsClient trait plus a job that re-wraps DEKs under a new KEK version without re-encrypting data</li>
+            <li>Outbound webhooks: per-workspace subscriptions with event-type filters, HMAC-SHA256-signed deliveries (<code>X-Continuum-Signature</code> over <code>{timestamp}.{body}</code>), queued in the same transaction as the triggering event, exponential backoff with a dead-letter state, manual replay, and delivery inspection (<code>/webhooks/subscriptions</code>, <code>/webhooks/deliveries</code>)</li>
           </ul>
         </article>
         <article class="status-card status-next">
@@ -232,7 +233,7 @@ POST /memories/{id}/activate</code></pre>
           <ul>
             <li>Cloud control plane: account and device registry, workspace coordination, backup and recovery, and multi-device continuity (commercial offering; the open-core node is self-hosted and runs standalone today)</li>
             <li>Language SDKs for agent frameworks (only MCP stdio and the REST admin API ship today)</li>
-            <li>Webhook and agent-hook integrations for event-driven memory updates</li>
+            <li>Agent hooks: in-process pre/post-ingest and context-compilation extensions (outbound webhook subscriptions ship today)</li>
           </ul>
         </article>
       </div>

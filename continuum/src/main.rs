@@ -214,6 +214,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("retention task disabled (local-only)");
     }
 
+    // Outbound webhook deliveries (#80): signs and POSTs queued events with
+    // exponential backoff. Enabled by default; no configuration required.
+    let webhook_store: std::sync::Arc<dyn continuum_admin_api::store::AdminStore> = store.clone();
+    tokio::spawn(continuum_admin_api::webhooks::run_worker(
+        webhook_store,
+        continuum_admin_api::webhooks::WebhookWorkerConfig::from_env(),
+    ));
+
     let listener = tokio::net::TcpListener::bind(addr).await?;
     match tls_acceptor {
         Some(acceptor) => {

@@ -30,7 +30,7 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 • **Stage:** alpha
 • **Owner:** [bigwalkdoe](https://github.com/bigwalkdoe)
 • **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md) — remaining work (cloud
-  control plane, language SDKs, webhooks/hooks)
+  control plane, language SDKs, agent hooks)
 
 ## Features
 
@@ -38,6 +38,7 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 • Evidence evaluation and verification runs, including weighted premium scoring behind a feature gate
 • Graph relationships, contradiction detection, and dependency cycle detection
 • Ranked memory retrieval and task-aware context compilation
+• Outbound webhooks with HMAC signing, retry/backoff, dead-lettering, and replay
 • Sessions and recoverable checkpoints for cross-agent continuity
 • Workspace-scoped sync outbox and monotonic per-node cursors, audit logging, and scope checks
 • Cross-device replication via push-side sync consumer and pull-side sync puller with authenticated bearer tokens

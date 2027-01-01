@@ -398,6 +398,52 @@ CREATE TABLE audit_logs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Webhook subscriptions and their deliveries. Subscriptions are per workspace
+-- and filter on event type; deliveries are created in the same transaction as
+-- the memory event that triggered them (see migration 015), so a delivery can
+-- never be lost when the event commits.
+CREATE TABLE webhook_subscriptions (
+    id UUID PRIMARY KEY,
+    workspace_id UUID NOT NULL REFERENCES workspaces(id),
+    url TEXT NOT NULL,
+    -- JSON array of event types to fan out to; empty means all events.
+    event_types JSONB NOT NULL DEFAULT '[]',
+    -- Secret used to HMAC-sign deliveries. Stored as text; production should
+    -- encrypt this column with the KEK provider before deployment.
+    secret TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX webhook_subscriptions_workspace_idx ON webhook_subscriptions(workspace_id);
+
+CREATE TABLE webhook_deliveries (
+    id UUID PRIMARY KEY,
+    workspace_id UUID NOT NULL REFERENCES workspaces(id),
+    subscription_id UUID NOT NULL REFERENCES webhook_subscriptions(id),
+    event_id UUID NOT NULL,
+    event_type TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    -- pending | delivering | succeeded | failed | dead
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 8,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivered_at TIMESTAMPTZ
+);
+
+CREATE INDEX webhook_deliveries_due_idx
+    ON webhook_deliveries(next_attempt_at)
+    WHERE status IN ('pending', 'failed');
+CREATE INDEX webhook_deliveries_subscription_idx
+    ON webhook_deliveries(subscription_id, created_at DESC);
+
+-- RLS for webhook tables is applied after the helper functions are defined
+-- (see the end of this file); the tables themselves live above.
+
 -- Trigger to prohibit UPDATE and DELETE on memory_events for non-admin roles.
 -- Superusers and the literal admin role are permitted: both are administrators
 -- by definition and may maintain append-only audit rows. The unprivileged app
@@ -598,3 +644,16 @@ BEGIN
     END IF;
 END
 $$;
+
+-- Webhook RLS (applied after the helper functions above).
+ALTER TABLE webhook_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webhook_subscriptions FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation_webhook_subscriptions ON webhook_subscriptions
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()) OR current_setting('app.trusted_worker', true) = 'on')
+    WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()) OR current_setting('app.trusted_worker', true) = 'on');
+
+ALTER TABLE webhook_deliveries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webhook_deliveries FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation_webhook_deliveries ON webhook_deliveries
+    USING (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()) OR current_setting('app.trusted_worker', true) = 'on')
+    WITH CHECK (app_all_workspaces() OR workspace_id = ANY(app_workspace_ids()) OR current_setting('app.trusted_worker', true) = 'on');
