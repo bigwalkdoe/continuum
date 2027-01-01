@@ -44,7 +44,7 @@ jobs:
 
       - name: Extract Docker metadata (app)
         id: meta_app
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/bigwalkdoe/continuum
           tags: |
@@ -57,7 +57,7 @@ jobs:
 
       - name: Extract Docker metadata (postgres)
         id: meta_postgres
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/bigwalkdoe/continuum-postgres
           tags: |
