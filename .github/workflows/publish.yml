@@ -44,7 +44,7 @@ jobs:
 
       - name: Extract Docker metadata (app)
         id: meta_app
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/bigwalkdoe/continuum
           tags: |
@@ -57,7 +57,7 @@ jobs:
 
       - name: Extract Docker metadata (postgres)
         id: meta_postgres
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/bigwalkdoe/continuum-postgres
           tags: |
@@ -69,7 +69,7 @@ jobs:
             org.opencontainers.image.description=Continuum PostgreSQL with schema preloaded
 
       - name: Build and push app image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -80,7 +80,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Build and push postgres image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.postgres
