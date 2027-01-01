@@ -30,7 +30,7 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 • **Stage:** alpha
 • **Owner:** [bigwalkdoe](https://github.com/bigwalkdoe)
 • **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md) — remaining work (cloud
-  control plane, language SDKs, agent hooks)
+  control plane, agent hooks)
 
 ## Features
 
@@ -44,6 +44,7 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 • Cross-device replication via push-side sync consumer and pull-side sync puller with authenticated bearer tokens
 • Input normalization and memory candidate extraction
 • MCP stdio JSON-RPC server (twenty-five tools) for tool discovery and invocation
+• Typed Python, TypeScript/Node, and Go SDKs (sync-only v0.1) for the memory plane, covered by a shared 14-scenario contract suite
 • Axum admin API for organizations, workspaces, projects, agents, devices, and memories
 • Envelope encryption at rest (AES-256-GCM) with KEK-wrapped DEKs and pluggable KMS provider
 • Optional application-layer TLS via rustls
@@ -375,6 +376,60 @@ Load the database schema directly:
 psql -d continuum -f db/schema.sql
 ```
 
+### Language SDKs (v0.1)
+
+Typed synchronous clients for the memory plane are available for Python,
+TypeScript/Node, and Go. They cover the same operations as the admin API
+(workspaces, memories, ingest, relations, sessions/checkpoints, context
+compilation, and sync ack) and perform no automatic retries; idempotency for
+`ingest` and duplicate creates is handled by the API.
+
+```bash
+# Python
+pip install continuum-sdk-py
+# or, from a checkout: cd sdk/python && python -m pip install -e '.[test]'
+
+# TypeScript/Node
+npm install @bigwalkdoe/continuum-sdk
+# or, from a checkout: npm install ./sdk/typescript
+
+# Go
+go get github.com/bigwalkdoe/continuum/sdks/go
+```
+
+Minimal Python flow (the other SDKs mirror it; see [docs/SDK.md](docs/SDK.md)
+and the `sdk/*/examples/agent` programs for full runnable loops):
+
+```python
+from continuum_sdk import ContinuumClient
+
+client = ContinuumClient(base_url=..., token=...)
+workspace = client.create_workspace("agent-demo")
+memory = client.ingest(workspace.id, memory_type="note", title="task output", content="result")
+memory = client.accept_memory(memory.id)
+memory = client.verify_memory(memory.id, verified=True, force=True)
+memory = client.activate_memory(memory.id)
+```
+
+Each SDK has unit tests and a contract-suite run against the shared 14-scenario
+catalog (`sdk-contracts/scenarios.json`). Run all suites and the parity check
+with:
+
+```bash
+scripts/sdk-contract-stack.sh up
+eval "$(scripts/sdk-contract-stack.sh env)"
+cd sdk/python && python -m pytest tests/unit -q && python -m pytest tests/contract -q
+cd ../typescript && npm ci && npm run build && npm test && npm run test:contract
+cd ../go && go vet ./... && go test ./...
+cd ../..
+python3 scripts/check-sdk-parity.py
+scripts/sdk-contract-stack.sh down
+```
+
+Publishing is manual when registry credentials are unavailable; CI runs
+packaging dry-runs (`python -m build` + `twine check`, `npm pack --dry-run`) and
+the contract matrix regardless.
+
 ## Development
 
 Run formatting, linting, and tests:
@@ -413,7 +468,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture specificat
 │   └── premium/            # Open-core premium extension
 ├── db/schema.sql           # PostgreSQL schema (fresh installs)
 ├── db/migrations/          # Incremental schema migrations for existing volumes
-├── docs/                   # Architecture documentation
+├── docs/                   # Architecture and SDK documentation
+├── sdk/
+│   ├── python/              # continuum-sdk-py (Python client, unit/contract tests, example)
+│   ├── typescript/          # @bigwalkdoe/continuum-sdk (TS client, unit/contract tests, example)
+│   └── go/                  # Go client (module github.com/bigwalkdoe/continuum/sdks/go)
+├── sdk-contracts/           # shared 14-scenario contract catalog
+├── scripts/sdk-contract-stack.sh  # isolated Postgres + API stack for contract suites
+├── scripts/check-sdk-parity.py    # catalog/suite coverage check
 ├── scripts/dev.sh          # Development helper
 ├── Dockerfile              # Application image
 ├── Dockerfile.postgres     # PostgreSQL image with the schema

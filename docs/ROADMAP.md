@@ -29,6 +29,9 @@ remaining work is product surface outside that plane.
   sha256=<hex>` over `{timestamp}.{body}` plus timestamp/event/delivery
   headers), exponential backoff (2s–1h, 8 attempts then dead), manual replay,
   and delivery inspection. Secrets rotate and are never returned by list/get.
+- Typed Python, TypeScript/Node, and Go SDKs (sync-only v0.1) for the memory
+  plane, with a shared 14-scenario contract catalog, runnable agent examples,
+  per-SDK unit/contract suites, and a catalog/parity check.
 
 ## Remaining work
 
@@ -44,17 +47,7 @@ Exit criteria: a hosted tenant can onboard a device, sync across devices,
 restore a backup, and receive distributed policy, with the open-core node
 unchanged.
 
-### 2. Language SDKs for agent frameworks
-Only MCP stdio and the REST admin API ship today. Add typed SDKs so agent
-frameworks can call Continuum without hand-rolling JSON-RPC/REST:
-- Python, TypeScript/Node, and one more (Go or Rust) SDKs.
-- Generated or hand-maintained clients for the memory, relation, session,
-  context-compilation, and sync operations.
-- Versioned API surface and example agents per SDK.
-Exit criteria: a new agent framework can onboard and use the memory plane
-end-to-end using an SDK, covered by integration tests.
-
-### 3. Agent hooks (in-process extensions)
+### 2. Agent hooks (in-process extensions)
 Outbound webhooks ship, but Continuum has no in-process hook surface yet:
 pre/post-ingest and context-compilation extensions that can modify or reject
 a write or a compiled package inside the process (useful for policy checks,
@@ -64,10 +57,8 @@ memory, and alter a compiled context package, covered by tests.
 
 ## Sequencing
 
-1. Language SDKs (depends on stable REST/MCP surface; the webhook client
-   logic is a good second consumer of the same typed client).
-2. Agent hooks (small, in-process; builds on the store/event model).
-3. Cloud control plane (largest; commercial, can start with device registry
+1. Agent hooks (small, in-process; builds on the store/event model).
+2. Cloud control plane (largest; commercial, can start with device registry
    and backup/recovery before full multi-device coordination).
 
 ## Constraints
