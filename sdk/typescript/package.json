@@ -1,0 +1,41 @@
+{
+  "name": "@bigwalkdoe/continuum-sdk",
+  "version": "0.1.0",
+  "description": "Typed TypeScript/Node client for the Continuum memory plane",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test tests/unit/*.test.ts",
+    "test:contract": "tsx --test tests/contract/contract.test.ts",
+    "example": "tsx examples/agent.ts",
+    "pack:dry-run": "npm pack --dry-run"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "continuum",
+    "memory",
+    "sdk",
+    "agents"
+  ],
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
