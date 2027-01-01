@@ -89,8 +89,8 @@ h2,
 h3 {
   margin: 0;
   line-height: 1.05;
-  letter-spacing: -0.035em;
-  font-weight: 680;
+  letter-spacing: -0.02em;
+  font-weight: 600;
 }
 
 h1 {
@@ -165,14 +165,13 @@ h3 {
   padding-bottom: 18px;
   padding-left: max(var(--gutter), env(safe-area-inset-left, 0px));
   border-bottom: 1px solid rgba(236, 233, 226, 0.07);
-  background: rgba(11, 12, 15, 0.84);
-  backdrop-filter: blur(16px);
+  background: var(--bg);
 }
 
 .wordmark {
   font-size: 1.08rem;
-  font-weight: 760;
-  letter-spacing: -0.045em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   text-decoration: none;
   white-space: nowrap;
 }
@@ -203,7 +202,7 @@ h3 {
 .nav-github {
   padding: 8px 12px !important;
   border: 1px solid var(--line-strong) !important;
-  border-radius: 999px;
+  border-radius: 8px;
   color: var(--text) !important;
 }
 
@@ -238,7 +237,7 @@ h3 {
   min-height: 44px;
   padding: 0 14px;
   border: 1px solid var(--line-strong);
-  border-radius: 999px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text);
   cursor: pointer;
@@ -308,9 +307,7 @@ h3 {
   color: var(--accent);
   font-family: var(--mono);
   font-size: 0.72rem;
-  letter-spacing: 0.14em;
   line-height: 1.4;
-  text-transform: uppercase;
 }
 
 .section-alt {
@@ -335,12 +332,12 @@ h3 {
   min-height: 48px;
   padding: 0 20px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: 10px;
   font-size: 0.94rem;
-  font-weight: 680;
+  font-weight: 600;
   text-decoration: none;
   transition: background-color 160ms ease, border-color 160ms ease,
-    color 160ms ease, transform 160ms ease;
+    color 160ms ease;
 }
 
 .button-primary {
@@ -351,7 +348,6 @@ h3 {
 @media (hover: hover) {
   .button-primary:hover {
     background: var(--accent-strong);
-    transform: translateY(-1px);
   }
 }
 
@@ -375,7 +371,7 @@ h3 {
   margin-top: 28px;
   padding: 8px 12px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: 8px;
   color: var(--muted);
   font-size: 0.8rem;
 }
@@ -387,22 +383,10 @@ h3 {
   flex: 0 0 auto;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 12px rgba(214, 255, 107, 0.7);
 }
 
 .status-dot--live {
-  animation: status-pulse 2s ease-in-out infinite;
-}
-
-@keyframes status-pulse {
-  0%, 100% {
-    opacity: 1;
-    box-shadow: 0 0 12px rgba(214, 255, 107, 0.7);
-  }
-  50% {
-    opacity: 0.6;
-    box-shadow: 0 0 20px rgba(214, 255, 107, 0.9);
-  }
+  box-shadow: 0 0 10px rgba(214, 255, 107, 0.4);
 }
 
 .copy-flash {
@@ -459,15 +443,13 @@ h3:hover .section-anchor {
   min-width: 44px;
   min-height: 44px;
   border: 1px solid var(--line-strong);
-  border-radius: 999px;
+  border-radius: 10px;
   background: var(--bg-elev);
   color: var(--muted);
   cursor: pointer;
   opacity: 0;
   transform: translateY(20px);
-  transition: opacity 250ms ease, transform 250ms ease, border-color 160ms ease,
-    color 160ms ease;
-  backdrop-filter: blur(8px);
+  transition: opacity 250ms ease, transform 250ms ease, border-color 160ms ease, color 160ms ease;
   pointer-events: none;
   display: inline-flex;
   align-items: center;
@@ -484,7 +466,6 @@ h3:hover .section-anchor {
   .back-to-top:hover {
     border-color: var(--accent);
     color: var(--accent);
-    transform: translateY(-2px);
   }
 }
 
@@ -522,20 +503,8 @@ h3:hover .section-anchor {
   padding: 24px;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 26px;
-  background: linear-gradient(180deg, rgba(23, 27, 33, 0.98), rgba(17, 20, 25, 0.98));
-  box-shadow: var(--shadow);
-}
-
-.hero-card::before {
-  position: absolute;
-  top: -220px;
-  left: -10%;
-  width: 120%;
-  height: 340px;
-  background: radial-gradient(circle at 50% 0%, rgba(214, 255, 107, 0.16), transparent 62%);
-  content: "";
-  pointer-events: none;
+  border-radius: 16px;
+  background: var(--panel);
 }
 
 .hero-card-head,
@@ -558,8 +527,6 @@ h3:hover .section-anchor {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 0.7rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
 }
 
 .card-live {
@@ -665,8 +632,8 @@ h3:hover .section-anchor {
   min-width: 0;
   padding: 24px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: linear-gradient(180deg, rgba(23, 27, 33, 0.74), rgba(17, 20, 25, 0.74));
+  border-radius: 14px;
+  background: var(--panel);
 }
 
 .card h3 {
@@ -691,7 +658,7 @@ h3:hover .section-anchor {
   margin-bottom: 16px;
   padding: clamp(24px, 4vw, 40px);
   border: 1px solid var(--line);
-  border-radius: 26px;
+  border-radius: 16px;
   background: var(--panel);
 }
 
@@ -724,7 +691,7 @@ h3:hover .section-anchor {
   border: 1px solid var(--line);
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.025);
-  font-weight: 620;
+  font-weight: 500;
 }
 
 .lifecycle-list li:nth-child(n + 5) {
@@ -778,7 +745,7 @@ h3:hover .section-anchor {
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.025);
   font-size: 0.9rem;
-  font-weight: 620;
+  font-weight: 500;
 }
 
 .flow-list li span {
@@ -821,7 +788,7 @@ h3:hover .section-anchor {
 .status-card {
   padding: 28px;
   border: 1px solid var(--line);
-  border-radius: 24px;
+  border-radius: 16px;
   background: var(--panel);
 }
 
@@ -872,7 +839,7 @@ h3:hover .section-anchor {
 .table-wrap {
   overflow-x: auto;
   border: 1px solid var(--line);
-  border-radius: 22px;
+  border-radius: 16px;
   background: var(--panel);
 }
 
@@ -905,14 +872,12 @@ h3:hover .section-anchor {
   color: var(--text);
   font-family: var(--mono);
   font-size: 0.7rem;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
 }
 
 .compare-table tbody th {
   width: 22%;
   color: var(--text);
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .compare-table tbody td {
@@ -1130,7 +1095,6 @@ h3:hover .section-anchor {
     inset: 0;
     z-index: 45;
     background: rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(4px);
     opacity: 0;
     pointer-events: none;
     transition: opacity 250ms ease;
@@ -1210,8 +1174,6 @@ h3:hover .section-anchor {
     color: var(--faint);
     font-family: var(--mono);
     font-size: 0.66rem;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
     content: attr(data-label);
   }
 
