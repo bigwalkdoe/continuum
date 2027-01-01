@@ -1,0 +1,1131 @@
+{
+  "version": 1,
+  "description": "Canonical contract scenarios for the Continuum memory-plane SDKs. Each scenario runs against a real admin API with a fresh organization/workspace. SDK steps call a client method with resolved arguments; raw steps send an HTTP request directly. {{vars}} resolve from earlier step responses. expect.json is a jq expression evaluated against the response body (SDK results are normalized to their API JSON shape).",
+  "tokens": {
+    "full": {
+      "env": "SDK_API_TOKEN",
+      "capabilities": ["read", "write", "verify", "promote", "sync_admin"],
+      "manage_orgs": true,
+      "note": "Wildcard org/workspace access. Required for merge (admin-only)."
+    },
+    "read": {
+      "env": "SDK_API_READ_TOKEN",
+      "capabilities": ["read"],
+      "manage_orgs": false,
+      "note": "Wildcard access, read-only; used to prove 403 on writes."
+    },
+    "scoped": {
+      "env": "SDK_API_SCOPED_TOKEN",
+      "capabilities": ["read", "write", "verify", "promote", "sync_admin"],
+      "manage_orgs": false,
+      "note": "Scoped to well-formed but nonexistent org/workspace IDs; used to prove non-enumerating 400/404 responses."
+    }
+  },
+  "scenarios": [
+    {
+      "id": "ingest-idempotent",
+      "description": "Ingesting the same natural key twice returns the same memory and flips idempotent to true without creating a duplicate.",
+      "steps": [
+        {
+          "id": "ingest-first",
+          "as": "first",
+          "call": {
+            "method": "ingest",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "ingest idempotency",
+              "content": "same content, same natural key"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".idempotent == false",
+              ".memory.lifecycle_status == \"candidate\""
+            ]
+          }
+        },
+        {
+          "id": "ingest-duplicate",
+          "as": "duplicate",
+          "call": {
+            "method": "ingest",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "ingest idempotency",
+              "content": "same content, same natural key"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".idempotent == true",
+              ".memory.id == \"{{first.memory.id}}\""
+            ]
+          }
+        },
+        {
+          "id": "get-memory",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "{{duplicate.memory.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".id == \"{{duplicate.memory.id}}\"",
+              ".title == \"ingest idempotency\""
+            ]
+          }
+        },
+        {
+          "id": "list-no-duplicate",
+          "call": {"method": "list_memories", "args": {}},
+          "expect": {
+            "status": 200,
+            "json": [
+              "[.[] | select(.workspace_id == \"{{workspace.id}}\" and .title == \"ingest idempotency\")] | length == 1"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "duplicate-create",
+      "description": "Creating the same natural key twice is idempotent and returns the existing memory.",
+      "steps": [
+        {
+          "id": "create-first",
+          "as": "first",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "create idempotency",
+              "content": "create returns the existing row"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"candidate\""]
+          }
+        },
+        {
+          "id": "create-duplicate",
+          "as": "duplicate",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "create idempotency",
+              "content": "create returns the existing row"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".id == \"{{first.id}}\""]
+          }
+        },
+        {
+          "id": "list-no-duplicate",
+          "call": {"method": "list_memories", "args": {}},
+          "expect": {
+            "status": 200,
+            "json": [
+              "[.[] | select(.workspace_id == \"{{workspace.id}}\" and .title == \"create idempotency\")] | length == 1"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lifecycle-happy",
+      "description": "Candidate -> accepted -> verified -> active through the documented lifecycle endpoints.",
+      "steps": [
+        {
+          "id": "create",
+          "as": "memory",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "lifecycle happy path",
+              "content": "created for the lifecycle contract"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"candidate\""]
+          }
+        },
+        {
+          "id": "accept",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"accepted\""]
+          }
+        },
+        {
+          "id": "verify",
+          "call": {
+            "method": "verify_memory",
+            "args": {
+              "memory_id": "{{memory.id}}",
+              "verified": true,
+              "force": true
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"verified\""]
+          }
+        },
+        {
+          "id": "activate",
+          "call": {
+            "method": "activate_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"active\""]
+          }
+        },
+        {
+          "id": "get-memory",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"active\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "advanced-lifecycle",
+      "description": "Supersede an active memory by another active memory and contest/uncontest a third, including the resulting SUPERSEDES relation.",
+      "steps": [
+        {
+          "id": "create-a",
+          "as": "a",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "advanced lifecycle a",
+              "content": "memory a"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "accept-a",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{a.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "verify-a",
+          "call": {
+            "method": "verify_memory",
+            "args": {"memory_id": "{{a.id}}", "verified": true, "force": true}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "activate-a",
+          "call": {
+            "method": "activate_memory",
+            "args": {"memory_id": "{{a.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "create-b",
+          "as": "b",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "advanced lifecycle b",
+              "content": "memory b supersedes a"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "accept-b",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{b.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "verify-b",
+          "call": {
+            "method": "verify_memory",
+            "args": {"memory_id": "{{b.id}}", "verified": true, "force": true}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "activate-b",
+          "call": {
+            "method": "activate_memory",
+            "args": {"memory_id": "{{b.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "supersede-a",
+          "call": {
+            "method": "supersede_memory",
+            "args": {
+              "memory_id": "{{a.id}}",
+              "superseded_by": "{{b.id}}",
+              "reason": "b replaces a"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".lifecycle_status == \"superseded\"",
+              ".id == \"{{a.id}}\""
+            ]
+          }
+        },
+        {
+          "id": "get-b",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "{{b.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"active\""]
+          }
+        },
+        {
+          "id": "supersedes-relation",
+          "call": {"method": "list_relations", "args": {"workspace_id": "{{workspace.id}}"}},
+          "expect": {
+            "status": 200,
+            "json": [
+              "[.[] | select(.source_memory_id == \"{{b.id}}\" and .target_memory_id == \"{{a.id}}\" and .relation_type == \"SUPERSEDES\")] | length == 1"
+            ]
+          }
+        },
+        {
+          "id": "create-c",
+          "as": "c",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "advanced lifecycle c",
+              "content": "memory c for contesting"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "accept-c",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{c.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "verify-c",
+          "call": {
+            "method": "verify_memory",
+            "args": {"memory_id": "{{c.id}}", "verified": true, "force": true}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "activate-c",
+          "call": {
+            "method": "activate_memory",
+            "args": {"memory_id": "{{c.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "contest-c",
+          "call": {
+            "method": "contest_memory",
+            "args": {"memory_id": "{{c.id}}", "contested": true}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"contested\""]
+          }
+        },
+        {
+          "id": "uncontest-c",
+          "call": {
+            "method": "contest_memory",
+            "args": {"memory_id": "{{c.id}}", "contested": false}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"active\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "merge",
+      "description": "An admin merges a source memory into a target; the source is removed and the target is returned.",
+      "steps": [
+        {
+          "id": "create-source",
+          "as": "source",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "merge source",
+              "content": "merged into target"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "create-target",
+          "as": "target",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "merge target",
+              "content": "target of merge"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "merge",
+          "call": {
+            "method": "merge_memory",
+            "args": {"memory_id": "{{source.id}}", "target_memory_id": "{{target.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".id == \"{{target.id}}\""]
+          }
+        },
+        {
+          "id": "get-source",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "{{source.id}}"}
+          },
+          "expect": {
+            "status": 404,
+            "json": [".error == \"memory not found\""]
+          }
+        },
+        {
+          "id": "get-target",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "{{target.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".id == \"{{target.id}}\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "invalid-transition",
+      "description": "Re-accepting an accepted memory returns 400 with the API message and leaves the memory unchanged; the client does not retry.",
+      "steps": [
+        {
+          "id": "create",
+          "as": "memory",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "invalid transition",
+              "content": "transition already applied"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "accept",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"accepted\""]
+          }
+        },
+        {
+          "id": "accept-again",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {
+            "status": 400,
+            "json": [".error == \"cannot accept memory in current lifecycle state\""]
+          }
+        },
+        {
+          "id": "get-memory",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".lifecycle_status == \"accepted\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "relations",
+      "description": "Create a relation (idempotently), list it for the workspace, and delete it.",
+      "steps": [
+        {
+          "id": "create-a",
+          "as": "a",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "relation source",
+              "content": "relation source memory"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "create-b",
+          "as": "b",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "relation target",
+              "content": "relation target memory"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "create-relation",
+          "as": "relation",
+          "call": {
+            "method": "create_relation",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "source_memory_id": "{{a.id}}",
+              "target_memory_id": "{{b.id}}",
+              "relation_type": "SUPPORTS",
+              "confidence": 0.8
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".relation_type == \"SUPPORTS\"",
+              ".source_memory_id == \"{{a.id}}\"",
+              ".target_memory_id == \"{{b.id}}\""
+            ]
+          }
+        },
+        {
+          "id": "duplicate-relation",
+          "call": {
+            "method": "create_relation",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "source_memory_id": "{{a.id}}",
+              "target_memory_id": "{{b.id}}",
+              "relation_type": "SUPPORTS",
+              "confidence": 0.8
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".id == \"{{relation.id}}\""]
+          }
+        },
+        {
+          "id": "list-relations",
+          "call": {
+            "method": "list_relations",
+            "args": {"workspace_id": "{{workspace.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              "[.[] | select(.source_memory_id == \"{{a.id}}\" and .target_memory_id == \"{{b.id}}\" and .relation_type == \"SUPPORTS\")] | length == 1"
+            ]
+          }
+        },
+        {
+          "id": "delete-relation",
+          "call": {
+            "method": "delete_relation",
+            "args": {"relation_id": "{{relation.id}}"}
+          },
+          "expect": {"status": 204}
+        },
+        {
+          "id": "list-relations-after",
+          "call": {
+            "method": "list_relations",
+            "args": {"workspace_id": "{{workspace.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              "[.[] | select(.source_memory_id == \"{{a.id}}\" and .target_memory_id == \"{{b.id}}\" and .relation_type == \"SUPPORTS\")] | length == 0"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "session-checkpoint",
+      "description": "Start a session, checkpoint it twice with a source event cursor, read the latest, end it, and confirm the final state.",
+      "steps": [
+        {
+          "id": "start",
+          "as": "session",
+          "call": {
+            "method": "start_session",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "objective": "session checkpoint contract"
+            }
+          },
+          "expect": {
+            "status": 201,
+            "json": [".status == \"active\""]
+          }
+        },
+        {
+          "id": "checkpoint-1",
+          "as": "checkpoint-1",
+          "call": {
+            "method": "create_checkpoint",
+            "args": {
+              "session_id": "{{session.id}}",
+              "summary": "first checkpoint",
+              "project_state": {"step": 1},
+              "task_state": {"phase": "a"},
+              "source_event_cursor": 10
+            }
+          },
+          "expect": {
+            "status": 201,
+            "json": [
+              ".sequence_number == 1",
+              ".source_event_cursor == 10",
+              ".project_state.step == 1"
+            ]
+          }
+        },
+        {
+          "id": "checkpoint-2",
+          "as": "checkpoint-2",
+          "call": {
+            "method": "create_checkpoint",
+            "args": {
+              "session_id": "{{session.id}}",
+              "summary": "second checkpoint",
+              "project_state": {"step": 2},
+              "task_state": {"phase": "b"},
+              "source_event_cursor": 20
+            }
+          },
+          "expect": {
+            "status": 201,
+            "json": [".sequence_number == 2"]
+          }
+        },
+        {
+          "id": "latest",
+          "call": {
+            "method": "latest_checkpoint",
+            "args": {"session_id": "{{session.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".id == \"{{checkpoint-2.id}}\"",
+              ".source_event_cursor == 20",
+              ".summary == \"second checkpoint\""
+            ]
+          }
+        },
+        {
+          "id": "get-session",
+          "call": {
+            "method": "get_session",
+            "args": {"session_id": "{{session.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".status == \"active\""]
+          }
+        },
+        {
+          "id": "end",
+          "call": {
+            "method": "end_session",
+            "args": {"session_id": "{{session.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".status == \"ended\""]
+          }
+        },
+        {
+          "id": "get-after-end",
+          "call": {
+            "method": "get_session",
+            "args": {"session_id": "{{session.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [".status == \"ended\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "context",
+      "description": "Compile a context package, list packages for the workspace, and fetch the package with its items.",
+      "steps": [
+        {
+          "id": "create",
+          "as": "memory",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "context contract memory",
+              "content": "Context compilation includes active memories that match the task."
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "accept",
+          "call": {
+            "method": "accept_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "verify",
+          "call": {
+            "method": "verify_memory",
+            "args": {"memory_id": "{{memory.id}}", "verified": true, "force": true}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "activate",
+          "call": {
+            "method": "activate_memory",
+            "args": {"memory_id": "{{memory.id}}"}
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "compile",
+          "as": "package",
+          "call": {
+            "method": "compile_context",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "task_description": "context contract memory compilation",
+              "token_budget": 2000
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".budget_exceeded == false",
+              ".items | length > 0",
+              ".items | any(.memory_id == \"{{memory.id}}\")"
+            ]
+          }
+        },
+        {
+          "id": "list-packages",
+          "call": {
+            "method": "list_context_packages",
+            "args": {"workspace_id": "{{workspace.id}}", "limit": 50}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              "[.[] | select(.id == \"{{package.package.id}}\")] | length == 1"
+            ]
+          }
+        },
+        {
+          "id": "get-package",
+          "call": {
+            "method": "get_context",
+            "args": {"package_id": "{{package.package.id}}"}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              ".package.id == \"{{package.package.id}}\"",
+              ".items | any(.memory_id == \"{{memory.id}}\")"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "sync",
+      "description": "A memory write appears in the workspace outbox; acknowledging the highest sequence advances the cursor monotonically.",
+      "steps": [
+        {
+          "id": "create",
+          "as": "memory",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "sync contract memory",
+              "content": "creates a sync outbox event"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "list-outbox",
+          "call": {
+            "method": "list_sync_outbox",
+            "args": {"workspace_id": "{{workspace.id}}", "limit": 100}
+          },
+          "expect": {
+            "status": 200,
+            "json": [
+              "length > 0",
+              "any(.event_type | startswith(\"memory.\"))"
+            ]
+          }
+        },
+        {
+          "id": "ack",
+          "call": {
+            "method": "ack_sync",
+            "args": {
+              "node_id": "00000000-0000-4000-8000-0000000000aa",
+              "workspace_id": "{{workspace.id}}",
+              "sequence_number": 999999
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".last_acknowledged_sequence == 999999"]
+          }
+        },
+        {
+          "id": "ack-lower",
+          "call": {
+            "method": "ack_sync",
+            "args": {
+              "node_id": "00000000-0000-4000-8000-0000000000aa",
+              "workspace_id": "{{workspace.id}}",
+              "sequence_number": 0
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json": [".last_acknowledged_sequence == 999999"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "not-found",
+      "description": "Unknown resources return the same non-enumerating 404/400 bodies as out-of-scope resources, without revealing existence.",
+      "steps": [
+        {
+          "id": "create",
+          "as": "memory",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "not found contract",
+              "content": "used to prove scoped access returns 404"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "missing-memory",
+          "call": {
+            "method": "get_memory",
+            "args": {"memory_id": "00000000-0000-4000-8000-000000000000"}
+          },
+          "expect": {
+            "status": 404,
+            "json": [".error == \"memory not found\""]
+          }
+        },
+        {
+          "id": "missing-workspace",
+          "raw": {
+            "method": "POST",
+            "path": "/memories",
+            "body": {
+              "workspace_id": "00000000-0000-4000-8000-000000000000",
+              "memory_type": "note",
+              "title": "missing workspace",
+              "content": "exercises the non-enumerating workspace error"
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json": [".error == \"workspace not found\""]
+          }
+        },
+        {
+          "id": "missing-context",
+          "raw": {
+            "method": "GET",
+            "path": "/context/00000000-0000-4000-8000-000000000000"
+          },
+          "expect": {
+            "status": 404,
+            "json": [".error == \"context package not found\""]
+          }
+        },
+        {
+          "id": "missing-session",
+          "raw": {
+            "method": "GET",
+            "path": "/sessions/00000000-0000-4000-8000-000000000000"
+          },
+          "expect": {
+            "status": 404,
+            "json": [".error == \"session not found\""]
+          }
+        },
+        {
+          "id": "scoped-workspace",
+          "raw": {
+            "method": "POST",
+            "path": "/memories",
+            "body": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "scoped workspace",
+              "content": "scoped token must not read or write this workspace"
+            },
+            "token": "scoped"
+          },
+          "expect": {
+            "status": 400,
+            "json": [".error == \"workspace not found\""]
+          }
+        },
+        {
+          "id": "scoped-memory",
+          "raw": {
+            "method": "GET",
+            "path": "/memories/{{memory.id}}",
+            "token": "scoped"
+          },
+          "expect": {
+            "status": 404,
+            "json": [".error == \"memory not found\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "auth-missing-token",
+      "description": "Requests without a bearer token, and with an unknown token, return 401 before any handler runs.",
+      "steps": [
+        {
+          "id": "no-token",
+          "raw": {
+            "method": "GET",
+            "path": "/memories",
+            "token": "__NONE__"
+          },
+          "expect": {
+            "status": 401,
+            "json": [".error == \"unauthorized\""]
+          }
+        },
+        {
+          "id": "bad-token",
+          "raw": {
+            "method": "GET",
+            "path": "/memories",
+            "token": "not-a-real-token"
+          },
+          "expect": {
+            "status": 401,
+            "json": [".error == \"unauthorized\""]
+          }
+        }
+      ]
+    },
+    {
+      "id": "insufficient-scope",
+      "description": "A read-only token gets 403 on a write but succeeds on a read; the SDK surfaces ApiError(403).",
+      "steps": [
+        {
+          "id": "create",
+          "as": "memory",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "scope contract",
+              "content": "write must be denied for read-only tokens"
+            }
+          },
+          "expect": {"status": 200}
+        },
+        {
+          "id": "write-denied",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "denied write",
+              "content": "read-only token must not create"
+            }
+          },
+          "token": "read",
+          "expect": {
+            "status": 403,
+            "json": [".error | test(\"insufficient capability|write\")"]
+          }
+        },
+        {
+          "id": "read-ok",
+          "call": {"method": "list_memories", "args": {}},
+          "token": "read",
+          "expect": {
+            "status": 200,
+            "json": ["type == \"array\""]
+          }
+        },
+        {
+          "id": "verify-denied",
+          "call": {
+            "method": "verify_memory",
+            "args": {
+              "memory_id": "{{memory.id}}",
+              "verified": true,
+              "force": true
+            }
+          },
+          "token": "read",
+          "expect": {
+            "status": 403,
+            "json": [".error | test(\"insufficient capability|verify\")"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "malformed-request",
+      "description": "Malformed JSON and invalid IDs return 400 with an API error; a valid JSON body missing a required field returns 400/422 from the JSON extractor.",
+      "steps": [
+        {
+          "id": "invalid-json",
+          "raw": {
+            "method": "POST",
+            "path": "/memories",
+            "raw_body": "{not json"
+          },
+          "expect": {
+            "status": 400,
+            "json": [".error | type == \"string\""]
+          }
+        },
+        {
+          "id": "invalid-workspace-id",
+          "call": {
+            "method": "create_memory",
+            "args": {
+              "workspace_id": "not-a-uuid",
+              "memory_type": "note",
+              "title": "malformed",
+              "content": "malformed workspace id"
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json": [".error == \"invalid workspace_id\""]
+          }
+        },
+        {
+          "id": "missing-field",
+          "raw": {
+            "method": "POST",
+            "path": "/memories",
+            "body": {
+              "workspace_id": "{{workspace.id}}",
+              "memory_type": "note",
+              "title": "missing content"
+            }
+          },
+          "expect": {
+            "status_any": [400, 422],
+            "json": [".error | type == \"string\""]
+          }
+        }
+      ]
+    }
+  ]
+}
