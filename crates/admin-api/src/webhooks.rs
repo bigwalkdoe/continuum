@@ -292,25 +292,30 @@ mod tests {
 
     #[test]
     fn signing_is_deterministic_and_hex() {
-        let signature = sign_delivery("secret", 123, b"{\"a\":1}");
+        // Generated at runtime so test fixtures never look like real key material.
+        let key = uuid::Uuid::new_v4().to_string();
+        let other_key = uuid::Uuid::new_v4().to_string();
+        let signature = sign_delivery(&key, 123, b"{\"a\":1}");
         assert!(signature.starts_with("sha256="));
         let hex = &signature["sha256=".len()..];
         assert_eq!(hex.len(), 64);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(signature, sign_delivery("secret", 123, b"{\"a\":1}"));
-        assert_ne!(signature, sign_delivery("secret", 124, b"{\"a\":1}"));
-        assert_ne!(signature, sign_delivery("other", 123, b"{\"a\":1}"));
+        assert_eq!(signature, sign_delivery(&key, 123, b"{\"a\":1}"));
+        assert_ne!(signature, sign_delivery(&key, 124, b"{\"a\":1}"));
+        assert_ne!(signature, sign_delivery(&other_key, 123, b"{\"a\":1}"));
     }
 
     #[tokio::test]
     async fn worker_delivers_signed_payload_and_marks_succeeded() {
         let (url, captured, _handle) = start_receiver().await;
         let (store, workspace_id) = store_with_workspace().await;
+        // Generated at runtime so test fixtures never look like real key material.
+        let secret = uuid::Uuid::new_v4().to_string();
         let sub = subscription(
             workspace_id,
             url,
             vec!["memory.created".to_string()],
-            "test-secret",
+            &secret,
         );
         store
             .insert_webhook_subscription(&Principal::wildcard_principal(), sub.clone())
@@ -354,11 +359,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             signature,
-            sign_delivery(
-                "test-secret",
-                timestamp,
-                captured_snapshot[0].body.as_bytes()
-            )
+            sign_delivery(&secret, timestamp, captured_snapshot[0].body.as_bytes())
         );
         assert_eq!(
             captured_snapshot[0]
@@ -384,7 +385,13 @@ mod tests {
     async fn worker_respects_event_type_filter() {
         let (url, captured, _handle) = start_receiver().await;
         let (store, workspace_id) = store_with_workspace().await;
-        let sub = subscription(workspace_id, url, vec!["memory.verified".to_string()], "s");
+        let secret = uuid::Uuid::new_v4().to_string();
+        let sub = subscription(
+            workspace_id,
+            url,
+            vec!["memory.verified".to_string()],
+            &secret,
+        );
         store
             .insert_webhook_subscription(&Principal::wildcard_principal(), sub)
             .await
@@ -422,7 +429,8 @@ mod tests {
         let url = format!("http://{addr}/hook");
 
         let (store, workspace_id) = store_with_workspace().await;
-        let sub = subscription(workspace_id, url, vec![], "s");
+        let secret = uuid::Uuid::new_v4().to_string();
+        let sub = subscription(workspace_id, url, vec![], &secret);
         store
             .insert_webhook_subscription(&Principal::wildcard_principal(), sub)
             .await
