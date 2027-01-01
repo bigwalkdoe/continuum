@@ -29,6 +29,8 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 
 • **Stage:** alpha
 • **Owner:** [bigwalkdoe](https://github.com/bigwalkdoe)
+• **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md) — remaining work (cloud
+  control plane, language SDKs, webhooks/hooks)
 
 ## Features
 
