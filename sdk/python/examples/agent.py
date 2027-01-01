@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 
 from continuum_sdk import ApiError, ContinuumClient
 
@@ -36,7 +37,7 @@ def main() -> int:
 
     try:
         with ContinuumClient(base, token=token) as client:
-            workspace = client.create_workspace("agent-demo")
+            workspace = client.create_workspace(f"agent-demo-{uuid.uuid4().hex[:8]}")
             print(f"workspace: {workspace.id}")
 
             first = client.ingest(
