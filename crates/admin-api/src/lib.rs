@@ -13,7 +13,7 @@ use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::Json,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use chrono::Utc;
@@ -35,13 +35,14 @@ pub mod encryption;
 mod hex;
 pub mod postgres;
 pub mod store;
+pub mod webhooks;
 
 pub use postgres::PostgresStore;
 
 use store::{
-    AdminStore, AgentRow, ContextPackageSummary, CredentialSummary, DeviceRow, IssuedCredential,
-    MemoryTransition, NewCredential, OrganizationRow, ProjectRow, StoreError, WorkspaceRow,
-    MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
+    ensure_capability, AdminStore, AgentRow, ContextPackageSummary, CredentialSummary, DeviceRow,
+    IssuedCredential, MemoryTransition, NewCredential, OrganizationRow, ProjectRow, StoreError,
+    WebhookDelivery, WebhookSubscription, WorkspaceRow, MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
 };
 
 /// Shared application state: one store behind an `Arc`.
@@ -171,6 +172,24 @@ impl AdminApiServer {
             .route("/sync/outbox", get(list_sync_outbox))
             .route("/sync/ack", post(ack_sync))
             .route("/sync/ingest", post(sync_ingest))
+            // Webhook subscriptions and deliveries (#80)
+            .route(
+                "/webhooks/subscriptions",
+                get(list_webhook_subscriptions).post(create_webhook_subscription),
+            )
+            .route(
+                "/webhooks/subscriptions/{id}/rotate",
+                post(rotate_webhook_secret),
+            )
+            .route(
+                "/webhooks/subscriptions/{id}",
+                delete(delete_webhook_subscription),
+            )
+            .route("/webhooks/deliveries", get(list_webhook_deliveries))
+            .route(
+                "/webhooks/deliveries/{id}/replay",
+                post(replay_webhook_delivery),
+            )
             // Premium
             .route("/premium/status", get(premium_status))
             .layer(axum::middleware::from_fn_with_state(
@@ -2394,6 +2413,256 @@ async fn rotate_credential(
     Ok(Json(issued_response(&issued)))
 }
 
+// ---------------------------------------------------------------------------
+// Webhooks / agent hooks (#80)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateWebhookSubscriptionRequest {
+    workspace_id: String,
+    url: String,
+    /// Empty means every event type.
+    #[serde(default)]
+    event_types: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ListWebhookDeliveriesQuery {
+    subscription_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WebhookSubscriptionResponse {
+    id: String,
+    workspace_id: String,
+    url: String,
+    event_types: Vec<String>,
+    active: bool,
+    created_at: String,
+    updated_at: String,
+    /// Present only on create/rotate; the secret is never listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WebhookDeliveryResponse {
+    id: String,
+    workspace_id: String,
+    subscription_id: String,
+    event_id: String,
+    event_type: String,
+    status: String,
+    attempts: i32,
+    max_attempts: i32,
+    next_attempt_at: String,
+    last_error: Option<String>,
+    created_at: String,
+    delivered_at: Option<String>,
+}
+
+fn parse_workspace_id(value: &str) -> Result<Uuid, (StatusCode, Json<ErrorResponse>)> {
+    Uuid::parse_str(value).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid workspace_id".to_string(),
+            }),
+        )
+    })
+}
+
+fn valid_webhook_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && url.len() > "https://".len()
+}
+
+fn subscription_response(
+    row: WebhookSubscription,
+    secret: Option<String>,
+) -> WebhookSubscriptionResponse {
+    WebhookSubscriptionResponse {
+        id: row.id.to_string(),
+        workspace_id: row.workspace_id.to_string(),
+        url: row.url,
+        event_types: row.event_types,
+        active: row.active,
+        created_at: row.created_at.to_rfc3339(),
+        updated_at: row.updated_at.to_rfc3339(),
+        secret,
+    }
+}
+
+fn delivery_response(row: &WebhookDelivery) -> WebhookDeliveryResponse {
+    WebhookDeliveryResponse {
+        id: row.id.to_string(),
+        workspace_id: row.workspace_id.to_string(),
+        subscription_id: row.subscription_id.to_string(),
+        event_id: row.event_id.to_string(),
+        event_type: row.event_type.clone(),
+        status: row.status.clone(),
+        attempts: row.attempts,
+        max_attempts: row.max_attempts,
+        next_attempt_at: row.next_attempt_at.to_rfc3339(),
+        last_error: row.last_error.clone(),
+        created_at: row.created_at.to_rfc3339(),
+        delivered_at: row.delivered_at.map(|t| t.to_rfc3339()),
+    }
+}
+
+async fn create_webhook_subscription(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Json(payload): Json<CreateWebhookSubscriptionRequest>,
+) -> Result<Json<WebhookSubscriptionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let workspace_id = parse_workspace_id(&payload.workspace_id)?;
+    ensure_capability(&principal, auth::Capability::Write).map_err(store_error)?;
+    workspace_permission(&state, &principal, workspace_id).await?;
+    if !valid_webhook_url(&payload.url) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "url must be a valid http(s) URL (max 2048 chars)".to_string(),
+            }),
+        ));
+    }
+    if payload.event_types.len() > 200
+        || payload
+            .event_types
+            .iter()
+            .any(|t| t.is_empty() || t.len() > 128)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "event_types must contain 1-200 non-empty names (max 128 chars); empty means all".to_string(),
+            }),
+        ));
+    }
+    let row = WebhookSubscription {
+        id: Uuid::now_v7(),
+        workspace_id,
+        url: payload.url,
+        event_types: payload.event_types,
+        active: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        secret: Some(crate::store::uuid_secret()),
+    };
+    let row = state
+        .store
+        .insert_webhook_subscription(&principal, row)
+        .await
+        .map_err(store_error)?;
+    let secret = row.secret.clone();
+    Ok(Json(subscription_response(row, secret)))
+}
+
+async fn list_webhook_subscriptions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+) -> Result<Json<Vec<WebhookSubscriptionResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    ensure_capability(&principal, auth::Capability::Read).map_err(store_error)?;
+    let subscriptions = state
+        .store
+        .list_webhook_subscriptions(&principal)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(
+        subscriptions
+            .iter()
+            .map(|row| subscription_response(row.clone(), None))
+            .collect(),
+    ))
+}
+
+async fn rotate_webhook_secret(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WebhookSubscriptionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    ensure_capability(&principal, auth::Capability::Write).map_err(store_error)?;
+    let row = state
+        .store
+        .rotate_webhook_secret(&principal, id)
+        .await
+        .map_err(store_error)?;
+    let secret = row.secret.clone();
+    Ok(Json(subscription_response(row, secret)))
+}
+
+async fn delete_webhook_subscription(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    ensure_capability(&principal, auth::Capability::Write).map_err(store_error)?;
+    let deleted = state
+        .store
+        .delete_webhook_subscription(&principal, id)
+        .await
+        .map_err(store_error)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "webhook subscription not found".to_string(),
+            }),
+        ))
+    }
+}
+
+async fn list_webhook_deliveries(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Query(params): Query<ListWebhookDeliveriesQuery>,
+) -> Result<Json<Vec<WebhookDeliveryResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    ensure_capability(&principal, auth::Capability::Read).map_err(store_error)?;
+    let subscription_id = match params.subscription_id {
+        Some(raw) => Some(Uuid::parse_str(&raw).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid subscription_id".to_string(),
+                }),
+            )
+        })?),
+        None => None,
+    };
+    let deliveries = state
+        .store
+        .list_webhook_deliveries(&principal, subscription_id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(deliveries.iter().map(delivery_response).collect()))
+}
+
+async fn replay_webhook_delivery(
+    State(state): State<AppState>,
+    Extension(principal): Extension<auth::Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    ensure_capability(&principal, auth::Capability::Write).map_err(store_error)?;
+    let replayed = state
+        .store
+        .replay_webhook_delivery(&principal, id)
+        .await
+        .map_err(store_error)?;
+    if replayed {
+        Ok(StatusCode::ACCEPTED)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "webhook delivery not found".to_string(),
+            }),
+        ))
+    }
+}
+
 fn store_error(error: StoreError) -> (StatusCode, Json<ErrorResponse>) {
     match error {
         StoreError::NotFound("memory") => (
@@ -3281,6 +3550,168 @@ mod tests {
 
     fn memory_body(ws: Uuid, n: u32) -> String {
         format!(r#"{{"workspace_id":"{ws}","memory_type":"fact","title":"t{n}","content":"c{n}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn webhook_subscription_crud_redaction_and_fanout() {
+        let state = scoped_state();
+        let router = AdminApiServer::router(state.clone());
+        let (_org_a, _org_b, ws_a, ws_b) = seed_tenants(&state).await;
+        let ws_a = Uuid::parse_str(&ws_a).unwrap();
+        let ws_b = Uuid::parse_str(&ws_b).unwrap();
+
+        // Create with a workspace-scoped token; the secret is returned once.
+        let body = format!(
+            r#"{{"workspace_id":"{ws_a}","url":"https://example.test/hook","event_types":["memory.created"]}}"#
+        );
+        let (status, created) = json_request(
+            &router,
+            "POST",
+            "/webhooks/subscriptions",
+            Some(WS_TOKEN),
+            Some(&body),
+        )
+        .await;
+        assert!(status.is_success(), "create failed: {status} {created}");
+        let sub_id = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        assert_eq!(created["workspace_id"].as_str().unwrap(), ws_a.to_string());
+        assert_eq!(created["event_types"][0], "memory.created");
+        assert_eq!(created["secret"].as_str().unwrap().len(), 73); // two UUIDs joined by '-'
+        assert_eq!(created["active"], true);
+
+        // List never exposes the secret.
+        let (status, list) = json_request(
+            &router,
+            "GET",
+            "/webhooks/subscriptions",
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert!(status.is_success());
+        let subscriptions = list.as_array().unwrap();
+        assert_eq!(subscriptions.len(), 1);
+        assert!(subscriptions[0].get("secret").is_none());
+        assert_eq!(subscriptions[0]["id"].as_str().unwrap(), sub_id.to_string());
+
+        // A read-only token cannot create.
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            "/webhooks/subscriptions",
+            Some(AGENT_READ_TOKEN),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Cross-tenant workspace is a non-enumerating 400.
+        let foreign = format!(r#"{{"workspace_id":"{ws_b}","url":"https://example.test/hook"}}"#);
+        let (status, err) = json_request(
+            &router,
+            "POST",
+            "/webhooks/subscriptions",
+            Some(WS_TOKEN),
+            Some(&foreign),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err["error"].as_str().unwrap().contains("not found"));
+
+        // A memory write in the workspace fans out to the subscription.
+        state
+            .store
+            .enqueue_webhook_deliveries(
+                ws_a,
+                Uuid::now_v7(),
+                "memory.created",
+                serde_json::json!({"memory_id": "m1"}),
+            )
+            .await
+            .unwrap();
+        let (status, deliveries) = json_request(
+            &router,
+            "GET",
+            &format!("/webhooks/deliveries?subscription_id={sub_id}"),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert!(status.is_success());
+        let deliveries = deliveries.as_array().unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["event_type"], "memory.created");
+        assert_eq!(deliveries[0]["status"], "pending");
+        assert_eq!(deliveries[0]["attempts"], 0);
+
+        // Replay resets a delivery for immediate retry.
+        let delivery_id = deliveries[0]["id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+        let (status, _) = json_request(
+            &router,
+            "POST",
+            &format!("/webhooks/deliveries/{delivery_id}/replay"),
+            Some(WS_TOKEN),
+            Some("{}"),
+        )
+        .await;
+        assert!(status.is_success(), "replay failed: {status}");
+
+        // Rotate returns a new secret; list still redacts.
+        let (status, rotated) = json_request(
+            &router,
+            "POST",
+            &format!("/webhooks/subscriptions/{sub_id}/rotate"),
+            Some(WS_TOKEN),
+            Some("{}"),
+        )
+        .await;
+        assert!(status.is_success());
+        assert_ne!(rotated["secret"], created["secret"]);
+        let (status, list) = json_request(
+            &router,
+            "GET",
+            "/webhooks/subscriptions",
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert!(status.is_success());
+        assert!(list.as_array().unwrap()[0].get("secret").is_none());
+
+        // Deleting the subscription drops its queued deliveries.
+        let (status, _) = json_request(
+            &router,
+            "DELETE",
+            &format!("/webhooks/subscriptions/{sub_id}"),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, deliveries) = json_request(
+            &router,
+            "GET",
+            &format!("/webhooks/deliveries?subscription_id={sub_id}"),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert!(status.is_success());
+        assert!(deliveries.as_array().unwrap().is_empty());
+        // Deleting again is a non-enumerating 400.
+        let (status, _) = json_request(
+            &router,
+            "DELETE",
+            &format!("/webhooks/subscriptions/{sub_id}"),
+            Some(WS_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

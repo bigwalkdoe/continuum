@@ -282,6 +282,40 @@ pub fn ensure_credential_admin(principal: &Principal) -> StoreResult<()> {
 ///
 /// Every method takes the authenticated [`Principal`] so the store itself
 /// enforces tenant scope, not just the HTTP layer.
+/// A per-workspace webhook subscription. The `secret` is the HMAC signing key
+/// and is returned only on create/rotate (never in list/get responses).
+#[derive(Clone, Debug)]
+pub struct WebhookSubscription {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub url: String,
+    pub event_types: Vec<String>,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// Never serialized in list/get; the create/rotate handler returns it.
+    pub secret: Option<String>,
+}
+
+/// A queued webhook delivery. `payload` is the event body; the worker signs it
+/// with the subscription secret and POSTs it to the subscription URL.
+#[derive(Clone, Debug)]
+pub struct WebhookDelivery {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub subscription_id: Uuid,
+    pub event_id: Uuid,
+    pub event_type: String,
+    pub payload: serde_json::Value,
+    pub status: String,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub next_attempt_at: DateTime<Utc>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub delivered_at: Option<DateTime<Utc>>,
+}
+
 #[async_trait]
 pub trait AdminStore: Send + Sync {
     /// The pool backing this store, when it is a Postgres store with a live
@@ -612,6 +646,86 @@ pub trait AdminStore: Send + Sync {
     /// non-revoked agent credential; `Ok(None)` otherwise. Enforcement is
     /// immediate (no cache), so revocation takes effect on the next request.
     async fn validate_credential(&self, bearer: &str) -> StoreResult<Option<Principal>>;
+
+    // --- Webhooks ---
+
+    async fn insert_webhook_subscription(
+        &self,
+        principal: &Principal,
+        row: WebhookSubscription,
+    ) -> StoreResult<WebhookSubscription>;
+
+    async fn list_webhook_subscriptions(
+        &self,
+        principal: &Principal,
+    ) -> StoreResult<Vec<WebhookSubscription>>;
+
+    async fn get_webhook_subscription(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<WebhookSubscription>>;
+
+    async fn delete_webhook_subscription(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<bool>;
+
+    /// Rotate the signing secret, returning the new plaintext secret once.
+    async fn rotate_webhook_secret(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<WebhookSubscription>;
+
+    /// Fan an event out to matching active subscriptions, enqueueing one
+    /// delivery per subscription. For the Postgres store this should be called
+    /// inside the same transaction as the triggering event; the standalone
+    /// variant commits its own transaction.
+    async fn enqueue_webhook_deliveries(
+        &self,
+        workspace_id: WorkspaceId,
+        event_id: Uuid,
+        event_type: &str,
+        payload: serde_json::Value,
+    ) -> StoreResult<()>;
+
+    async fn list_due_webhook_deliveries(
+        &self,
+        now: DateTime<Utc>,
+        limit: i32,
+    ) -> StoreResult<Vec<WebhookDelivery>>;
+
+    /// Atomically claim a delivery for the worker (status -> delivering,
+    /// attempts + 1). Returns false if it was already claimed/terminal.
+    async fn claim_webhook_delivery(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool>;
+
+    async fn complete_webhook_delivery(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool>;
+
+    async fn fail_webhook_delivery(
+        &self,
+        id: Uuid,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+
+    /// Reset a terminal/succeeded delivery to pending for immediate retry.
+    async fn replay_webhook_delivery(&self, principal: &Principal, id: Uuid) -> StoreResult<bool>;
+
+    async fn list_webhook_deliveries(
+        &self,
+        principal: &Principal,
+        subscription_id: Option<Uuid>,
+    ) -> StoreResult<Vec<WebhookDelivery>>;
+
+    /// Internal: the signing credentials (url, secret) for a subscription, used
+    /// by the delivery worker. Never exposed by the HTTP API (list/get redact
+    /// the secret).
+    async fn webhook_subscription_credentials(
+        &self,
+        subscription_id: Uuid,
+    ) -> StoreResult<Option<(String, String)>>;
 }
 
 #[derive(Clone, Debug)]
@@ -804,6 +918,9 @@ pub struct InMemoryState {
     pub sync_outbox: HashMap<Uuid, SyncOutboxRow>,
     /// Sync cursor: (node_id, workspace_id) -> last_acknowledged_sequence.
     pub sync_cursors: HashMap<(Uuid, WorkspaceId), i64>,
+    /// Webhook subscriptions and their delivery queue.
+    pub webhook_subscriptions: HashMap<Uuid, WebhookSubscription>,
+    pub webhook_deliveries: HashMap<Uuid, WebhookDelivery>,
     /// Inbound event ledger entries for the in-memory implementation, keyed
     /// by event id so redelivery is a no-op.
     pub memory_events: HashMap<Uuid, InMemoryEvent>,
@@ -1184,6 +1301,18 @@ fn memory_from_event(payload: &Value, workspace_id: WorkspaceId) -> Option<Memor
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     inner: RwLock<InMemoryState>,
+}
+
+/// Random webhook signing secret (UUID-based, URL-safe enough for an HMAC key).
+pub(crate) fn uuid_secret() -> String {
+    format!("{}-{}", Uuid::now_v7(), Uuid::now_v7())
+}
+
+/// Exponential backoff in seconds for the given attempt number (1-based),
+/// capped at one hour.
+fn backoff_seconds(attempts: i32) -> i64 {
+    let exp = (attempts - 1).clamp(0, 10);
+    2i64.pow(exp as u32).min(3600)
 }
 
 impl InMemoryStore {
@@ -2332,6 +2461,13 @@ impl AdminStore for InMemoryStore {
             );
             accepted += 1;
             apply_event_projection(&mut state, &event.event_type, &event.payload, workspace_id);
+            enqueue_webhook_deliveries_state(
+                &mut state,
+                workspace_id,
+                event.event_id,
+                &event.event_type,
+                &event.payload,
+            );
         }
         Ok(SyncIngestResponse { accepted, skipped })
     }
@@ -2612,6 +2748,308 @@ impl AdminStore for InMemoryStore {
             .collect();
         out.sort_by_key(|e| e.created_at);
         Ok(out)
+    }
+
+    // --- Webhooks (in-memory) ---
+
+    async fn insert_webhook_subscription(
+        &self,
+        principal: &Principal,
+        row: WebhookSubscription,
+    ) -> StoreResult<WebhookSubscription> {
+        let state = self.inner.read().await;
+        if !state
+            .workspaces
+            .get(&row.workspace_id)
+            .is_some_and(|w| auth::workspace_accessible(principal, w))
+        {
+            return Err(StoreError::NotFound("workspace"));
+        }
+        drop(state);
+        let mut state = self.inner.write().await;
+        let mut row = row;
+        row.updated_at = Utc::now();
+        state.webhook_subscriptions.insert(row.id, row.clone());
+        Ok(row)
+    }
+
+    async fn list_webhook_subscriptions(
+        &self,
+        principal: &Principal,
+    ) -> StoreResult<Vec<WebhookSubscription>> {
+        let state = self.inner.read().await;
+        let accessible: HashSet<WorkspaceId> = state
+            .workspaces
+            .values()
+            .filter(|w| auth::workspace_accessible(principal, w))
+            .map(|w| w.id)
+            .collect();
+        let mut out: Vec<_> = state
+            .webhook_subscriptions
+            .values()
+            .filter(|s| accessible.contains(&s.workspace_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.created_at);
+        Ok(out)
+    }
+
+    async fn get_webhook_subscription(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<WebhookSubscription>> {
+        let state = self.inner.read().await;
+        Ok(state
+            .webhook_subscriptions
+            .get(&id)
+            .filter(|s| {
+                state
+                    .workspaces
+                    .get(&s.workspace_id)
+                    .is_some_and(|w| auth::workspace_accessible(principal, w))
+            })
+            .cloned())
+    }
+
+    async fn delete_webhook_subscription(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let workspace_id = {
+            let state = self.inner.read().await;
+            match state.webhook_subscriptions.get(&id) {
+                Some(sub) => sub.workspace_id,
+                None => return Ok(false),
+            }
+        };
+        let accessible = {
+            let state = self.inner.read().await;
+            state
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|w| auth::workspace_accessible(principal, w))
+        };
+        if !accessible {
+            return Err(StoreError::NotFound("webhook subscription"));
+        }
+        let mut state = self.inner.write().await;
+        state.webhook_subscriptions.remove(&id);
+        // Drop queued deliveries for the subscription.
+        state
+            .webhook_deliveries
+            .retain(|_, d| d.subscription_id != id);
+        Ok(true)
+    }
+
+    async fn rotate_webhook_secret(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<WebhookSubscription> {
+        let accessible = {
+            let state = self.inner.read().await;
+            let workspace_id = state
+                .webhook_subscriptions
+                .get(&id)
+                .ok_or(StoreError::NotFound("webhook subscription"))?
+                .workspace_id;
+            state
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|w| auth::workspace_accessible(principal, w))
+        };
+        if !accessible {
+            return Err(StoreError::NotFound("webhook subscription"));
+        }
+        let mut state = self.inner.write().await;
+        let sub = state
+            .webhook_subscriptions
+            .get_mut(&id)
+            .ok_or(StoreError::NotFound("webhook subscription"))?;
+        sub.secret = Some(uuid_secret());
+        sub.updated_at = Utc::now();
+        Ok(sub.clone())
+    }
+
+    async fn enqueue_webhook_deliveries(
+        &self,
+        workspace_id: WorkspaceId,
+        event_id: Uuid,
+        event_type: &str,
+        payload: serde_json::Value,
+    ) -> StoreResult<()> {
+        let mut state = self.inner.write().await;
+        enqueue_webhook_deliveries_state(&mut state, workspace_id, event_id, event_type, &payload);
+        Ok(())
+    }
+
+    async fn list_due_webhook_deliveries(
+        &self,
+        now: DateTime<Utc>,
+        limit: i32,
+    ) -> StoreResult<Vec<WebhookDelivery>> {
+        let state = self.inner.read().await;
+        let mut out: Vec<_> = state
+            .webhook_deliveries
+            .values()
+            .filter(|d| {
+                matches!(d.status.as_str(), "pending" | "failed") && d.next_attempt_at <= now
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|d| d.next_attempt_at);
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
+    async fn claim_webhook_delivery(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool> {
+        let mut state = self.inner.write().await;
+        let Some(d) = state.webhook_deliveries.get_mut(&id) else {
+            return Ok(false);
+        };
+        if !matches!(d.status.as_str(), "pending" | "failed") || d.next_attempt_at > now {
+            return Ok(false);
+        }
+        d.status = "delivering".to_string();
+        d.attempts += 1;
+        Ok(true)
+    }
+
+    async fn complete_webhook_delivery(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool> {
+        let mut state = self.inner.write().await;
+        let Some(d) = state.webhook_deliveries.get_mut(&id) else {
+            return Ok(false);
+        };
+        if d.status != "delivering" {
+            return Ok(false);
+        }
+        d.status = "succeeded".to_string();
+        d.delivered_at = Some(now);
+        d.last_error = None;
+        Ok(true)
+    }
+
+    async fn fail_webhook_delivery(
+        &self,
+        id: Uuid,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut state = self.inner.write().await;
+        let Some(d) = state.webhook_deliveries.get_mut(&id) else {
+            return Ok(false);
+        };
+        if d.status != "delivering" {
+            return Ok(false);
+        }
+        d.last_error = Some(error.to_string());
+        if d.attempts >= d.max_attempts {
+            d.status = "dead".to_string();
+        } else {
+            let delay_secs = backoff_seconds(d.attempts);
+            d.next_attempt_at = now + Duration::seconds(delay_secs);
+            d.status = "failed".to_string();
+        }
+        Ok(true)
+    }
+
+    async fn replay_webhook_delivery(&self, principal: &Principal, id: Uuid) -> StoreResult<bool> {
+        let state = self.inner.read().await;
+        let Some(d) = state.webhook_deliveries.get(&id) else {
+            return Ok(false);
+        };
+        if !state
+            .workspaces
+            .get(&d.workspace_id)
+            .is_some_and(|w| auth::workspace_accessible(principal, w))
+        {
+            return Err(StoreError::NotFound("webhook delivery"));
+        }
+        drop(state);
+        let mut state = self.inner.write().await;
+        let d = state
+            .webhook_deliveries
+            .get_mut(&id)
+            .ok_or(StoreError::NotFound("webhook delivery"))?;
+        d.status = "pending".to_string();
+        d.attempts = 0;
+        d.next_attempt_at = Utc::now();
+        d.last_error = None;
+        Ok(true)
+    }
+
+    async fn list_webhook_deliveries(
+        &self,
+        principal: &Principal,
+        subscription_id: Option<Uuid>,
+    ) -> StoreResult<Vec<WebhookDelivery>> {
+        let state = self.inner.read().await;
+        let accessible: HashSet<WorkspaceId> = state
+            .workspaces
+            .values()
+            .filter(|w| auth::workspace_accessible(principal, w))
+            .map(|w| w.id)
+            .collect();
+        let mut out: Vec<_> = state
+            .webhook_deliveries
+            .values()
+            .filter(|d| accessible.contains(&d.workspace_id))
+            .filter(|d| subscription_id.is_none_or(|s| s == d.subscription_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|d| d.created_at);
+        Ok(out)
+    }
+
+    async fn webhook_subscription_credentials(
+        &self,
+        subscription_id: Uuid,
+    ) -> StoreResult<Option<(String, String)>> {
+        let state = self.inner.read().await;
+        Ok(state
+            .webhook_subscriptions
+            .get(&subscription_id)
+            .map(|s| (s.url.clone(), s.secret.clone().unwrap_or_default())))
+    }
+}
+
+/// Fan an event out to matching active subscriptions, appending one
+/// delivery per subscription to `state`. Shared by the in-memory store and
+/// the ingest path so both behave identically.
+fn enqueue_webhook_deliveries_state(
+    state: &mut InMemoryState,
+    workspace_id: WorkspaceId,
+    event_id: Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) {
+    let subscriptions: Vec<WebhookSubscription> = state
+        .webhook_subscriptions
+        .values()
+        .filter(|s| s.workspace_id == workspace_id && s.active)
+        .filter(|s| s.event_types.is_empty() || s.event_types.iter().any(|t| t == event_type))
+        .cloned()
+        .collect();
+    let now = Utc::now();
+    for sub in subscriptions {
+        let delivery = WebhookDelivery {
+            id: Uuid::now_v7(),
+            workspace_id,
+            subscription_id: sub.id,
+            event_id,
+            event_type: event_type.to_string(),
+            payload: payload.clone(),
+            status: "pending".to_string(),
+            attempts: 0,
+            max_attempts: 8,
+            next_attempt_at: now,
+            last_error: None,
+            created_at: now,
+            delivered_at: None,
+        };
+        state.webhook_deliveries.insert(delivery.id, delivery);
     }
 }
 

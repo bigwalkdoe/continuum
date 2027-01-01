@@ -12,10 +12,10 @@ use uuid::Uuid;
 use crate::auth::Principal;
 use crate::store::{
     demote_critical_metadata, ensure_credential_admin, hash_token, memory_is_critical,
-    metadata_is_critical, promote_critical_metadata, AdminStore, AgentRow, ContextPackageSummary,
-    CredentialSummary, DeviceRow, IssuedCredential, MemoryTransition, NewCredential,
-    OrganizationRow, ProjectRow, StoreError, StoreResult, WorkspaceRow,
-    MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
+    metadata_is_critical, promote_critical_metadata, uuid_secret, AdminStore, AgentRow,
+    ContextPackageSummary, CredentialSummary, DeviceRow, IssuedCredential, MemoryTransition,
+    NewCredential, OrganizationRow, ProjectRow, StoreError, StoreResult, WebhookDelivery,
+    WebhookSubscription, WorkspaceRow, MAX_CRITICAL_MEMORIES_PER_WORKSPACE,
 };
 use continuum_continuity::{ContextItem, ContextPackage};
 use continuum_core::{
@@ -1020,9 +1020,52 @@ async fn record_memory_event(
         .bind(sequence)
         .execute(&mut **tx)
         .await?;
+
+        // Fan the event out to matching webhook subscriptions in the same
+        // transaction so deliveries are durable with the event they report.
+        enqueue_webhook_deliveries_tx(&mut *tx, workspace_id, inserted, event_type, &payload)
+            .await?;
     }
 
     Ok((inserted, true))
+}
+
+/// Insert one webhook delivery per active subscription that matches `event_type`
+/// for the workspace. Must be called inside the transaction that records the
+/// triggering event so the delivery commits atomically with it.
+async fn enqueue_webhook_deliveries_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    event_id: Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> StoreResult<()> {
+    let filter =
+        serde_json::to_value(vec![event_type]).map_err(|e| StoreError::Database(e.to_string()))?;
+    let rows: Vec<(Uuid,)> = sqlx::query_as::<_, (Uuid,)>(
+        "SELECT id FROM webhook_subscriptions \
+         WHERE workspace_id = $1 AND active = true \
+         AND (event_types = '[]' OR event_types @> $2::jsonb)",
+    )
+    .bind(workspace_id)
+    .bind(filter)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (subscription_id,) in rows {
+        sqlx::query(
+            "INSERT INTO webhook_deliveries (id, workspace_id, subscription_id, event_id, event_type, payload) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(workspace_id)
+        .bind(subscription_id)
+        .bind(event_id)
+        .bind(event_type)
+        .bind(payload)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn record_memory_version(
@@ -4926,9 +4969,432 @@ impl AdminStore for PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+
+    // --- Webhooks (Postgres) ---
+
+    async fn insert_webhook_subscription(
+        &self,
+        principal: &Principal,
+        row: WebhookSubscription,
+    ) -> StoreResult<WebhookSubscription> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let (id, workspace_id, url, event_types, active, created_at, updated_at) = sqlx::query_as::<
+            _,
+            (Uuid, Uuid, String, serde_json::Value, bool, DateTime<Utc>, DateTime<Utc>),
+        >(
+            "INSERT INTO webhook_subscriptions (id, workspace_id, url, event_types, secret, active) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             RETURNING id, workspace_id, url, event_types, active, created_at, updated_at",
+        )
+        .bind(row.id)
+        .bind(row.workspace_id)
+        .bind(&row.url)
+        .bind(
+            serde_json::to_value(&row.event_types)
+                .map_err(|e| StoreError::Database(e.to_string()))?,
+        )
+        .bind(row.secret.clone().unwrap_or_default())
+        .bind(row.active)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(WebhookSubscription {
+            id,
+            workspace_id,
+            url,
+            event_types: event_types
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            secret: row.secret,
+            active,
+            created_at,
+            updated_at,
+        })
+    }
+
+    async fn list_webhook_subscriptions(
+        &self,
+        principal: &Principal,
+    ) -> StoreResult<Vec<WebhookSubscription>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                String,
+                serde_json::Value,
+                bool,
+                DateTime<Utc>,
+                DateTime<Utc>,
+            ),
+        >(
+            "SELECT id, workspace_id, url, event_types, active, created_at, updated_at \
+             FROM webhook_subscriptions ORDER BY created_at",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, workspace_id, url, event_types, active, created_at, updated_at)| {
+                    WebhookSubscription {
+                        id,
+                        workspace_id,
+                        url,
+                        event_types: event_types
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        secret: None,
+                        active,
+                        created_at,
+                        updated_at,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    async fn get_webhook_subscription(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<Option<WebhookSubscription>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let row = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                String,
+                serde_json::Value,
+                bool,
+                DateTime<Utc>,
+                DateTime<Utc>,
+            ),
+        >(
+            "SELECT id, workspace_id, url, event_types, active, created_at, updated_at \
+             FROM webhook_subscriptions WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(
+            |(id, workspace_id, url, event_types, active, created_at, updated_at)| {
+                WebhookSubscription {
+                    id,
+                    workspace_id,
+                    url,
+                    event_types: event_types
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    secret: None,
+                    active,
+                    created_at,
+                    updated_at,
+                }
+            },
+        ))
+    }
+
+    async fn delete_webhook_subscription(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Check scope first so a foreign subscription is indistinguishable
+        // from a missing one (non-enumerating).
+        let visible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM webhook_subscriptions s WHERE s.id = $1 \
+             AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id = s.workspace_id \
+             AND (app_all_workspaces() OR w.id = ANY(app_workspace_ids()))))",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !visible {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM webhook_deliveries WHERE subscription_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM webhook_subscriptions WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    async fn rotate_webhook_secret(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+    ) -> StoreResult<WebhookSubscription> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let secret = uuid_secret();
+        let (id2, workspace_id, url, event_types, active, created_at, updated_at): (Uuid, Uuid, String, serde_json::Value, bool, DateTime<Utc>, DateTime<Utc>) =
+            sqlx::query_as(
+                "UPDATE webhook_subscriptions SET secret = $2, updated_at = now() \
+                 WHERE id = $1 AND workspace_id IN (SELECT id FROM workspaces WHERE id = ANY(app_workspace_ids())) \
+                 RETURNING id, workspace_id, url, event_types, active, created_at, updated_at",
+            )
+            .bind(id)
+            .bind(&secret)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound("webhook subscription"))?;
+        tx.commit().await?;
+        Ok(WebhookSubscription {
+            id: id2,
+            workspace_id,
+            url,
+            event_types: event_types
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            secret: Some(secret),
+            active,
+            created_at,
+            updated_at,
+        })
+    }
+
+    async fn enqueue_webhook_deliveries(
+        &self,
+        workspace_id: WorkspaceId,
+        event_id: Uuid,
+        event_type: &str,
+        payload: serde_json::Value,
+    ) -> StoreResult<()> {
+        let mut tx = self.worker_tx().await?;
+        enqueue_webhook_deliveries_tx(&mut tx, workspace_id, event_id, event_type, &payload)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_due_webhook_deliveries(
+        &self,
+        now: DateTime<Utc>,
+        limit: i32,
+    ) -> StoreResult<Vec<WebhookDelivery>> {
+        let mut tx = self.worker_tx().await?;
+        let rows = sqlx::query_as::<_, WebhookDeliveryRow>(
+            "SELECT id, workspace_id, subscription_id, event_id, event_type, payload, status, \
+                    attempts, max_attempts, next_attempt_at, last_error, created_at, delivered_at \
+             FROM webhook_deliveries \
+             WHERE status IN ('pending', 'failed') AND next_attempt_at <= $1 \
+             ORDER BY next_attempt_at LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(WebhookDelivery::from).collect())
+    }
+
+    async fn claim_webhook_delivery(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool> {
+        let mut tx = self.worker_tx().await?;
+        let claimed: bool = sqlx::query_scalar::<_, bool>(
+            "UPDATE webhook_deliveries \
+             SET status = 'delivering', attempts = attempts + 1 \
+             WHERE id = $1 AND status IN ('pending', 'failed') AND next_attempt_at <= $2 \
+             RETURNING true",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    async fn complete_webhook_delivery(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool> {
+        let mut tx = self.worker_tx().await?;
+        let done = sqlx::query(
+            "UPDATE webhook_deliveries \
+             SET status = 'succeeded', delivered_at = $2, last_error = NULL \
+             WHERE id = $1 AND status = 'delivering'",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn fail_webhook_delivery(
+        &self,
+        id: Uuid,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.worker_tx().await?;
+        let failed = sqlx::query(
+            "UPDATE webhook_deliveries \
+             SET last_error = $2, \
+                 status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'failed' END, \
+                 next_attempt_at = now() + make_interval(secs => LEAST(POWER(2, attempts), 3600)::int) \
+             WHERE id = $1 AND status = 'delivering'",
+        )
+        .bind(id)
+        .bind(error)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        let _ = now;
+        tx.commit().await?;
+        Ok(failed)
+    }
+
+    async fn replay_webhook_delivery(&self, principal: &Principal, id: Uuid) -> StoreResult<bool> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        // Scope first so a foreign delivery is indistinguishable from a missing
+        // one (non-enumerating).
+        let visible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM webhook_deliveries d WHERE d.id = $1 \
+             AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id = d.workspace_id \
+             AND (app_all_workspaces() OR w.id = ANY(app_workspace_ids()))))",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !visible {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            "UPDATE webhook_deliveries \
+             SET status = 'pending', attempts = 0, next_attempt_at = now(), last_error = NULL \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn list_webhook_deliveries(
+        &self,
+        principal: &Principal,
+        subscription_id: Option<Uuid>,
+    ) -> StoreResult<Vec<WebhookDelivery>> {
+        let mut tx = begin_tenant_tx(&self.pool, principal).await?;
+        let rows = sqlx::query_as::<_, WebhookDeliveryRow>(
+            "SELECT id, workspace_id, subscription_id, event_id, event_type, payload, status, \
+                    attempts, max_attempts, next_attempt_at, last_error, created_at, delivered_at \
+             FROM webhook_deliveries \
+             WHERE ($1::uuid IS NULL OR subscription_id = $1) \
+             ORDER BY created_at",
+        )
+        .bind(subscription_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(WebhookDelivery::from).collect())
+    }
+
+    async fn webhook_subscription_credentials(
+        &self,
+        subscription_id: Uuid,
+    ) -> StoreResult<Option<(String, String)>> {
+        let mut tx = self.worker_tx().await?;
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT url, secret FROM webhook_subscriptions WHERE id = $1")
+                .bind(subscription_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
 }
 
-/// Parses a stored relation type, surfacing corrupt text as a store error.
+/// Internal worker transaction: bypasses RLS via the trusted-worker GUC so the
+/// delivery worker can fan out and retry across workspaces it has no principal
+/// for. Only `webhooks.rs` calls this path.
+impl PostgresStore {
+    async fn worker_tx(&self) -> StoreResult<sqlx::Transaction<'_, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL app.trusted_worker = 'on'")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+}
+
+/// Row type for webhook deliveries; `From` maps it to the domain struct.
+#[derive(sqlx::FromRow)]
+struct WebhookDeliveryRow {
+    id: Uuid,
+    workspace_id: Uuid,
+    subscription_id: Uuid,
+    event_id: Uuid,
+    event_type: String,
+    payload: serde_json::Value,
+    status: String,
+    attempts: i32,
+    max_attempts: i32,
+    next_attempt_at: DateTime<Utc>,
+    last_error: Option<String>,
+    created_at: DateTime<Utc>,
+    delivered_at: Option<DateTime<Utc>>,
+}
+
+impl From<WebhookDeliveryRow> for WebhookDelivery {
+    fn from(row: WebhookDeliveryRow) -> Self {
+        Self {
+            id: row.id,
+            workspace_id: row.workspace_id,
+            subscription_id: row.subscription_id,
+            event_id: row.event_id,
+            event_type: row.event_type,
+            payload: row.payload,
+            status: row.status,
+            attempts: row.attempts,
+            max_attempts: row.max_attempts,
+            next_attempt_at: row.next_attempt_at,
+            last_error: row.last_error,
+            created_at: row.created_at,
+            delivered_at: row.delivered_at,
+        }
+    }
+}
 fn parse_relation_type(text: &str) -> StoreResult<RelationType> {
     RelationType::parse(text)
         .ok_or_else(|| StoreError::Database(format!("unknown relation type: {text}")))

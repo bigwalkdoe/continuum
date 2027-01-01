@@ -415,13 +415,16 @@ dependencies = [
  "continuum-verification",
  "generic-array 1.4.5",
  "getrandom 0.4.4",
+ "hmac",
  "rand",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "tokio",
  "tower",
+ "tracing",
  "uuid",
 ]
 
