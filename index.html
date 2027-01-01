@@ -214,7 +214,7 @@ POST /memories/{id}/activate</code></pre>
             <li>Lifecycle state machine and transition rules in <code>crates/core</code> and <code>crates/memory</code></li>
             <li>Evidence and verification model, including verify/unverified outcomes</li>
             <li>Graph contradiction and dependency-cycle detection in <code>crates/graph</code>, with tests</li>
-            <li>Ranked retrieval and task-aware context compilation in <code>crates/retrieval</code> and <code>crates/continuity</code></li>
+            <li>Ranked retrieval and task-aware context compilation in <code>crates/retrieval</code> and <code>crates/continuity</code> — hybrid lexical + semantic (pgvector <code>&lt;=&gt;</code> when available, in-process cosine fallback), recency, confidence, and lifecycle scoring</li>
             <li>PostgreSQL 18 schema with workspace-scoped foreign keys and RLS policies in <code>db/schema.sql</code></li>
             <li>PostgreSQL-backed admin API: every entity persists through a store trait, lifecycle transitions are transactional</li>
             <li>Sync outbox with per-workspace event sequences and monotonic per-node cursors in the admin API and PostgreSQL schema</li>
@@ -233,7 +233,6 @@ POST /memories/{id}/activate</code></pre>
             <li>Cloud control plane: account and device registry, workspace coordination, backup and recovery, and multi-device continuity (commercial offering; the open-core node is self-hosted and runs standalone today)</li>
             <li>Language SDKs for agent frameworks (only MCP stdio and the REST admin API ship today)</li>
             <li>Webhook and agent-hook integrations for event-driven memory updates</li>
-            <li>Semantic vector retrieval via pgvector (schema is conditional on the extension; not wired into ranked retrieval yet)</li>
           </ul>
         </article>
       </div>
