@@ -884,7 +884,7 @@ async fn local_sync_node(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Stor
 fn compute_payload_hash(payload_str: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload_str.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex::encode_lower(&hasher.finalize())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 pub mod auth;
 pub mod encryption;
+mod hex;
 pub mod postgres;
 pub mod store;
 
@@ -2519,10 +2520,9 @@ async fn add_memory_evidence(
         if event.workspace_id != memory.workspace_id {
             return Err(bad_request("event does not belong to this workspace"));
         }
-        evidence_hash = Some(format!(
-            "{:x}",
-            sha2::Sha256::digest(event.payload.to_string().as_bytes())
-        ));
+        evidence_hash = Some(hex::encode_lower(&sha2::Sha256::digest(
+            event.payload.to_string().as_bytes(),
+        )));
     }
     let row = crate::store::MemoryEvidenceRow {
         id: Uuid::now_v7(),
@@ -2779,7 +2779,7 @@ async fn create_checkpoint(
             obj.insert("context_package_id".into(), serde_json::json!(cp));
         }
     }
-    let checksum = format!("{:x}", sha2::Sha256::digest(ps.to_string().as_bytes()));
+    let checksum = hex::encode_lower(&sha2::Sha256::digest(ps.to_string().as_bytes()));
     let row = crate::store::CheckpointRow {
         id: Uuid::now_v7(),
         session_id,
