@@ -449,7 +449,7 @@ h3:hover .section-anchor {
   cursor: pointer;
   opacity: 0;
   transform: translateY(20px);
-  transition: opacity 250ms ease, border-color 160ms ease, color 160ms ease;
+  transition: opacity 250ms ease, transform 250ms ease, border-color 160ms ease, color 160ms ease;
   pointer-events: none;
   display: inline-flex;
   align-items: center;
