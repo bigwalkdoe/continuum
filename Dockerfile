@@ -44,5 +44,6 @@ ENV PORT=8080
 ENV CONTINUUM_ALLOW_REMOTE=1
 
 USER continuum:continuum
-ENTRYPOINT ["continuum"]
-CMD ["--host", "0.0.0.0", "--port", "8080"]
+# No ENTRYPOINT: the deploy release_command must be able to run
+# continuum-migrate directly instead of appending to the server entrypoint.
+CMD ["continuum", "--host", "0.0.0.0", "--port", "8080"]

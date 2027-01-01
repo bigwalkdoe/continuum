@@ -31,7 +31,7 @@ primary_region = "iad"
 [deploy]
   # Apply pending migrations before new machines receive traffic. Fails the
   # deploy if the schema can't be brought up to date. No-op when current.
-  release_command = "continuum-migrate --dir /app/migrations"
+  release_command = "/usr/local/bin/continuum-migrate --dir /app/migrations"
 
 [[mounts]]
   source = "continuum_data"
