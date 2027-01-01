@@ -111,7 +111,10 @@ management, graph contradiction/cycle queries, and sync ingest (pull-side/node
 operations). These can be added without changing the client architecture.
 Exact request/response field names and optional parameters come from the admin
 API handlers and the Rust reference client; the scenario file records the
-actual payloads.
+actual payloads. One known reference discrepancy: the Rust/MCP checkpoint
+helper takes a string `last_event_id` and writes it into `project_state`,
+while the API's field is an integer `source_event_cursor`. The SDK uses the
+API field; aligning the MCP tool is a separate issue and out of scope here.
 
 ## Client behavior
 
