@@ -104,7 +104,7 @@ pub fn open_with(
 /// Fresh 96-bit nonce for AES-GCM.
 fn new_nonce() -> AesNonce {
     let mut n = [0u8; 12];
-    getrandom::getrandom(&mut n).expect("getrandom failed");
+    getrandom::fill(&mut n).expect("getrandom failed");
     n.into()
 }
 

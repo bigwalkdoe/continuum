@@ -27,7 +27,7 @@ anyhow = "1"
 aes-gcm = "0.11"
 rand = "0.8"
 base64 = "0.22"
-getrandom = "0.2"
+getrandom = "0.4"
 generic-array = "0.14"
 
 [patch.crates-io]
