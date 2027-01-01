@@ -33,16 +33,20 @@ Continuum tracks each memory through a lifecycle (candidate → accepted → ver
 ## Features
 
 • Memory plane for candidate, accepted, verified, active, contested, superseded, and archived memories
-• Evidence evaluation and verification runs
+• Evidence evaluation and verification runs, including weighted premium scoring behind a feature gate
 • Graph relationships, contradiction detection, and dependency cycle detection
 • Ranked memory retrieval and task-aware context compilation
 • Sessions and recoverable checkpoints for cross-agent continuity
 • Workspace-scoped sync outbox and monotonic per-node cursors, audit logging, and scope checks
+• Cross-device replication via push-side sync consumer and pull-side sync puller with authenticated bearer tokens
 • Input normalization and memory candidate extraction
-• MCP stdio JSON-RPC server for tool discovery and invocation
+• MCP stdio JSON-RPC server (twenty-five tools) for tool discovery and invocation
 • Axum admin API for organizations, workspaces, projects, agents, devices, and memories
+• Envelope encryption at rest (AES-256-GCM) with KEK-wrapped DEKs and pluggable KMS provider
+• Optional application-layer TLS via rustls
 • Open-core premium extension for weighted verification, relevance compilation, and feature gating
 • PostgreSQL schema with workspace-scoped foreign keys and row-level security policies
+• Migration runner (`continuum-migrate`) for schema upgrades with tracking and baseline support
 • Docker Compose tooling for PostgreSQL and the admin API
 
 ## Open core
