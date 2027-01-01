@@ -265,7 +265,7 @@ pub(crate) fn unwrap_dek(kek: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
 /// Fresh 96-bit nonce for AES-GCM.
 fn new_nonce() -> AesNonce {
     let mut n = [0u8; 12];
-    getrandom::getrandom(&mut n).expect("getrandom failed");
+    getrandom::fill(&mut n).expect("getrandom failed");
     n.into()
 }
 
